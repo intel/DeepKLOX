@@ -1,0 +1,289 @@
+name: Release wheel
+
+# Builds the DeepKLOX wheel for a release tag and attaches it, together with
+# SHA256 checksums, build info and build provenance attestations, to a draft
+# GitHub release. A maintainer reviews and publishes the draft.
+#
+# - Release:  push tag "v<__version__>" (e.g. v0.1.0).
+# - Re-spin:  delete the draft's assets, then
+#             gh workflow run release.yaml --ref v0.1.0 -f upload=true
+# - Dry run:  gh workflow run release.yaml --ref <branch>   (build only)
+on:
+  push:
+    tags: ["v[0-9]+.[0-9]+.[0-9]+*"]
+  workflow_dispatch:
+    inputs:
+      upload:
+        description: "Attach the wheel to the draft release (must run on a release tag)"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref_name }}
+  cancel-in-progress: false
+
+env:
+  RELEASE_TAG: ${{ github.ref_name }}
+
+jobs:
+  # Cheap checks on a hosted runner before occupying the self-hosted builder.
+  prepare:
+    name: Prepare
+    # Skip tag pushes in forks, but allow manual runs there.
+    if: ${{ !github.event.repository.fork || github.event_name == 'workflow_dispatch' }}
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.check.outputs.version }}
+      upload: ${{ steps.check.outputs.upload }}
+    steps:
+      - name: Checkout version file
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          sparse-checkout: deepklox/__init__.py
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+
+      - name: Validate release tag and version
+        id: check
+        env:
+          UPLOAD: ${{ github.event_name == 'push' || inputs.upload }}
+        run: |
+          version=$(sed -nE 's/^__version__ = "([^"]+)"/\1/p' deepklox/__init__.py)
+          [[ -n "${version}" ]] || { echo "::error::Cannot read __version__ from deepklox/__init__.py"; exit 1; }
+          if [[ "${UPLOAD}" == "true" ]]; then
+            if [[ "${GITHUB_REF}" != refs/tags/* ]]; then
+              echo "::error::Upload requires running from a release tag (got ${GITHUB_REF})"
+              exit 1
+            fi
+            if [[ ! "${RELEASE_TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+((a|b|rc)[0-9]+)?$ ]]; then
+              echo "::error::Unexpected release tag format: '${RELEASE_TAG}'"
+              exit 1
+            fi
+            if [[ "${RELEASE_TAG}" != "v${version}" ]]; then
+              echo "::error::Tag ${RELEASE_TAG} does not match deepklox.__version__=${version}"
+              exit 1
+            fi
+          fi
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+          echo "upload=${UPLOAD}" >> "$GITHUB_OUTPUT"
+
+      # Fail before a multi-hour build if the release is already published.
+      # (Drafts may be invisible to a read-only token; publish re-checks.)
+      - name: Check release is not published
+        if: steps.check.outputs.upload == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          draft=$(gh release view "${RELEASE_TAG}" --repo "${GITHUB_REPOSITORY}" \
+            --json isDraft --jq .isDraft 2>/dev/null || true)
+          if [[ "${draft}" == "false" ]]; then
+            echo "::error::Release ${RELEASE_TAG} is already published"
+            exit 1
+          fi
+
+  build:
+    name: Build wheel
+    needs: prepare
+    # Needs lots of CPU/RAM; no GPU is required for the AOT build.
+    runs-on: ${{ vars.DEEPKLOX_BUILD_RUNNER }}
+    timeout-minutes: 720
+    defaults:
+      run:
+        shell: bash
+    env:
+      DOCKER_IMAGE: ${{ vars.DEEPKLOX_DOCKER_IMAGE }}
+      RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          token: ${{ secrets.DEEPKLOX_SUBMODULE_TOKEN }}
+          submodules: true
+          clean: true
+          # Don't leave the token in .git/config: the workspace is mounted into
+          # the build container where pip/build scripts run.
+          persist-credentials: false
+
+      - name: Pull build image
+        run: |
+          [[ -n "${DOCKER_IMAGE}" ]] || { echo "::error::Repository variable DEEPKLOX_DOCKER_IMAGE is not set"; exit 1; }
+          docker pull "${DOCKER_IMAGE}"
+          image_id=$(docker image inspect --format '{{.Id}}' "${DOCKER_IMAGE}")
+          echo "BUILD_IMAGE_ID=${image_id}" >> "$GITHUB_ENV"
+          echo "BUILD_COMMIT=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
+
+      - name: Build wheel in container
+        run: |
+          rm -rf dist
+          docker run --rm \
+            -v "${GITHUB_WORKSPACE}:/workspace" -w /workspace \
+            -e DEEPKLOX_RELEASE_BUILD=1 \
+            -e DEEPKLOX_USE_CCACHE=0 \
+            -e MAX_JOBS \
+            -e http_proxy -e https_proxy -e no_proxy \
+            -e HTTP_PROXY -e HTTPS_PROXY -e NO_PROXY \
+            "${BUILD_IMAGE_ID}" /bin/bash -euo pipefail -c '
+              git config --global --add safe.directory "*"
+              python3 -m pip install --break-system-packages uv==0.13.9
+              # Build against the public torch XPU wheel users will install,
+              # even if the image ships a different build with the same version.
+              torch_index=https://download.pytorch.org/whl/xpu
+              torch_req=$(grep -E "^torch==" requirements.txt)
+              grep -vE "^(--extra-index-url=.*download\.pytorch\.org/whl/xpu|torch==)" requirements.txt \
+                > /tmp/requirements-no-torch.txt
+              python3 -m pip install --break-system-packages -r /tmp/requirements-no-torch.txt
+              python3 -m pip install --break-system-packages --force-reinstall --no-deps \
+                --index-url "${torch_index}" "${torch_req}"
+              python3 -m pip install --break-system-packages \
+                --extra-index-url "${torch_index}" "${torch_req}"
+              python3 -c "import sys, torch; v = sys.argv[1].split(\"==\")[1]; assert torch.__version__ == v, torch.__version__" "${torch_req}"
+              uv build --no-build-isolation --wheel -o dist
+              {
+                echo "Python: $(python3 -c "import sys; print(\"%d.%d.%d\" % sys.version_info[:3])")"
+                echo "torch: $(python3 -c "import torch; print(torch.__version__)")"
+                echo "Compiler: $(icpx --version | sed -n 1p)"
+              } > dist/toolchain.txt
+            '
+
+      - name: Check wheel
+        run: |
+          ls -lh dist
+          wheels=(dist/*.whl)
+          if (( ${#wheels[@]} != 1 )); then
+            echo "::error::Expected exactly one wheel, got: ${wheels[*]}"
+            exit 1
+          fi
+          wheel=${wheels[0]}
+          if [[ "$(basename "${wheel}")" != deepklox-"${RELEASE_VERSION}"-* ]]; then
+            echo "::error::$(basename "${wheel}") is not version ${RELEASE_VERSION}"
+            exit 1
+          fi
+          # GitHub release assets must be smaller than 2 GiB.
+          size=$(stat -c %s "${wheel}")
+          if (( size >= 2 * 1024 * 1024 * 1024 )); then
+            echo "::error::Wheel is ${size} bytes, over the 2 GiB release asset limit"
+            exit 1
+          fi
+          python3 -m zipfile -t "${wheel}" > /dev/null
+
+          info="dist/deepklox-${RELEASE_VERSION}-build-info.txt"
+          {
+            echo "DeepKLOX: ${RELEASE_VERSION}"
+            echo "Ref: ${GITHUB_REF}"
+            echo "Commit: ${BUILD_COMMIT}"
+            cat dist/toolchain.txt
+            echo "Build image: ${BUILD_IMAGE_ID}"
+            echo "Workflow run: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/attempts/${GITHUB_RUN_ATTEMPT}"
+          } > "${info}"
+          rm dist/toolchain.txt
+          cat "${info}" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload wheel artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: deepklox-release
+          path: |
+            dist/*.whl
+            dist/*-build-info.txt
+          compression-level: 0
+          retention-days: 7
+          if-no-files-found: error
+
+      - name: Restore workspace ownership
+        if: always()
+        run: |
+          [[ -n "${DOCKER_IMAGE}" ]] || exit 0
+          docker run --rm -v "${GITHUB_WORKSPACE}:/workspace" "${DOCKER_IMAGE}" \
+            chown -R "$(id -u):$(id -g)" /workspace || true
+
+  publish:
+    name: Publish draft release
+    needs: [prepare, build]
+    if: needs.prepare.outputs.upload == 'true' && github.ref_type == 'tag'
+    runs-on: ubuntu-24.04
+    env:
+      RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
+    # Configure required reviewers / tag rules for this environment in repo settings.
+    environment: release
+    permissions:
+      contents: write # create draft release, upload assets
+      id-token: write # sign attestations
+      attestations: write # store attestations
+    steps:
+      - name: Download wheel artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: deepklox-release
+          path: dist
+
+      - name: Generate checksums
+        working-directory: dist
+        run: |
+          sha256sum deepklox-*.whl deepklox-*-build-info.txt > "deepklox-${RELEASE_VERSION}-sha256sums.txt"
+          cat "deepklox-${RELEASE_VERSION}-sha256sums.txt"
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: dist/deepklox-*
+
+      - name: Write release notes
+        run: |
+          wheel=$(basename dist/*.whl)
+          # owner/repo/.github/workflows/<file>, without the @ref suffix.
+          signer_workflow=${GITHUB_WORKFLOW_REF%@*}
+          prerelease_note=""
+          if [[ "${RELEASE_VERSION}" =~ (a|b|rc)[0-9]+$ ]]; then
+            prerelease_note="> **Pre-release, not for production use.**"
+          fi
+          cat > "${RUNNER_TEMP}/notes.md" <<EOF
+          ## DeepKLOX ${RELEASE_TAG}
+
+          ${prerelease_note}
+
+          \`\`\`text
+          $(cat dist/deepklox-*-build-info.txt)
+          \`\`\`
+
+          Install the same torch XPU build as listed above before installing the wheel.
+
+          ### Download, verify and install
+          The wheel carries a GitHub artifact attestation (Sigstore-signed SLSA
+          build provenance) that binds its SHA-256 digest to this repository,
+          tag and release workflow. **If verification fails, do not install the
+          wheel**, and install the same file that you verified.
+          \`\`\`bash
+          gh release download ${RELEASE_TAG} -R ${GITHUB_REPOSITORY} -p "${wheel}"
+          gh attestation verify ${wheel} -R ${GITHUB_REPOSITORY} \\
+            --source-ref refs/tags/${RELEASE_TAG} \\
+            --signer-workflow ${signer_workflow}
+          pip install --no-deps ${wheel}
+          \`\`\`
+          EOF
+
+      # Existing assets are never replaced, so that they keep matching their
+      # attestations. Delete them from the draft manually to re-spin.
+      - name: Create or update draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          draft=$(gh release view "${RELEASE_TAG}" --json isDraft --jq .isDraft 2>/dev/null || true)
+          if [[ "${draft}" == "false" ]]; then
+            echo "::error::Release ${RELEASE_TAG} is already published; refusing to modify it"
+            exit 1
+          elif [[ "${draft}" == "true" ]]; then
+            gh release upload "${RELEASE_TAG}" dist/deepklox-*
+          else
+            prerelease=()
+            [[ "${RELEASE_VERSION}" =~ (a|b|rc)[0-9]+$ ]] && prerelease=(--prerelease --latest=false)
+            gh release create "${RELEASE_TAG}" dist/deepklox-* \
+              --verify-tag --draft "${prerelease[@]}" \
+              --title "DeepKLOX ${RELEASE_TAG}" \
+              --notes-file "${RUNNER_TEMP}/notes.md"
+          fi
+          echo "Draft release: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/releases/tag/${RELEASE_TAG}" >> "$GITHUB_STEP_SUMMARY"

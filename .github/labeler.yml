@@ -1,0 +1,177 @@
+# Configuration for actions/labeler (see .github/workflows/pr-labeler.yml).
+# Docs: https://github.com/actions/labeler
+#
+# Uses only labels that already exist in the repository. Kernel labels follow
+# the groups in CODEOWNERS; a PR touching several groups gets several labels.
+# Keep globs in sync when a kernel directory, interface, test or benchmark is
+# added or renamed. Type labels (bug, enhancement, ...) and review labels are
+# set by hand; the bot never removes them.
+
+MHA:
+  - changed-files:
+      - any-glob-to-any-file:
+          - "csrc/mha/**"
+          - "csrc/mha_fwd.cpp"
+          - "deepklox/flash_attn_interface.py"
+          - "tests/test_flash_mha*"
+          - "tests/test_xqa.py"
+          - "tests/mha_test_utils.py"
+          - "benchmarks/benchmark_flash_mha*"
+          - "benchmarks/regression/entries/mha_decode.py"
+          - "benchmarks/regression/entries/attention.py"
+
+SparseAttn:
+  - changed-files:
+      - any-glob-to-any-file:
+          - "csrc/mla/**"
+          - "csrc/gated_mla/**"
+          - "csrc/sparse_mla_fwd.cpp"
+          - "csrc/kpool/**"
+          - "csrc/qsa/**"
+          - "csrc/sparge/**"
+          - "deepklox/flash_mla_interface.py"
+          - "deepklox/gated_mla_gemm_interface.py"
+          - "deepklox/kpool_interface.py"
+          - "deepklox/qsa_interface.py"
+          - "deepklox/sparge_interface.py"
+          - "tests/test_flash_mla*"
+          - "tests/test_gated_mla_gemm.py"
+          - "tests/test_kpool.py"
+          - "tests/test_qsa*"
+          - "tests/test_sparge*"
+          - "benchmarks/benchmark_flash_mla.py"
+          - "benchmarks/benchmark_gated_mla_gemm.py"
+          - "benchmarks/benchmark_kpool.py"
+          - "benchmarks/*qsa*"
+          - "benchmarks/benchmark_sparge.py"
+          - "benchmarks/regression/entries/kpool.py"
+          - "benchmarks/regression/entries/qsa.py"
+          - "docs/qsa_*"
+
+MqaLogits:
+  - changed-files:
+      - any-glob-to-any-file:
+          - "csrc/mqa_logits/**"
+          - "deepklox/mqa_logits_interface.py"
+          - "tests/test_mqa_logits.py"
+          - "tests/test_sparse_mqa_logits.py"
+          - "benchmarks/benchmark_mqa_logits.py"
+          - "benchmarks/benchmark_sparse_mqa_logits.py"
+
+BSA:
+  - changed-files:
+      - any-glob-to-any-file:
+          - "csrc/bsa/**"
+          - "deepklox/bsa_interface.py"
+          - "tests/test_bsa.py"
+          - "benchmarks/bsa/**"
+          - "benchmarks/regression/entries/bsa.py"
+          - "docs/bsa.md"
+
+SageAttn:
+  - changed-files:
+      - any-glob-to-any-file:
+          - "csrc/sageattn/**"
+          - "deepklox/sageattn_interface.py"
+          - "deepklox/phhybrid_interface.py"
+          - "tests/test_sageattn*"
+          - "benchmarks/bench_sageattn*"
+          - "benchmarks/profile_v3_pure_breakdown.py"
+          - "benchmarks/regression/entries/sageattn.py"
+          - "docs/sageattn_v3.md"
+
+# GDN and the causal conv1d it uses.
+GDN:
+  - changed-files:
+      - any-glob-to-any-file:
+          - "csrc/gdn/**"
+          - "csrc/causal_conv1d/**"
+          - "deepklox/gdn_interface.py"
+          - "deepklox/causal_conv1d_interface.py"
+          - "tests/gdn/**"
+          - "tests/test_causal_conv1d.py"
+          - "benchmarks/*gdn*"
+          - "benchmarks/benchmark_causal_conv1d.py"
+          - "benchmarks/benchmark_conv1d_silu_cc1d.py"
+          - "benchmarks/regression/entries/gdn.py"
+          - "benchmarks/regression/entries/conv.py"
+          - "docs/gdn.md"
+
+KDA:
+  - changed-files:
+      - any-glob-to-any-file:
+          - "csrc/kda/**"
+          - "deepklox/kda_interface.py"
+          - "tests/test_kda.py"
+          - "benchmarks/benchmark_kda.py"
+          - "benchmarks/regression/entries/kda.py"
+          - "docs/kda.md"
+
+# Hyper-connections (mhc / ihc / hc) and the PLE gate, tested together.
+mHC/iHC/HC/PLE:
+  - changed-files:
+      - any-glob-to-any-file:
+          - "csrc/mhc/**"
+          - "csrc/ihc/**"
+          - "csrc/hc/**"
+          - "csrc/ple/**"
+          - "deepklox/mhc_interface.py"
+          - "deepklox/ihc_interface.py"
+          - "deepklox/hc_interface.py"
+          - "deepklox/ple_interface.py"
+          - "tests/test_mhc.py"
+          - "tests/test_ihc.py"
+          - "tests/test_hc_ple.py"
+          - "benchmarks/benchmark_mhc*"
+          - "benchmarks/benchmark_ihc.py"
+          - "benchmarks/benchmark_hc*"
+          - "benchmarks/regression/entries/hc.py"
+
+# MoE grouped GEMM and the MoE helpers around it.
+Moe:
+  - changed-files:
+      - any-glob-to-any-file:
+          - "csrc/grouped_gemm/**"
+          - "csrc/moe_scatter_dynamic_quant/**"
+          - "csrc/moe_softmax_topk/**"
+          - "csrc/megamoe/**"
+          - "csrc/router_gemm/**"
+          - "deepklox/moe_*"
+          - "deepklox/megamoe_interface.py"
+          - "deepklox/router_gemm_interface.py"
+          - "tests/test_moe_*"
+          - "tests/test_megamoe.py"
+          - "tests/test_glm53_block.py"
+          - "tests/test_router_gemm.py"
+          - "tests/test_benchmark_moe_gemm.py"
+          - "benchmarks/benchmark_moe*"
+          - "benchmarks/benchmark_megamoe*"
+          - "benchmarks/benchmark_router_gemm.py"
+          - "benchmarks/moe_gemm_cases.py"
+          - "benchmarks/regression/entries/moe_aux.py"
+
+sycl-tla:
+  - changed-files:
+      - any-glob-to-any-file:
+          - "third-party/**"
+          - ".gitmodules"
+
+CI:
+  - changed-files:
+      - any-glob-to-any-file:
+          - "ci/**"
+          - ".github/workflows/**"
+          - ".github/labeler.yml"
+          - ".pre-commit-config.yaml"
+
+documentation:
+  - changed-files:
+      - any-glob-to-any-file:
+          - "docs/**"
+          - "README.md"
+          - "CONTRIBUTING.md"
+          - "AGENTS.md"
+          - "CLAUDE.md"
+          - ".github/instructions/**"
+          - ".github/copilot-instructions.md"
+          - ".github/pull_request_template.md"

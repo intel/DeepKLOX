@@ -1,0 +1,9 @@
+[extend]
+useDefault = true
+
+[allowlist]
+description = "V32 scale byte-size arithmetic is not a credential"
+regexTarget = "line"
+regexes = [
+    '''^\s*V32_SCALE_BYTES_PER_TOKEN\s*=\s*V32_NUM_SCALES\s*\*\s*4\s*(?:#.*)?$''',
+]

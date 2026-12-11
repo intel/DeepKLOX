@@ -1,0 +1,18 @@
+cmake>=3.26
+
+wheel
+build
+ninja
+
+packaging
+setuptools
+psutil
+typing_extensions
+
+# torch dependency
+# TODO: switch back to whl/xpu once torch 2.16 is officially released.
+--extra-index-url=https://download.pytorch.org/whl/test/xpu
+torch==2.16.0+xpu
+
+# test
+pytest

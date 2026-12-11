@@ -1,0 +1,456 @@
+name: DeepKLOX PR CI
+
+# Configure DEEPKLOX_BUILD_RUNNER as a repository variable.
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+  push:
+    branches: [main, dev/preview-opensource]
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: PR number
+        required: false
+        type: string
+      pr_head_sha:
+        description: PR head commit SHA
+        required: false
+        type: string
+
+concurrency:
+  group: deepklox-ci-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
+permissions:
+  actions: read
+  contents: read
+  pull-requests: read
+
+env:
+  CI_HTTP_PROXY: ${{ secrets.DEEPKLOX_HTTP_PROXY || vars.DEEPKLOX_HTTP_PROXY }}
+  CI_HTTPS_PROXY: ${{ secrets.DEEPKLOX_HTTPS_PROXY || vars.DEEPKLOX_HTTPS_PROXY }}
+  CI_NO_PROXY: ${{ secrets.DEEPKLOX_NO_PROXY || vars.DEEPKLOX_NO_PROXY }}
+
+jobs:
+  context:
+    name: Resolve PR context
+    if: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
+    runs-on: ${{ vars.DEEPKLOX_CONTEXT_RUNNER || vars.DEEPKLOX_BUILD_RUNNER }}
+    outputs:
+      pr_number: ${{ steps.resolve.outputs.pr_number }}
+      head_sha: ${{ steps.resolve.outputs.head_sha }}
+      base_ref: ${{ steps.resolve.outputs.base_ref }}
+      skip_reason: ${{ steps.resolve.outputs.skip_reason }}
+      merge_build: ${{ steps.resolve.outputs.merge_build }}
+    steps:
+      - name: Resolve PR context
+        id: resolve
+        uses: actions/github-script@v8
+        with:
+          script: |
+            const event = context.eventName;
+            let prNumber = '';
+            let headSha = '';
+            let baseRef = 'main';
+            let skipReason = '';
+
+            if (event === 'push') {
+              headSha = context.sha;
+              baseRef = context.ref.replace('refs/heads/', '');
+              core.setOutput('merge_build', 'true');
+              core.setOutput('pr_number', '');
+              core.setOutput('head_sha', headSha);
+              core.setOutput('base_ref', baseRef);
+              core.setOutput('skip_reason', '');
+              return;
+            }
+
+            if (event === 'workflow_dispatch') {
+              prNumber = context.payload.inputs.pr_number || '';
+              headSha = context.payload.inputs.pr_head_sha || '';
+              if (!prNumber) {
+                core.setOutput('merge_build', 'true');
+                core.setOutput('pr_number', '');
+                core.setOutput('head_sha', context.sha);
+                core.setOutput('base_ref', context.ref.replace('refs/heads/', ''));
+                core.setOutput('skip_reason', '');
+                return;
+              } else {
+                const pr = await github.rest.pulls.get({
+                  owner: context.repo.owner,
+                  repo: context.repo.repo,
+                  pull_number: Number(prNumber),
+                });
+                headSha = headSha || pr.data.head.sha;
+                baseRef = pr.data.base.ref;
+              }
+              core.setOutput('merge_build', 'false');
+              core.setOutput('pr_number', prNumber);
+              core.setOutput('head_sha', headSha);
+              core.setOutput('base_ref', baseRef);
+              core.setOutput('skip_reason', skipReason);
+              return;
+            }
+
+            if (event === 'pull_request') {
+              const pr = context.payload.pull_request;
+              prNumber = String(pr.number);
+              headSha = pr.head.sha;
+              baseRef = pr.base.ref;
+              if (pr.draft) {
+                skipReason = 'PR is a draft; CI runs when it is marked ready for review';
+              } else if (pr.title.toLowerCase().includes('wip')) {
+                skipReason = 'PR title contains WIP';
+              } else if (!['main', 'dev/preview-opensource'].includes(baseRef)) {
+                skipReason = 'PR does not target a supported CI branch';
+              }
+
+              if (!skipReason) {
+                const files = await github.paginate(github.rest.pulls.listFiles, {
+                  owner: context.repo.owner,
+                  repo: context.repo.repo,
+                  pull_number: pr.number,
+                  per_page: 100,
+                });
+                if (files.length && files.every(file => {
+                  const previousName = (file.previous_filename || file.filename).toLowerCase();
+                  const currentName = file.filename.toLowerCase();
+                  const isDoc = name => name.endsWith('.md') || name.endsWith('.rst');
+                  return isDoc(previousName) && isDoc(currentName);
+                })) {
+                  skipReason = 'docs-only change (.md/.rst)';
+                }
+              }
+            } else {
+              skipReason = `unsupported event: ${event}`;
+            }
+
+            core.setOutput('merge_build', 'false');
+            core.setOutput('pr_number', prNumber);
+            core.setOutput('head_sha', headSha);
+            core.setOutput('base_ref', baseRef);
+            core.setOutput('skip_reason', skipReason);
+
+  build:
+    name: Build DeepKLOX wheel
+    needs: context
+    if: ${{ needs.context.outputs.skip_reason == '' && needs.context.outputs.merge_build == 'false' }}
+    runs-on: ${{ vars.DEEPKLOX_BUILD_RUNNER }}
+    timeout-minutes: 180
+    outputs:
+      image: ${{ steps.image.outputs.image }}
+      commit: ${{ steps.revision.outputs.commit }}
+    steps:
+      - name: Checkout PR
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'pull_request' && github.ref || needs.context.outputs.head_sha }}
+          fetch-depth: 0
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Record build commit
+        id: revision
+        run: echo "commit=$(git rev-parse HEAD)" >> "${GITHUB_OUTPUT}"
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v6
+
+      - name: Build or reuse Docker image
+        id: image
+        env:
+          CACHE_VERSION: ${{ vars.DEEPKLOX_IMAGE_CACHE_VERSION || 'v1' }}
+        run: |
+          set -euo pipefail
+          source ci/public_proxy.sh
+          configure_ci_proxy
+          platform=$(docker info --format '{{.OSType}}/{{.Architecture}}')
+          dockerfile_hash=$(sha256sum Dockerfile.xpu | cut -d ' ' -f 1)
+          image_hash=$(printf '%s\n' "${dockerfile_hash}" "${platform}" "${DOCKER_DEFAULT_PLATFORM:-}" "${CACHE_VERSION}" | sha256sum | cut -d ' ' -f 1)
+          image="deepklox-public-ci:${image_hash}"
+          if grep -Eiq '^[[:space:]]*(COPY|ADD)[[:space:]]|--mount=' Dockerfile.xpu; then
+            image="deepklox-public-ci:${image_hash}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+            docker_build_with_proxy -f Dockerfile.xpu -t "${image}" .
+          elif docker image inspect "${image}" >/dev/null 2>&1; then
+            echo "Reusing ${image}"
+          else
+            docker_build_with_proxy -f Dockerfile.xpu -t "${image}" .
+          fi
+          echo "image=${image}" >> "${GITHUB_OUTPUT}"
+
+      - name: Build wheel
+        env:
+          DOCKER_IMAGE: ${{ steps.image.outputs.image }}
+          CCACHE_MAXSIZE: ${{ vars.DEEPKLOX_CCACHE_MAXSIZE || '20G' }}
+        run: |
+          set -euo pipefail
+          source ci/public_proxy.sh
+          configure_ci_proxy
+          mkdir -p logs/deepklox_ci
+          ccache_dir="$(dirname "${GITHUB_WORKSPACE}")/.deepklox-ccache/pr"
+          mkdir -p "${ccache_dir}"
+          docker run --rm --user "$(id -u):$(id -g)" \
+            -v "${GITHUB_WORKSPACE}:/workspace" \
+            -v "$(command -v uv):/usr/local/bin/uv:ro" \
+            -v "${ccache_dir}:/ccache" \
+            -e DEEPKLOX_USE_CCACHE=1 -e CCACHE_DIR=/ccache -e CCACHE_BASEDIR=/workspace \
+            -e CCACHE_COMPILERCHECK=content -e CCACHE_MAXSIZE \
+            -e http_proxy -e https_proxy -e no_proxy \
+            -e HTTP_PROXY -e HTTPS_PROXY -e NO_PROXY \
+            "${DOCKER_IMAGE}" /bin/bash /workspace/ci/public_build.sh \
+            2>&1 | tee logs/deepklox_ci/build.log
+          cp dist/*.whl logs/deepklox_ci/
+
+      - name: Upload build artifacts
+        if: ${{ !cancelled() && steps.image.outcome == 'success' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: deepklox-ci-build-${{ needs.context.outputs.pr_number }}
+          path: |
+            logs/deepklox_ci/**
+          if-no-files-found: error
+          retention-days: 14
+
+  validate:
+    name: UT and microbenchmark
+    needs: [context, build]
+    if: ${{ needs.context.outputs.skip_reason == '' && needs.context.outputs.merge_build == 'false' && (vars.DEEPKLOX_RUN_UT == 'true' || vars.DEEPKLOX_RUN_MICROBENCH == 'true') }}
+    runs-on: ${{ vars.DEEPKLOX_TEST_RUNNER }}
+    timeout-minutes: 480
+    steps:
+      - name: Checkout build commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.build.outputs.commit }}
+          fetch-depth: 0
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v6
+
+      - name: Prepare test image
+        env:
+          DOCKER_IMAGE: ${{ needs.build.outputs.image }}
+        run: |
+          set -euo pipefail
+          source ci/public_proxy.sh
+          configure_ci_proxy
+          test -n "${DOCKER_IMAGE}"
+          if ! docker image inspect "${DOCKER_IMAGE}" >/dev/null 2>&1; then
+            docker_build_with_proxy -f Dockerfile.xpu -t "${DOCKER_IMAGE}" .
+          fi
+
+      - name: Checkout latest benchmark base
+        if: ${{ vars.DEEPKLOX_RUN_MICROBENCH == 'true' }}
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ vars.DEEPKLOX_MICROBENCH_BASE_REF || 'main' }}
+          path: .ci-benchmark-base
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Pin benchmark base commit
+        id: benchmark_base
+        if: ${{ vars.DEEPKLOX_RUN_MICROBENCH == 'true' }}
+        run: |
+          set -euo pipefail
+          base_sha=$(git -C "${GITHUB_WORKSPACE}/.ci-benchmark-base" rev-parse --verify 'HEAD^{commit}')
+          git fetch --no-tags "${GITHUB_WORKSPACE}/.ci-benchmark-base" "${base_sha}"
+          echo "sha=${base_sha}" >> "${GITHUB_OUTPUT}"
+
+      - name: Find merge wheel for benchmark base
+        id: merge_wheel
+        if: ${{ vars.DEEPKLOX_RUN_MICROBENCH == 'true' }}
+        uses: actions/github-script@v8
+        env:
+          BASE_SHA: ${{ steps.benchmark_base.outputs.sha }}
+          BASE_REF: ${{ vars.DEEPKLOX_MICROBENCH_BASE_REF || 'main' }}
+        with:
+          script: |
+            const { owner, repo } = context.repo;
+            const sha = process.env.BASE_SHA;
+            const branch = process.env.BASE_REF;
+            core.setOutput('found', 'false');
+            try {
+              const runs = await github.paginate(github.rest.actions.listWorkflowRuns, {
+                owner, repo, workflow_id: 'deepklox_pr_ci.yml',
+                branch, head_sha: sha, event: 'push', status: 'success', per_page: 100,
+              });
+              for (const run of runs) {
+                if (run.head_sha !== sha || run.head_branch !== branch || run.event !== 'push' || run.conclusion !== 'success') continue;
+                const artifacts = await github.paginate(github.rest.actions.listWorkflowRunArtifacts, {
+                  owner, repo, run_id: run.id, per_page: 100,
+                });
+                const artifact = artifacts.find(item => item.name === `deepklox-merge-build-${sha}` && !item.expired);
+                if (!artifact) continue;
+                core.setOutput('found', 'true');
+                core.setOutput('run_id', String(run.id));
+                core.setOutput('artifact_id', String(artifact.id));
+                return;
+              }
+              core.info(`No completed merge wheel for ${branch} at ${sha}; building the base locally.`);
+            } catch (error) {
+              core.warning(`Could not find a merge wheel; building the base locally: ${error.message}`);
+            }
+
+      - name: Download merge wheel
+        id: download_merge_wheel
+        if: ${{ vars.DEEPKLOX_RUN_MICROBENCH == 'true' && steps.merge_wheel.outputs.found == 'true' }}
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          artifact-ids: ${{ steps.merge_wheel.outputs.artifact_id }}
+          run-id: ${{ steps.merge_wheel.outputs.run_id }}
+          github-token: ${{ github.token }}
+          path: .ci-benchmark-wheel
+          merge-multiple: true
+
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: deepklox-ci-build-${{ needs.context.outputs.pr_number }}
+          path: logs/deepklox_ci
+
+      - name: Run enabled validation
+        env:
+          DOCKER_IMAGE: ${{ needs.build.outputs.image }}
+          PR_BASE_REF: ${{ needs.context.outputs.base_ref }}
+          BASE_SHA: ${{ steps.benchmark_base.outputs.sha }}
+          BENCHMARK_BASE_REF: ${{ vars.DEEPKLOX_MICROBENCH_BASE_REF || 'main' }}
+          MERGE_WHEEL_DOWNLOADED: ${{ steps.download_merge_wheel.outcome == 'success' && 'true' || 'false' }}
+          RUN_UT: ${{ vars.DEEPKLOX_RUN_UT == 'true' && 'true' || 'false' }}
+          RUN_MICROBENCH: ${{ vars.DEEPKLOX_RUN_MICROBENCH == 'true' && 'true' || 'false' }}
+          MICROBENCH_MAX_JOBS: ${{ vars.DEEPKLOX_MICROBENCH_MAX_JOBS || '32' }}
+        run: |
+          set -euo pipefail
+          source ci/public_proxy.sh
+          configure_ci_proxy
+          shopt -s nullglob
+          wheels=(logs/deepklox_ci/*.whl)
+          [[ ${#wheels[@]} -eq 1 ]] || { echo 'Expected exactly one PR wheel' >&2; exit 1; }
+          BASE_WHEEL_PATH=''
+          if [[ "${MERGE_WHEEL_DOWNLOADED}" == true && -d .ci-benchmark-wheel ]]; then
+            mapfile -d '' -t base_wheels < <(find .ci-benchmark-wheel -type f -name '*.whl' -print0)
+            if [[ ${#base_wheels[@]} -eq 1 ]]; then
+              BASE_WHEEL_PATH="/workspace/${base_wheels[0]}"
+            else
+              echo 'Merge artifact does not contain exactly one wheel; building the base locally.'
+            fi
+          fi
+          export BASE_WHEEL_PATH
+          device_nodes=(/dev/dri/renderD* /dev/dri/card*)
+          group_args=()
+          for device_node in "${device_nodes[@]}"; do
+            [[ -c "${device_node}" ]] || continue
+            group_args+=(--group-add "$(stat -c '%g' "${device_node}")")
+          done
+          [[ ${#group_args[@]} -gt 0 ]] || { echo 'No XPU device node' >&2; exit 1; }
+          docker run --rm --user "$(id -u):$(id -g)" --device /dev/dri --ipc host \
+            "${group_args[@]}" \
+            -v "${GITHUB_WORKSPACE}:/workspace" \
+            -v "$(command -v uv):/usr/local/bin/uv:ro" \
+            -e "PR_WHEEL_PATH=/workspace/${wheels[0]}" \
+            -e PR_BASE_REF -e BASE_SHA -e BASE_WHEEL_PATH -e BENCHMARK_BASE_REF -e RUN_UT -e RUN_MICROBENCH -e MICROBENCH_MAX_JOBS \
+            -e ONEAPI_DEVICE_SELECTOR -e ZE_AFFINITY_MASK \
+            -e http_proxy -e https_proxy -e no_proxy \
+            -e HTTP_PROXY -e HTTPS_PROXY -e NO_PROXY \
+            "${DOCKER_IMAGE}" /bin/bash /workspace/ci/public_validate.sh
+
+      - name: Upload validation artifacts
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: deepklox-ci-validation-${{ needs.context.outputs.pr_number }}
+          path: logs/deepklox_ci/**
+          if-no-files-found: warn
+          retention-days: 14
+
+  merge:
+    name: Build wheel with manylinux builder
+    needs: context
+    if: ${{ needs.context.outputs.merge_build == 'true' && needs.context.outputs.skip_reason == '' }}
+    runs-on: ${{ vars.DEEPKLOX_BUILD_RUNNER }}
+    timeout-minutes: 180
+    steps:
+      - name: Checkout commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.context.outputs.head_sha }}
+          fetch-depth: 0
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v6
+
+      - name: Build or reuse merge Docker image
+        id: image
+        env:
+          BASE_IMAGE: pytorch/manylinux2_28-builder:xpu-v2.16.0-rc2
+          IGC_RUNTIME_IMAGE: ubuntu:24.04
+          CACHE_VERSION: ${{ vars.DEEPKLOX_IMAGE_CACHE_VERSION || 'v1' }}
+        run: |
+          set -euo pipefail
+          source ci/public_proxy.sh
+          configure_ci_proxy
+          docker pull "${BASE_IMAGE}"
+          docker pull "${IGC_RUNTIME_IMAGE}"
+          platform=$(docker info --format '{{.OSType}}/{{.Architecture}}')
+          base_id=$(docker image inspect --format '{{.Id}}' "${BASE_IMAGE}")
+          runtime_id=$(docker image inspect --format '{{.Id}}' "${IGC_RUNTIME_IMAGE}")
+          input_hash=$(
+            for input in ci/Dockerfile.manylinux-ccache ci/manylinux-ocloc.sh .dockerignore ci/Dockerfile.manylinux-ccache.dockerignore; do
+              if [[ -f "${input}" ]]; then
+                sha256sum "${input}"
+              else
+                printf 'missing %s\n' "${input}"
+              fi
+            done | sha256sum | cut -d ' ' -f 1
+          )
+          image_hash=$(printf '%s\n' "${input_hash}" "${platform}" "${DOCKER_DEFAULT_PLATFORM:-}" "${BASE_IMAGE}" "${base_id}" "${IGC_RUNTIME_IMAGE}" "${runtime_id}" "${CACHE_VERSION}" | sha256sum | cut -d ' ' -f 1)
+          image="deepklox-public-manylinux:${image_hash}"
+          if grep -Ei '^[[:space:]]*(COPY|ADD)[[:space:]]|--mount=' ci/Dockerfile.manylinux-ccache | \
+              grep -Eiv '^[[:space:]]*COPY[[:space:]]+(--from=public-igc[[:space:]]+/opt/public-igc[[:space:]]+/opt/public-igc|ci/manylinux-ocloc\.sh[[:space:]]+/usr/local/bin/ocloc)[[:space:]]*$'; then
+            image="${image}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+            docker_build_with_proxy --build-arg "BASE_IMAGE=${BASE_IMAGE}" --build-arg "IGC_RUNTIME_IMAGE=${IGC_RUNTIME_IMAGE}" -f ci/Dockerfile.manylinux-ccache -t "${image}" .
+          elif docker image inspect "${image}" >/dev/null 2>&1; then
+            echo "Reusing ${image}"
+          else
+            docker_build_with_proxy --build-arg "BASE_IMAGE=${BASE_IMAGE}" --build-arg "IGC_RUNTIME_IMAGE=${IGC_RUNTIME_IMAGE}" -f ci/Dockerfile.manylinux-ccache -t "${image}" .
+          fi
+          echo "image=${image}" >> "${GITHUB_OUTPUT}"
+
+      - name: Build merge wheel
+        env:
+          DOCKER_IMAGE: ${{ steps.image.outputs.image }}
+          CCACHE_MAXSIZE: ${{ vars.DEEPKLOX_CCACHE_MAXSIZE || '20G' }}
+        run: |
+          set -euo pipefail
+          source ci/public_proxy.sh
+          configure_ci_proxy
+          mkdir -p logs/deepklox_ci
+          ccache_dir="$(dirname "${GITHUB_WORKSPACE}")/.deepklox-ccache/merge"
+          mkdir -p "${ccache_dir}"
+          docker run --rm --user "$(id -u):$(id -g)" \
+            -v "${GITHUB_WORKSPACE}:/workspace" \
+            -v "$(command -v uv):/usr/local/bin/uv:ro" \
+            -v "${ccache_dir}:/ccache" \
+            -e DEEPKLOX_USE_CCACHE=1 -e CCACHE_DIR=/ccache -e CCACHE_BASEDIR=/workspace \
+            -e CCACHE_COMPILERCHECK=content -e CCACHE_MAXSIZE \
+            -e http_proxy -e https_proxy -e no_proxy \
+            -e HTTP_PROXY -e HTTPS_PROXY -e NO_PROXY \
+            "${DOCKER_IMAGE}" /bin/bash /workspace/ci/public_build.sh \
+            2>&1 | tee logs/deepklox_ci/build.log
+          cp dist/*.whl logs/deepklox_ci/
+
+      - name: Upload merge build artifacts
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: deepklox-merge-build-${{ github.sha }}
+          path: |
+            logs/deepklox_ci/**
+          if-no-files-found: error
+          retention-days: 30

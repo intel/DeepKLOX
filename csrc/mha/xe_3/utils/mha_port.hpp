@@ -1,0 +1,77 @@
+/***************************************************************************************************
+ * Copyright (C) 2026 Intel Corporation, All rights reserved.
+ * SPDX-License-Identifier: BSD-3-Clause
+ **************************************************************************************************/
+// Porting adapter for the XE3 MHA kernels: collects the framework-specific
+// definitions they depend on. When porting to another framework, adapt or add
+// definitions here rather than in the kernel sources.
+#pragma once
+
+#include "../../../register_policy.h"
+// query_sm_count(queue): Xe core count of the device a queue targets.
+#include "../../../utils.h"
+
+// Namespace the MHA kernels are compiled into; keeps symbols distinct from other copies.
+#define MHA_NAMESPACE deepklox::mha
+
+// Set GRF size of kernel launch property(maximum_registers from DPC++ 2026.3, grf_size before).
+#define MHA_GRF_SIZE(N) DEEPKLOX_GRF_PROP(N)
+
+namespace MHA_NAMESPACE {
+
+// Uninitialized device memory for `count` elements of T on the device `queue` targets, taken
+// from the framework allocator (PyTorch: at::empty on the XPU caching allocator). Released on
+// the next reset() or on destruction without waiting: the caching allocator only hands the block
+// to work enqueued later on the same stream, so `queue` must be the current stream's queue.
+template <class T>
+class DeviceBuffer {
+public:
+  void reset(sycl::queue const& queue, size_t count) {
+    storage_ = at::empty({static_cast<int64_t>(count * sizeof(T))},
+                         at::TensorOptions().dtype(at::kByte).device(at::kXPU, device_index(queue)));
+  }
+
+  // Copies `count` host elements to the start of the buffer; returns once `src` may be reused.
+  void copy_from_host(T const* src, size_t count) {
+    if (count != 0) {
+      at::Tensor const host = at::from_blob(const_cast<T*>(src),
+                                            {static_cast<int64_t>(count * sizeof(T))},
+                                            at::TensorOptions().dtype(at::kByte));
+      storage_.narrow(0, 0, host.numel()).copy_(host);
+    }
+  }
+
+  T* get() const {
+    return storage_.defined() && storage_.numel() != 0 ? static_cast<T*>(storage_.data_ptr())
+                                                       : nullptr;
+  }
+
+  // Zero-fills the buffer on the device, ordered like copy_from_host; no host data involved.
+  void zero() {
+    if (storage_.defined()) {
+      storage_.zero_();
+    }
+  }
+
+  size_t size() const { return storage_.defined() ? storage_.numel() / sizeof(T) : 0; }
+
+private:
+  static c10::DeviceIndex device_index(sycl::queue const& queue) {
+    sycl::device const device = queue.get_device();
+    for (c10::DeviceIndex i = 0; i < c10::xpu::device_count(); ++i) {
+      if (c10::xpu::get_raw_device(i) == device) {
+        return i;
+      }
+    }
+    TORCH_CHECK(false, "MHA: the queue's device is not a PyTorch XPU device");
+  }
+
+  at::Tensor storage_;
+};
+
+// Called after an entry point enqueued its kernels on `queue`, before their DeviceBuffers are
+// released: no wait, the caching allocator reuses the memory only for later work on the stream,
+// and a call may be captured in an XPU graph.
+inline void sync_after_launch(sycl::queue&) {}
+
+} // namespace MHA_NAMESPACE

@@ -1,0 +1,54 @@
+.DS_store
+.vscode
+
+# Byte-compiled / optimized / DLL files
+__pycache__/
+*.py[cod]
+
+# C extensions
+*.so
+*.sycl
+
+# Generated kernel instantiations
+instantiations/
+
+# Distribution / packaging
+bin/
+build/
+develop-eggs/
+dist/
+eggs/
+lib/
+lib64/
+parts/
+sdist/
+var/
+*.egg-info/
+.installed.cfg
+*.egg
+.eggs/
+
+# IDE-related
+.idea/
+.vscode/
+
+# Dev
+venv
+*.log
+
+*.config
+
+igc_dump
+
+
+# Debug/profiling output
+zeinfo_*
+*zeinfo*
+
+
+# Local build / tool artifacts
+.gpuforge-built-kernels
+kernel-dyn-perf.txt
+
+# Benchmark regression harness output
+bench_results/
