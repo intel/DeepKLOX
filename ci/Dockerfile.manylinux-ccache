@@ -1,0 +1,60 @@
+# Copyright (C) 2026 Intel Corporation, All rights reserved.
+# SPDX-License-Identifier: BSD-3-Clause
+
+ARG BASE_IMAGE=pytorch/manylinux2_28-builder:xpu-v2.16.0-rc2
+ARG IGC_RUNTIME_IMAGE=ubuntu:24.04
+
+FROM ${IGC_RUNTIME_IMAGE} AS public-igc
+
+USER root
+
+ARG IGC_VERSION=2.43.9
+ARG IGC_BUILD=23453
+ARG NEO_VERSION=26.44.40734.8
+ARG GMM_VERSION=22.10.2
+
+RUN apt-get update && \
+	apt-get install -y --no-install-recommends ca-certificates curl libstdc++6 libzstd1 zlib1g && \
+	rm -rf /var/lib/apt/lists/*
+
+RUN cd /tmp && \
+	IGC_URL=https://github.com/intel/intel-graphics-compiler/releases/download/v${IGC_VERSION} && \
+	NEO_URL=https://github.com/intel/compute-runtime/releases/download/${NEO_VERSION} && \
+	curl -fsSLO ${IGC_URL}/intel-igc-core-2_${IGC_VERSION}+${IGC_BUILD}_amd64.deb && \
+	curl -fsSLO ${IGC_URL}/intel-igc-opencl-2_${IGC_VERSION}+${IGC_BUILD}_amd64.deb && \
+	curl -fsSLO ${NEO_URL}/intel-ocloc_${NEO_VERSION}-0_amd64.deb && \
+	curl -fsSLO ${NEO_URL}/libigdgmm12_${GMM_VERSION}_amd64.deb && \
+	printf '%s\n' \
+		"552916f771d8ec69a04e88f7c5a760f29c9cb2302dbf721ebde2144eae94817f  intel-igc-core-2_${IGC_VERSION}+${IGC_BUILD}_amd64.deb" \
+		"aec09bf2e1f30f6bfb79597a42b3f7d9935c5835c5cfbf863f28ceff48fc88d6  intel-igc-opencl-2_${IGC_VERSION}+${IGC_BUILD}_amd64.deb" \
+		"fc73b67627c85682c2f9c47266f30fe20922801a65e62f863923af07fd67617e  intel-ocloc_${NEO_VERSION}-0_amd64.deb" \
+		"053fceadb84a1d2f9a30a0d1bc9b16424b3f1a90cc49900fcd80aadcf25c8a4d  libigdgmm12_${GMM_VERSION}_amd64.deb" \
+		| sha256sum -c - && \
+	dpkg -i ./*.deb && \
+	mkdir -p /opt/public-igc/bin /opt/public-igc/lib && \
+	cp /usr/bin/ocloc-26.44.1 /opt/public-igc/bin/ocloc && \
+	for lib in \
+		/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2 \
+		/lib/x86_64-linux-gnu/libc.so.6 \
+		/lib/x86_64-linux-gnu/libm.so.6 \
+		/lib/x86_64-linux-gnu/libstdc++.so.6 \
+		/lib/x86_64-linux-gnu/libgcc_s.so.1 \
+		/lib/x86_64-linux-gnu/libz.so.1 \
+		/lib/x86_64-linux-gnu/libzstd.so.1 \
+		/usr/lib/x86_64-linux-gnu/libocloc.so \
+		/usr/lib/x86_64-linux-gnu/libigdgmm.so.12 \
+		/usr/local/lib/libiga64.so.2 \
+		/usr/local/lib/libigc.so.2 \
+		/usr/local/lib/libigdfcl.so.2 \
+		/usr/local/lib/libigc-clang.so.23.0git \
+		/usr/local/lib/libopencl-clang2.so.22.1; do \
+		cp -L "$lib" /opt/public-igc/lib/; \
+	done
+
+FROM ${BASE_IMAGE}
+
+RUN dnf install -y ccache && dnf clean all
+
+COPY --from=public-igc /opt/public-igc /opt/public-igc
+COPY ci/manylinux-ocloc.sh /usr/local/bin/ocloc
+RUN chmod 755 /usr/local/bin/ocloc && test "$(ocloc --version)" = '26.44.40734.8'

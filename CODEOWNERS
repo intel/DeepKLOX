@@ -1,0 +1,43 @@
+/setup.py @pengzhao-intel @wuxun-zhang @liangan1
+/README.md @pengzhao-intel @wuxun-zhang @liangan1
+/CMakeLists.txt @pengzhao-intel @wuxun-zhang @liangan1
+/CODEOWNERS @pengzhao-intel @wuxun-zhang @liangan1
+/requirements.txt @pengzhao-intel @wuxun-zhang @liangan1
+/Dockerfile.xpu @geqinling @pengzhao-intel @wuxun-zhang @liangan1
+
+/deepklox/ @pengzhao-intel @wuxun-zhang @liangan1
+/csrc/flash_api.cpp @pengzhao-intel @wuxun-zhang @liangan1
+/third-party/ @pengzhao-intel @wuxun-zhang @liangan1
+
+/ci/ @geqinling @pengzhao-intel @wuxun-zhang @liangan1
+/docs/ @pengzhao-intel @wuxun-zhang @liangan1
+
+# all rest kernels
+/csrc/ @pengzhao-intel @wuxun-zhang @liangan1
+
+# mha
+/csrc/mha/ @ClarkChin08 @fengyuan14 @tdeng5
+
+# moe
+/csrc/grouped_gemm/ @Eitan-Kanowitz @liangan1 @airMeng @gadmolkho
+/csrc/moe_scatter_dynamic_quant/ @Eitan-Kanowitz @liangan1 @airMeng @gadmolkho
+/csrc/moe_softmax_topk/ @Eitan-Kanowitz @liangan1 @airMeng @gadmolkho
+/csrc/router_gemm/ @Eitan-Kanowitz @liangan1 @airMeng @gadmolkho
+
+# sparse attention
+/csrc/mla/ @wuxun-zhang @YangQun1 @mingfeima @xinyu-intel
+/csrc/gated_mla/ @wuxun-zhang @YangQun1 @mingfeima @xinyu-intel
+/csrc/mqa_logits/ @wuxun-zhang @YangQun1 @mingfeima @xinyu-intel
+/csrc/kpool/ @wuxun-zhang @YangQun1 @mingfeima @xinyu-intel
+/csrc/qsa/ @wuxun-zhang @YangQun1 @mingfeima @xinyu-intel
+
+# linear attention
+/csrc/gdn/ @Elyasafb @YangQun1 @jzhoulon @gadmolkho
+/csrc/causal_conv1d @Elyasafb @YangQun1 @jzhoulon @gadmolkho
+/csrc/kda/ @YangQun1 @jzhoulon @Elyasafb @gadmolkho 
+
+# bsa
+/csrc/bsa/ @hshen14 @jianan-gu
+
+# sage attention
+/csrc/sageattn/ @hshen14 @jianan-gu

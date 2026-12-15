@@ -1,0 +1,3 @@
+# Existing DeepKlox GEMM operators; tiny shapes with reference verification.
+router_gemm --bm_name=router_smoke --m=2 --n=64 --k=128 --verify=true --iterations=1
+gated_mla_gemm --bm_name=gated_smoke --m=16 --n=256 --k=256 --verify=true --iterations=1

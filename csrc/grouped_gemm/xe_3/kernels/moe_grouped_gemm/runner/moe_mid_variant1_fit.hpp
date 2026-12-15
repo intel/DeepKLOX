@@ -1,0 +1,137 @@
+/****************************************************************************************************
+ * Copyright (C) 2026 Intel Corporation, All rights reserved.
+ * SPDX-License-Identifier: BSD-3-Clause
+ *
+ * Redistribution and use in source and binary forms, with or without
+ * modification, are permitted provided that the following conditions are met:
+ *
+ * 1. Redistributions of source code must retain the above copyright notice, this
+ * list of conditions and the following disclaimer.
+ *
+ * 2. Redistributions in binary form must reproduce the above copyright notice,
+ * this list of conditions and the following disclaimer in the documentation
+ * and/or other materials provided with the distribution.
+ *
+ * 3. Neither the name of the copyright holder nor the names of its
+ * contributors may be used to endorse or promote products derived from
+ * this software without specific prior written permission.
+ *
+ * THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+ * AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+ * IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+ * DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
+ * FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+ * DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
+ * SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
+ * CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
+ * OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+ * OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+ *
+ ***************************************************************************************************/
+
+/*! \file
+    \brief Device variant 1's own mid fit, generated data: the formula per M/e class and the swept cells.
+           Read by mid_mask_with_variant1_fit (moe_kernel_flavor_select.hpp) for DeviceClass::kVariant1 only. */
+
+#pragma once
+
+#include <iterator>
+
+#include "grouped_gemm/xe_3/kernels/moe_grouped_gemm/runner/moe_kernel_flavor_select_mid_tables.hpp"  // MidFormulaClass, kMidFormulaTerms, MidSweepCell
+
+namespace deepklox::moe {
+
+// Device variant 1's own MidFormula classes, the fitted ones only; the other classes' bits keep layers 1-3.
+struct MidVariant1FormulaClass { MidFormulaClass bits; float coefficients[kMidFormulaTerms]; };
+struct MidVariant1Formula {
+  int a_bits;
+  int b_bits;
+  int class_count;  // classes[0, class_count) are fitted
+  MidVariant1FormulaClass classes[std::size(kMidFormulaClasses)];
+};
+
+inline constexpr MidVariant1Formula kMidVariant1Formulas[] = {
+    // mxfp4_moe: 11 of 12 classes fitted
+    {4, 4, 11, {
+        {{0, 7}, {6.64219f, -0.0371587f, 0.241336f, -0.103382f, 0.00237175f, 0.847233f, -0.343587f, -0.302386f, 0.348196f, -0.130135f, -0.509506f}},  // [129,193)
+        {{8, 15}, {6.22946f, -0.0549901f, 0.313083f, -0.0263321f, -0.0321189f, 1.11259f, -0.064695f, -0.404746f, 0.234825f, -0.075759f, -0.677968f}},  // [193,257)
+        {{16, 19}, {0.224157f, -0.115506f, 0.16429f, 0.749865f, -0.138643f, 0.627108f, 1.33914f, 0.0845732f, 0.533129f, 0.217216f, -0.433542f}},  // [257,289)
+        {{20, 23}, {-3.6874f, 0.0739154f, 0.635492f, 0.319226f, -0.164599f, 0.852607f, 0.798061f, 0.659502f, 1.06754f, 0.0504269f, -0.0191793f}},  // [289,321)
+        {{24, 31}, {-2.53217f, 0.262005f, 0.831433f, 0.166234f, 0.00356415f, 0.268364f, -0.12117f, 2.64414f, -0.593563f, 0.886962f, 2.23906f}},  // [321,385)
+        {{40, 47}, {-1.01896f, 0.171524f, 0.503f, -0.59757f, 0.0416162f, 0.192512f, -0.429274f, 1.88085f, -0.239783f, 1.09842f, 2.74826f}},  // [449,513)
+        {{48, 51}, {-0.96585f, -0.394627f, 0.48761f, 0.488915f, -0.298454f, 1.33072f, 1.35841f, 0.785943f, 0.297385f, 0.789539f, 0.462151f}},  // [513,545)
+        {{52, 55}, {-3.92865f, 0.00685869f, 0.0875181f, -0.0567274f, -0.384891f, 1.32266f, 1.11877f, 0.44616f, 0.404329f, -0.0729509f, 1.08042f}},  // [545,577)
+        {{56, 63}, {-4.76206f, -0.141716f, 0.0393271f, 0.550165f, -0.218598f, 0.033146f, 0.786781f, 1.51722f, 0.424671f, 0.858204f, 1.62502f}},  // [577,641)
+        {{64, 71}, {-4.55749f, -0.0928666f, 0.813816f, -0.320807f, -0.175836f, 2.01077f, -0.404342f, 1.07387f, 0.088946f, 1.79421f, -0.00633746f}},  // [641,705)
+        {{72, 78}, {-4.09848f, -0.153627f, 0.550004f, -0.869088f, -0.137394f, 1.86855f, -0.112587f, 0.784038f, -0.803298f, 1.52221f, 0.186262f}},  // [705,761)
+    }},
+    // mxfp8_e4m3_moe: 12 of 12 classes fitted
+    {8, 8, 12, {
+        {{0, 7}, {5.14865f, 0.00215595f, 0.429877f, -0.161203f, 0.0481296f, 1.2215f, -0.1129f, -0.525115f, 0.455692f, -0.0818314f, -0.852375f}},  // [129,193)
+        {{8, 15}, {5.09336f, -0.0182338f, 0.449982f, -0.14774f, 0.0454837f, 1.2778f, -0.0570158f, -0.547771f, 0.41837f, -0.110358f, -0.881351f}},  // [193,257)
+        {{16, 19}, {5.08806f, -0.0558405f, 0.104581f, 0.158506f, -0.0631319f, 0.314514f, 0.435035f, 0.0865166f, 0.0110809f, 0.0539446f, -0.16913f}},  // [257,289)
+        {{20, 23}, {-0.375006f, -0.0851243f, 0.804582f, 0.501645f, 0.000917005f, 0.911623f, 1.0445f, 0.530985f, 0.130056f, 0.333019f, 0.427979f}},  // [289,321)
+        {{24, 31}, {-0.421778f, 0.0923269f, 0.527801f, 0.54589f, 0.040636f, -0.114579f, -0.140371f, 1.93699f, -0.362393f, -0.161368f, 2.57825f}},  // [321,385)
+        {{32, 39}, {1.78662f, -0.0584631f, 0.0396963f, 0.839249f, 0.0744996f, 0.0400477f, 0.252689f, 0.245792f, 0.143369f, 0.0245778f, 0.632024f}},  // [385,449)
+        {{40, 47}, {-0.650262f, 0.106549f, 0.517826f, 0.33964f, 0.0373f, -0.154003f, -0.0157659f, 1.95705f, -0.503405f, 0.0810273f, 2.56781f}},  // [449,513)
+        {{48, 51}, {1.47714f, -0.212973f, 0.432149f, 0.549861f, -0.0826254f, 1.31318f, 1.40225f, 0.617161f, -0.0734663f, 0.0852506f, 0.150037f}},  // [513,545)
+        {{52, 55}, {0.298068f, -0.72282f, -0.405094f, 0.166698f, -0.220425f, 1.09466f, 0.896903f, 1.55616f, 1.0501f, -0.951077f, 0.00765012f}},  // [545,577)
+        {{56, 63}, {0.265904f, -0.0374842f, 0.20629f, 0.815412f, -0.0710978f, 0.282753f, 1.10829f, 0.212913f, 0.796859f, -0.153389f, 0.692443f}},  // [577,641)
+        {{64, 71}, {-1.49395f, 0.175246f, 0.476083f, 1.25426f, -0.00128459f, -0.00241597f, -0.148998f, 1.2847f, -0.398242f, -0.239603f, 2.14258f}},  // [641,705)
+        {{72, 78}, {-2.29979f, 0.093801f, 0.372006f, 0.984027f, -0.0592751f, 0.217129f, 0.403962f, 1.12258f, 0.0532428f, -0.791292f, 2.06237f}},  // [705,761)
+    }},
+};
+
+// Device variant 1's own sweep tables, one per fitted dtype on its grid (the values below: their range is its
+// box, and a launch's corners are its bracketing values); mid_mask_with_variant1_fit takes only their fitted
+// classes' bits.
+inline constexpr int kMidVariant1GridN[] = {1536, 2048, 3072, 4096, 5120, 7168};
+inline constexpr int kMidVariant1GridK[] = {2048, 4096, 7168};
+inline constexpr int kMidVariant1GridE[] = {64, 256, 512};
+using MidVariant1SweepTable = MidSweepGrid<std::size(kMidVariant1GridN), std::size(kMidVariant1GridK), std::size(kMidVariant1GridE)>;
+inline constexpr MidVariant1SweepTable kMidVariant1SweepTables[] = {
+    // mxfp4_moe
+    {MemoryConfig::kLarge, 4, 4, {
+        {{{{0x0000ff000000ffff, 0x0000000000000000}, {0xff000000fff00000, 0x0000000000000000}}, {{0x0000ffffff0000ff, 0x0000000000000000}, {0xff00000000ffff00, 0x0000000000000000}}, {{0x0000ffffff000008, 0x0000000000000000}, {0xff00000000ffff00, 0x0000000000000000}}},  // N 1536 K 2048
+         {{{0x000008000000ffff, 0x0000000000000000}, {0xff000000fff00000, 0x0000000000000000}}, {{0x0000ffffff000008, 0x0000000000000000}, {0xff00000000ffff00, 0x0000000000000000}}, {{0x0000ffffff000000, 0x0000000000000000}, {0xff00000000ffffff, 0x0000000000000000}}},  // N 1536 K 4096
+         {{{0xffffffffff000808, 0x0000000000000000}, {0x0000000000f00000, 0x0000000000000000}}, {{0xffffffffff000000, 0x0000000000000000}, {0x0000000000ffffff, 0x0000000000000000}}, {{0x0000ffffff000000, 0x0000000000000000}, {0xff00000000ffffff, 0x0000000000000000}}}},  // N 1536 K 7168
+        {{{{0x000008000000ffff, 0x0000000000000000}, {0xff000000fff00000, 0x0000000000000000}}, {{0x0000ff000000ffff, 0x0000000000000000}, {0xff000000fff00000, 0x0000000000000000}}, {{0x0000ff000000ffff, 0x0000000000000000}, {0xff000000fff00000, 0x0000000000000000}}},  // N 2048 K 2048
+         {{{0x000000000000ffff, 0x0000000000000000}, {0xfffffffffff00000, 0x0000000000000000}}, {{0x000000000000ffff, 0x0000000000000000}, {0xfffffffffff00000, 0x0000000000000000}}, {{0x000000000000ffff, 0x0000000000000000}, {0xfffffffffff00000, 0x0000000000000000}}},  // N 2048 K 4096
+         {{{0x000000000000ffff, 0x0000000000000000}, {0xfffffffffff00000, 0x0000000000000000}}, {{0x000000000000ffff, 0x0000000000000000}, {0xfffffffffff00000, 0x0000000000000000}}, {{0x000000000000ffff, 0x0000000000000000}, {0xfffffffffff00000, 0x0000000000000000}}}},  // N 2048 K 7168
+        {{{{0x0010f9200000ffff, 0x0000000000000000}, {0xffcf0003ffff0000, 0x0000000000007fff}}, {{0x0000f9e00000ffff, 0x0000000000000000}, {0xffff0003ffff0000, 0x0000000000007fff}}, {{0x0000ffe0000008ff, 0x0000000000000000}, {0xffff0003ffff0000, 0x0000000000007fff}}},  // N 3072 K 2048
+         {{{0x005f8020000fffff, 0x0000000000000000}, {0xff000f03fff00000, 0x0000000000007fff}}, {{0x00008000f800ffff, 0x0000000000000000}, {0xffff0fff03ff0000, 0x0000000000007fff}}, {{0x00008820f80cffff, 0x0000000000000000}, {0xffff010303f10000, 0x0000000000007fff}}},  // N 3072 K 4096
+         {{{0xffcfffffff0fffff, 0x0000000000006220}, {0x0010000000f00000, 0x0000000000000003}}, {{0xffcfffffff0fffff, 0x0000000000000000}, {0x0010000000f00000, 0x0000000000007fff}}, {{0xffcfffffffff0808, 0x0000000000000000}, {0x0010000000000000, 0x0000000000007fff}}}},  // N 3072 K 7168
+        {{{{0x000089e0000fffff, 0x0000000000000000}, {0xffff0003fff00000, 0x0000000000007fff}}, {{0x0000ffe04001ffff, 0x0000000000000000}, {0xffff00030ffc0000, 0x0000000000007fff}}, {{0x0000ffe04000ffff, 0x0000000000000000}, {0xffff00030fff0000, 0x0000000000007fff}}},  // N 4096 K 2048
+         {{{0x00100000000fffff, 0x0000000000000000}, {0xffcffffffff00000, 0x0000000000007fff}}, {{0x00000000000fffff, 0x0000000000000000}, {0xfffffffffff00000, 0x0000000000007fff}}, {{0x000000000001ffff, 0x0000000000000000}, {0xfffffffffffc0000, 0x0000000000007fff}}},  // N 4096 K 4096
+         {{{0x00050000000fffff, 0x0000000000000000}, {0xfff0fffffff00000, 0x0000000000007fff}}, {{0x000f0000000fffff, 0x0000000000000000}, {0xfff0fffffff00000, 0x0000000000007fff}}, {{0x000f0000000fffff, 0x0000000000000000}, {0xfff0fffffff00000, 0x0000000000007fff}}}},  // N 4096 K 7168
+        {{{{0x000fffffff00ffff, 0x0000000000007fff}, {0xfff0000000ff0000, 0x0000000000000000}}, {{0x0000ffffff00ffff, 0x0000000000007fff}, {0xffff000000ff0000, 0x0000000000000000}}, {{0x0000ffffff00ffff, 0x0000000000007fff}, {0xffff000000ff0000, 0x0000000000000000}}},  // N 5120 K 2048
+         {{{0x000f88e2fa0fffff, 0x0000000000000000}, {0xfff0010000f00000, 0x0000000000007fff}}, {{0x000fffffffffffff, 0x0000000000000000}, {0xfff0000000000000, 0x0000000000007fff}}, {{0x000fffffff0fffff, 0x0000000000000000}, {0xfff0000000f00000, 0x0000000000007fff}}},  // N 5120 K 4096
+         {{{0x000fffffffffffff, 0x00000000000000ff}, {0xfff0000000000000, 0x0000000000007f00}}, {{0x00ffffffffffffff, 0x0000000000007fff}, {0xff00000000000000, 0x0000000000000000}}, {{0x00ffffffffffffff, 0x0000000000007fff}, {0xff00000000000000, 0x0000000000000000}}}},  // N 5120 K 7168
+        {{{{0x0000ffffff00ffff, 0x0000000000000000}, {0xff00000000f00000, 0x0000000000000000}}, {{0x0000ffffff00ffff, 0x0000000000000000}, {0xff00000000f00000, 0x0000000000000000}}, {{0x0000ffffff00ffff, 0x0000000000000000}, {0xff00000000f00000, 0x0000000000000000}}},  // N 7168 K 2048
+         {{{0x0000ffffffffffff, 0x0000000000000000}, {0xff00000000000000, 0x0000000000000000}}, {{0x0000ffffffffffff, 0x0000000000000000}, {0xff00000000000000, 0x0000000000000000}}, {{0x0000ffffffffffff, 0x0000000000000000}, {0xff00000000000000, 0x0000000000000000}}},  // N 7168 K 4096
+         {{{0xffffffffffffffff, 0x0000000000000000}, {0x0000000000000000, 0x0000000000000000}}, {{0xffffffffffffffff, 0x0000000000000000}, {0x0000000000000000, 0x0000000000000000}}, {{0xffffffffffffffff, 0x0000000000000000}, {0x0000000000000000, 0x0000000000000000}}}}  // N 7168 K 7168
+    }},
+    // mxfp8_e4m3_moe
+    {MemoryConfig::kLarge, 8, 8, {
+        {{{{0x00f008000800ffff, 0x0000000000000000}, {0xff00000000f00000, 0x0000000000000000}}, {{0x0000ffffff000008, 0x0000000000000000}, {0xfff0000000ffff00, 0x0000000000000000}}, {{0x0000ffffff000000, 0x0000000000000000}, {0xfff0000000ffffff, 0x0000000000000000}}},  // N 1536 K 2048
+         {{{0xffffffffff00ffff, 0x0000000000000000}, {0x0000000000f00000, 0x0000000000000000}}, {{0xff00ffffff000000, 0x0000000000000000}, {0x00f0000000ffffff, 0x0000000000000000}}, {{0xff00fffffff00000, 0x0000000000000000}, {0x00f000000000ffff, 0x0000000000000000}}},  // N 1536 K 4096
+         {{{0xfffffffffff00000, 0x0000000000000000}, {0x000000000000ffff, 0x0000000000000000}}, {{0xff00fffffff00000, 0x0000000000000000}, {0x00f000000000ffff, 0x0000000000000000}}, {{0xff00fffffff00000, 0x0000000000000000}, {0x00f000000000ffff, 0x0000000000000000}}}},  // N 1536 K 7168
+        {{{{0x000000000020ffff, 0x0000000000000000}, {0xffffffffff000000, 0x0000000000000000}}, {{0x000000000000ffff, 0x0000000000000000}, {0xfffffffffff00000, 0x0000000000000000}}, {{0x00000000ff00ffff, 0x0000000000000000}, {0xffffff0000f00000, 0x0000000000000000}}},  // N 2048 K 2048
+         {{{0x081000000000ffff, 0x0000000000000000}, {0x00c0fffffff00000, 0x0000000000000000}}, {{0x0000ffffff00ffff, 0x0000000000000000}, {0xfff0000000f00000, 0x0000000000000000}}, {{0x0000ffffff00ffff, 0x0000000000000000}, {0xfff0000000f00000, 0x0000000000000000}}},  // N 2048 K 4096
+         {{{0x000000000000ffff, 0x0000000000000000}, {0xfffffffffff00000, 0x0000000000000000}}, {{0x0000ffffffffffff, 0x0000000000000000}, {0xfff0000000000000, 0x0000000000000000}}, {{0x0000ffffffffffff, 0x0000000000000000}, {0xfff0000000000000, 0x0000000000000000}}}},  // N 2048 K 7168
+        {{{{0x00fd80e0400fffff, 0x0000000000000000}, {0xff000f030ff00000, 0x0000000000007fff}}, {{0x0800fffff800ffff, 0x0000000000000000}, {0x00ff000003ff0000, 0x0000000000007fff}}, {{0x0000ffffff0cffff, 0x0000000000000000}, {0xffff000000f10000, 0x0000000000007fff}}},  // N 3072 K 2048
+         {{{0xff0fffffffffffff, 0x0000000000006220}, {0x00f0000000000000, 0x0000000000000003}}, {{0xff0fffffffffffff, 0x00000000000020ff}, {0x00f0000000000000, 0x0000000000000300}}, {{0xff0fffffffffffff, 0x00000000000060ff}, {0x00f0000000000000, 0x0000000000000300}}},  // N 3072 K 4096
+         {{{0xff1fffffffffffff, 0x00000000000060ff}, {0x00c0000000000000, 0x0000000000000300}}, {{0xff0fffffffffffff, 0x0000000000007fff}, {0x00f0000000000000, 0x0000000000000000}}, {{0xff0fffffffffffff, 0x0000000000007fff}, {0x00f0000000000000, 0x0000000000000000}}}},  // N 3072 K 7168
+        {{{{0x00100000002fffff, 0x0000000000000000}, {0xffcfffffff000000, 0x0000000000007fff}}, {{0x00000003000fffff, 0x0000000000000000}, {0xffffffe0fff00000, 0x0000000000007fff}}, {{0x00000003000fffff, 0x0000000000000000}, {0xffffffe0fff00000, 0x0000000000007fff}}},  // N 4096 K 2048
+         {{{0x000f00ff00ffffff, 0x0000000000000000}, {0xfff0ff00ff000000, 0x0000000000007fff}}, {{0x080f00ff00ffffff, 0x0000000000000000}, {0x00f0ff00ff000000, 0x0000000000007fff}}, {{0x000f00ff000fffff, 0x0000000000000000}, {0xfff0ff00fff00000, 0x0000000000007fff}}},  // N 4096 K 4096
+         {{{0x000f00ff00ffffff, 0x0000000000000000}, {0xfff0ff00ff000000, 0x0000000000007fff}}, {{0x000f00ff00ffffff, 0x0000000000000000}, {0xfff0ff00ff000000, 0x0000000000007fff}}, {{0x081f00ff00ffffff, 0x0000000000000000}, {0x00c0ff00ff000000, 0x0000000000007fff}}}},  // N 4096 K 7168
+        {{{{0x000fffffff0fffff, 0x0000000000000000}, {0xfff0000000f00000, 0x0000000000007fff}}, {{0x000fffffffffffff, 0x00000000000000ff}, {0xfff0000000000000, 0x0000000000007f00}}, {{0x000fffffffffffff, 0x00000000000000ff}, {0xfff0000000000000, 0x0000000000007f00}}},  // N 5120 K 2048
+         {{{0xffffffffffffffff, 0x00000000000020ff}, {0x0000000000000000, 0x0000000000000300}}, {{0xffffffffffffffff, 0x0000000000007fff}, {0x0000000000000000, 0x0000000000000000}}, {{0xffffffffffffffff, 0x0000000000007fff}, {0x0000000000000000, 0x0000000000000000}}},  // N 5120 K 4096
+         {{{0xffffffffffffffff, 0x0000000000007fff}, {0x0000000000000000, 0x0000000000000000}}, {{0xffffffffffffffff, 0x00000000000060ff}, {0x0000000000000000, 0x0000000000000300}}, {{0xffffff20ffff0808, 0x0000000000000300}, {0x0000000300000000, 0x00000000000060ff}}}},  // N 5120 K 7168
+        {{{{0x001fffffffffffff, 0x0000000000000000}, {0xffc0000000000000, 0x0000000000000000}}, {{0x0000ffffffffffff, 0x0000000000000000}, {0xfff0000000000000, 0x0000000000000000}}, {{0x0000ffffffffffff, 0x0000000000000000}, {0xfff0000000000000, 0x0000000000000000}}},  // N 7168 K 2048
+         {{{0xffffffffffffffff, 0x0000000000000000}, {0x0000000000000000, 0x0000000000000000}}, {{0xffffffffffffffff, 0x0000000000000000}, {0x0000000000000000, 0x0000000000000000}}, {{0xffffffffffffffff, 0x0000000000000000}, {0x0000000000000000, 0x0000000000000000}}},  // N 7168 K 4096
+         {{{0xffffffffffffffff, 0x0000000000000000}, {0x0000000000000000, 0x0000000000000000}}, {{0xffffffffffffffff, 0x0000000000000000}, {0x0000000000000000, 0x0000000000000000}}, {{0xffffffffffffffff, 0x0000000000000000}, {0x0000000000000000, 0x0000000000000000}}}}  // N 7168 K 7168
+    }},
+};
+
+}  // namespace deepklox::moe

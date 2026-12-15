@@ -1,0 +1,22 @@
+// Copyright (C) 2026 Intel Corporation, All rights reserved.
+// SPDX-License-Identifier: BSD-3-Clause
+#pragma once
+
+#include <ATen/ATen.h>
+#include <optional>
+#include <tuple>
+
+at::Tensor hc_silu(const at::Tensor &input, int64_t hc_count);
+
+at::Tensor hc_gate_mix(const at::Tensor &input, const at::Tensor &gate,
+                       int64_t hc_count);
+
+at::Tensor hc_combine(const at::Tensor &residual,
+                      const at::Tensor &block_output,
+                      const std::optional<at::Tensor> &injection,
+                      int64_t hc_count);
+
+std::tuple<at::Tensor, at::Tensor>
+hc_combine_norm(const at::Tensor &residual, const at::Tensor &block_output,
+                const std::optional<at::Tensor> &injection,
+                const at::Tensor &weight, double epsilon, int64_t hc_count);

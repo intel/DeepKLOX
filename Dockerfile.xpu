@@ -1,0 +1,88 @@
+# Copyright (C) 2026 Intel Corporation
+# SPDX-License-Identifier: BSD-3-Clause
+
+FROM ubuntu:24.04 AS deepklox-base
+
+ARG PYTHON_VERSION=3.14
+ARG PIP_EXTRA_INDEX_URL="https://download.pytorch.org/whl/test/xpu"
+# 0.5.0 ships icpx 2026.2, the first public release with sycl::...::architecture::intel_gpu_cri.
+ARG INTEL_OMIX_VERSION=0.5.0
+ARG UV_VERSION=0.9.7
+ARG DEBIAN_FRONTEND=noninteractive
+
+# g++ provides the libstdc++ headers icpx compiles against.
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends \
+    ca-certificates \
+    ccache \
+    curl \
+    g++ \
+    git \
+    gnupg \
+    python3.12 \
+    python3.12-dev \
+    python3.12-venv && \
+    rm -rf /var/lib/apt/lists/*
+
+# oneAPI compiler and GPU runtime from the public Intel GPU repository.
+RUN curl -fsSL https://repositories.intel.com/gpu/intel-graphics.key | \
+        gpg --yes --dearmor --output /usr/share/keyrings/intel-graphics.gpg && \
+    echo "deb [arch=amd64 signed-by=/usr/share/keyrings/intel-graphics.gpg] https://repositories.intel.com/gpu/ubuntu noble/intel-omix/${INTEL_OMIX_VERSION} unified" \
+        > /etc/apt/sources.list.d/intel-gpu-noble.list && \
+    apt-get update -o APT::Update::Error-Mode=any && \
+    apt-get install -y --no-install-recommends intel-omix-dev && \
+    /opt/intel/oneapi/compiler/latest/bin/icpx --version && \
+    rm -rf /var/lib/apt/lists/*
+
+# OMIX 0.5.0's IGC 2.41 crashes AOT-compiling some CRI kernels (mqa_logits);
+# overlay the public IGC 2.43.9 / ocloc 26.44 release (libs go to /usr/local/lib).
+ARG IGC_VERSION=2.43.9
+ARG IGC_BUILD=23453
+ARG NEO_VERSION=26.44.40734.8
+ARG GMM_VERSION=22.10.2
+RUN cd /tmp && \
+    IGC_URL=https://github.com/intel/intel-graphics-compiler/releases/download/v${IGC_VERSION} && \
+    NEO_URL=https://github.com/intel/compute-runtime/releases/download/${NEO_VERSION} && \
+    curl -fsSLO ${IGC_URL}/intel-igc-core-2_${IGC_VERSION}+${IGC_BUILD}_amd64.deb && \
+    curl -fsSLO ${IGC_URL}/intel-igc-opencl-2_${IGC_VERSION}+${IGC_BUILD}_amd64.deb && \
+    curl -fsSLO ${NEO_URL}/intel-ocloc_${NEO_VERSION}-0_amd64.deb && \
+    curl -fsSLO ${NEO_URL}/libigdgmm12_${GMM_VERSION}_amd64.deb && \
+    printf '%s\n' \
+        "552916f771d8ec69a04e88f7c5a760f29c9cb2302dbf721ebde2144eae94817f  intel-igc-core-2_${IGC_VERSION}+${IGC_BUILD}_amd64.deb" \
+        "aec09bf2e1f30f6bfb79597a42b3f7d9935c5835c5cfbf863f28ceff48fc88d6  intel-igc-opencl-2_${IGC_VERSION}+${IGC_BUILD}_amd64.deb" \
+        "fc73b67627c85682c2f9c47266f30fe20922801a65e62f863923af07fd67617e  intel-ocloc_${NEO_VERSION}-0_amd64.deb" \
+        "053fceadb84a1d2f9a30a0d1bc9b16424b3f1a90cc49900fcd80aadcf25c8a4d  libigdgmm12_${GMM_VERSION}_amd64.deb" \
+        | sha256sum -c - && \
+    dpkg -i ./*.deb && \
+    rm -f ./*.deb && \
+    ocloc --version
+
+ENV ONEAPI_ROOT="/opt/intel/oneapi"
+ENV CMPLR_ROOT="${ONEAPI_ROOT}/compiler/latest"
+ENV MKLROOT="${ONEAPI_ROOT}/mkl/latest"
+ENV PATH="${ONEAPI_ROOT}/compiler/latest/bin:${PATH}"
+
+ENV VIRTUAL_ENV="/opt/venv"
+ENV UV_PYTHON_INSTALL_DIR="/opt/uv/python"
+RUN python3.12 -m venv /tmp/uv-bootstrap && \
+    /tmp/uv-bootstrap/bin/pip install --no-cache-dir uv==${UV_VERSION} && \
+    /tmp/uv-bootstrap/bin/uv python install ${PYTHON_VERSION} && \
+    /tmp/uv-bootstrap/bin/uv venv --python ${PYTHON_VERSION} --no-python-downloads ${VIRTUAL_ENV} && \
+    /tmp/uv-bootstrap/bin/uv pip install --python ${VIRTUAL_ENV}/bin/python uv==${UV_VERSION} && \
+    rm -rf /tmp/uv-bootstrap
+ENV PATH="${VIRTUAL_ENV}/bin:${PATH}"
+
+ENV UV_HTTP_TIMEOUT=500
+ENV PIP_EXTRA_INDEX_URL=${PIP_EXTRA_INDEX_URL}
+ENV UV_EXTRA_INDEX_URL=${PIP_EXTRA_INDEX_URL}
+# The torch index carries an old cmake (3.25); let uv pick the best version across indexes like pip.
+ENV UV_INDEX_STRATEGY="unsafe-best-match"
+ENV UV_LINK_MODE="copy"
+
+# Non-root runtime user; it owns the venv so `uv pip install` works without root.
+ARG USERNAME=deepklox
+RUN useradd -m -s /bin/bash -G video ${USERNAME} && \
+    chown -R ${USERNAME}:${USERNAME} ${VIRTUAL_ENV}
+
+USER ${USERNAME}
+WORKDIR /home/${USERNAME}
