@@ -360,7 +360,8 @@ def conv_ref(x, state, weight, silu=True, with_state=True, history_dtype=None):
     weight [dim, W] -> (y [..., T, dim], the last taps inputs, or None without
     `with_state`); leading dims are sequences. Windows chained through that
     state give the same y. `history_dtype`: the state is read rounded to it, as
-    the Xe3p kernel reads a float32 pool for bf16 x."""
+    the Xe3p kernel reads a float32 pool for bf16 x; taps carried into the
+    returned state keep their value."""
     hist = torch.cat([state.float(), x.float()], dim=-1)
     if history_dtype is not None:
         taps = state.size(-1)
@@ -373,6 +374,8 @@ def conv_ref(x, state, weight, silu=True, with_state=True, history_dtype=None):
     if silu:
         y = F.silu(y)
     last = hist[..., hist.size(-1) - (W - 1) :].clone() if with_state else None
+    if with_state and history_dtype is not None and T < taps:
+        last[..., : taps - T] = state[..., T:]
     return y.transpose(-1, -2), last
 
 
@@ -524,15 +527,15 @@ def gdn_io_bytes(T, H, HV, K, V, N, dtype, gate_dtype, state_dtype=torch.float32
     )
 
 
-def conv_io_bytes(T, dim, W, N, dtype, read_state, state_dtype, write_cols=None):
-    """x read + y write + weights + conv state write (and read if it is used),
-    the state in `state_dtype`: the taps (W - 1) columns are read, `write_cols`
-    (default the taps) written."""
+def conv_io_bytes(T, dim, W, N, dtype, read_seqs, state_dtype, write_cols=None):
+    """x read + y write + weights + the conv state write of N sequences and the
+    read of the `read_seqs` that continue a history, the state in `state_dtype`:
+    the taps (W - 1) columns are read, `write_cols` (default the taps) written."""
     e = torch.finfo(dtype).bits // 8
     se = torch.finfo(state_dtype).bits // 8
     taps = W - 1
-    cols = (taps if write_cols is None else write_cols) + (taps if read_state else 0)
-    return 2 * T * dim * e + dim * W * e + N * dim * cols * se
+    cols = taps if write_cols is None else write_cols
+    return 2 * T * dim * e + dim * W * e + (N * cols + read_seqs * taps) * dim * se
 
 
 # ----------------------------------------------------------------------------
@@ -680,13 +683,16 @@ def xe3p_prefill_routes_to_recurrent(B, max_seqlen, s, state_dtype, fused_gating
     return 1 <= max_seqlen <= cutoff and s.K in (32, 64, 128)
 
 
-def runs_chunk_kernel(B, S, s, device, state_dtype, fused_gating):
+def runs_chunk_kernel(B, S, s, device, state_dtype, fused_gating, host_offsets=True):
     """Whether a prefill of B sequences of S tokens can run the Xe3p chunk kernel,
     the one with the factored and exact decay paths: not on another backend, and
-    not when the op surely routes it to the recurrent kernel. Whether the single
-    launch or the recurrent kernel took it shows only in the trace (finish)."""
+    not when the op surely routes it to the recurrent kernel (never a batch of two
+    or more without `host_offsets`). Whether the single launch or the recurrent
+    kernel took it shows only in the trace (finish)."""
     if _prefill_backend(device) != "xe3p":
         return False
+    if not host_offsets and B > 1:
+        return True
     return not xe3p_prefill_routes_to_recurrent(B, S, s, state_dtype, fused_gating)
 
 
@@ -734,12 +740,15 @@ def prefill_mem_bytes(
     state_dtype=torch.float32,
     conv_state_dtype=None,
     fused_gating=True,
+    host_offsets=True,
 ):
     """Peak device bytes of prefill_case for `ops` ({op}): its tensors, the q/k/v
     a conv call returns, the Xe3p workspace, the check's temporaries (`check`)
     and normalizing q/k before the call (`conv_norm`: --l2norm conv or
-    --gdn-core). The conv state is in `conv_state_dtype` (default `dtype`). The
-    caller adds the flush buffer (2x L2); est_gib is compared with peak_gib."""
+    --gdn-core). The conv state is in `conv_state_dtype` (default `dtype`).
+    Without `host_offsets` a batch of two or more sequences never takes the
+    tiny route, so it always needs the workspace. The caller adds the flush
+    buffer (2x L2); est_gib is compared with peak_gib."""
     T = B * S
     e = torch.finfo(dtype).bits // 8
     se = torch.finfo(conv_state_dtype or dtype).bits // 8
@@ -773,7 +782,13 @@ def prefill_mem_bytes(
         need += 2 * T * s.HV * 4 + 2 * op_state + T * s.HV * s.V * e
         run = max(
             xe3p_prefill_workspace_bytes(
-                T, B, s, e, state_dtype=state_dtype, fused_gating=fused_gating
+                T,
+                B,
+                s,
+                e,
+                recurrent=host_offsets or B == 1,
+                state_dtype=state_dtype,
+                fused_gating=fused_gating,
             ),
             state - op_state,
         )
@@ -947,7 +962,7 @@ def base_row(phase, op, B, S, s, args, gate_mode="-"):
         decode_state = args.decode_state
     # pregen gates go in precomputed, with the in-kernel gating off.
     gating = "precomputed" if args.gdn_core or gate_mode == "pregen" else "fused"
-    return dict(
+    row = dict(
         phase=phase,
         op=op,
         gating=gating,
@@ -969,6 +984,11 @@ def base_row(phase, op, B, S, s, args, gate_mode="-"):
         check="-",
         conv_backend="-",
     )
+    if phase == "prefill" and args.no_host_offsets:
+        row["host_offsets"] = "off"
+    if phase == "prefill" and op != "gdn" and args.conv_history:
+        row["conv_history"] = "on"
+    return row
 
 
 def probe_conv_declined(conv):
@@ -995,6 +1015,14 @@ def want_check(args, ntok):
 # ----------------------------------------------------------------------------
 # Prefill: causal_conv1d_fn / chunk_gated_delta_rule / both
 # ----------------------------------------------------------------------------
+def conv_history_check_bytes(args, op, check, B, s):
+    """--conv-history: two copies of the conv-state pool in the conv check, the
+    one it starts from and the written pool gathered in slot order."""
+    if not (args.conv_history and check and op == "conv"):
+        return 0
+    return 2 * B * s.dim * (s.W - 1) * args.conv_state_torch_dtype.itemsize
+
+
 def prefill_case(row, args, dtype, op, B, S, s, timing):
     device = args.device
     T = B * S
@@ -1018,9 +1046,11 @@ def prefill_case(row, args, dtype, op, B, S, s, timing):
             sd,
             args.conv_state_torch_dtype,
             fused_gating=fused_gating,
+            host_offsets=not args.no_host_offsets,
         )
         + get_l2_flush_size()
-        + writeback_bytes(args),
+        + writeback_bytes(args)
+        + conv_history_check_bytes(args, op, check, B, s),
         args,
     ):
         return row
@@ -1035,13 +1065,25 @@ def prefill_case(row, args, dtype, op, B, S, s, timing):
         weight = torch.randn(s.dim, s.W, dtype=dtype, device=device) * 0.3
         # Prepacked once, as vLLM would at load.
         weight_tm = prepack_causal_conv1d_weight(weight)
-        cstate = vllm_conv_state(B, s, args.conv_state_torch_dtype, device)
+        cstate = vllm_conv_state(
+            B, s, args.conv_state_torch_dtype, device, random=args.conv_history
+        )
+    conv_slots = conv_history = cstate0 = None
+    history_seqs = 0
+    if args.conv_history and op != "gdn":
+        # vLLM's call: slot ids, and new sequences mixed with continuing ones.
+        conv_slots = torch.arange(B - 1, -1, -1, dtype=torch.int32, device=device)
+        conv_history = torch.arange(B, device=device) % 2 == 0
+        history_seqs = (B + 1) // 2  # the sequences conv_history continues
+        if check and op == "conv":
+            cstate0 = cstate.clone()
     qsl = torch.arange(0, T + 1, S, dtype=torch.int32, device=device)
     cu64 = qsl.to(torch.int64)
-    # vLLM holds query_start_loc on the host too; passing it keeps the conv and
-    # GDN ops from reading the offsets back on every call.
-    cu64_cpu = cu64.cpu()
-    qsl_cpu = qsl.cpu()
+    # Host copies of the offsets let a batch of two or more sequences take the
+    # tiny route, and the ops check the offsets from them. vLLM passes none
+    # (--no-host-offsets).
+    cu64_cpu = None if args.no_host_offsets else cu64.cpu()
+    qsl_cpu = None if args.no_host_offsets else qsl.cpu()
 
     a = b = A_log = dt_bias = h0 = state0 = o = ht = None
     if op != "conv":
@@ -1060,7 +1102,13 @@ def prefill_case(row, args, dtype, op, B, S, s, timing):
                 (a, b), A_log, dt_bias = precomputed_gates(a, b), None, None
         # Once per row: the e2e and device passes draw the same seeded gates.
         if "d_p50_nats" not in row and runs_chunk_kernel(
-            B, S, s, torch.device(device), sd, fused_gating
+            B,
+            S,
+            s,
+            torch.device(device),
+            sd,
+            fused_gating,
+            host_offsets=not args.no_host_offsets,
         ):
             row["d_p50_nats"], row["exact_pct"] = chunk_decay_stats(
                 a, A_log, dt_bias, B, S
@@ -1087,6 +1135,8 @@ def prefill_case(row, args, dtype, op, B, S, s, timing):
             None,
             activation="silu",
             conv_states=cstate,
+            cache_indices=conv_slots,
+            has_initial_state=conv_history,
             query_start_loc=qsl,
             query_start_loc_cpu=qsl_cpu,
             apply_qkv_split=True,
@@ -1097,6 +1147,8 @@ def prefill_case(row, args, dtype, op, B, S, s, timing):
 
     if op != "gdn" and args.conv_state_torch_dtype != dtype:
         probe_conv_declined(conv)
+        if cstate0 is not None:
+            cstate.copy_(cstate0)  # the probe advanced the history the check reads
 
     def gdn_kwargs():
         return dict(
@@ -1124,7 +1176,7 @@ def prefill_case(row, args, dtype, op, B, S, s, timing):
         s.W,
         B,
         dtype,
-        read_state=False,
+        read_seqs=history_seqs,
         state_dtype=args.conv_state_torch_dtype,
     )
     gdn_bytes = gdn_io_bytes(T, s.H, s.HV, s.K, s.V, B, dtype, torch.float32, sd)
@@ -1136,11 +1188,25 @@ def prefill_case(row, args, dtype, op, B, S, s, timing):
             # Each call writes every sequence's last inputs into its slot, and
             # with no has_initial_state the next call reads them as history
             # (the declined-shape probe above is one such call); the reference
-            # starts from zeros.
-            cstate.zero_()
+            # starts from zeros, or with --conv-history from cstate0.
+            if cstate0 is None:
+                cstate.zero_()
             got = conv()
             torch.xpu.synchronize()
-            ok = check_prefill_conv(args, s, x, weight, cstate, got, B, S, conv_norm)
+            ok = check_prefill_conv(
+                args,
+                s,
+                x,
+                weight,
+                cstate,
+                got,
+                B,
+                S,
+                conv_norm,
+                cstate0,
+                conv_slots,
+                conv_history,
+            )
             del got  # the timed calls return their own q/k/v
     else:
         if op == "gdn":
@@ -1214,10 +1280,25 @@ def check_prefill_gdn(args, s, q, k, v, a, b, A_log, dt_bias, h0, o, ht, B, S, s
     return check_state.report(args.prefill_tol) and ok
 
 
-def check_prefill_conv(args, s, x, weight, cstate, got, B, S, conv_norm):
+def check_prefill_conv(
+    args,
+    s,
+    x,
+    weight,
+    cstate,
+    got,
+    B,
+    S,
+    conv_norm,
+    history=None,
+    slots=None,
+    has_history=None,
+):
     """q/k/v and the conv state against the reference, one sequence at a time
     in windows of conv_check_window tokens, each starting from the previous
-    window's last inputs."""
+    window's last inputs. With ``history`` (the pool before the call), sequence
+    i starts from slot ``slots[i]``'s history where ``has_history[i]``, else
+    from zeros, and its state is read back from that slot."""
     piece = args.check_piece_mb << 20
     n = conv_check_window(S, s, piece)
     qd = s.H * s.K
@@ -1230,11 +1311,17 @@ def check_prefill_conv(args, s, x, weight, cstate, got, B, S, conv_norm):
     )
     checks = [Check(name, piece) for name in ("q", "k", "v")]
     states = []
+    # A pool of another dtype is read rounded to x's, as the kernel reads it.
+    history_dtype = (
+        x.dtype if history is not None and history.dtype != x.dtype else None
+    )
     for i in range(B):
         st = torch.zeros(s.dim, s.W - 1, dtype=torch.float32, device=x.device)
+        if history is not None and bool(has_history[i]):
+            st = history[int(slots[i])].float()
         for t0 in range(i * S, (i + 1) * S, n):
             t1 = min((i + 1) * S, t0 + n)
-            y, st = conv_ref(x[:, t0:t1], st, weight)
+            y, st = conv_ref(x[:, t0:t1], st, weight, history_dtype=history_dtype)
             for check, (lo, hi, heads, hd, norm), g in zip(checks, parts, got):
                 want = y[:, lo:hi].reshape(-1, heads, hd)
                 check.add(l2norm(want) if norm else want, g[t0:t1])
@@ -1243,8 +1330,9 @@ def check_prefill_conv(args, s, x, weight, cstate, got, B, S, conv_norm):
     ok = True
     for check in checks:
         ok &= check.report(args.conv_tol)
+    written = cstate if slots is None else cstate[slots.long()]
     return (
-        report_check(args, "cstate", torch.stack(states), cstate, args.conv_tol) and ok
+        report_check(args, "cstate", torch.stack(states), written, args.conv_tol) and ok
     )
 
 
@@ -1386,7 +1474,7 @@ def decode_case(row, args, dtype, op, B, T, s, timing):
         s.W,
         B,
         dtype,
-        read_state=True,
+        read_seqs=B,
         state_dtype=args.conv_state_torch_dtype,
         write_cols=cols,
     )
@@ -1852,6 +1940,8 @@ def record(row):
         f"_Hk{row['num_k_heads']}_Hv{row['num_v_heads']}"
         f"_K{row['head_k_dim']}_V{row['head_v_dim']}_W{row['d_conv']}_{row['l2norm']}"
         + ("_pregen" if row.get("gate_mode") == "pregen" else "")
+        + ("_no_host_offsets" if row.get("host_offsets") == "off" else "")
+        + ("_conv_history" if row.get("conv_history") == "on" else "")
     )
     status = {"SKIP_MEM": "SKIP"}.get(row["status"], row["status"])
     reporter.record(
@@ -2126,6 +2216,19 @@ def main():
         help="also time each case end to end on the host clock (e2e_us, host_us)",
     )
     p.add_argument(
+        "--no-host-offsets",
+        action="store_true",
+        help="prefill: pass no host copy of the offsets (query_start_loc_cpu, "
+        "cu_seqlens_cpu), as vLLM calls the ops",
+    )
+    p.add_argument(
+        "--conv-history",
+        action="store_true",
+        help="prefill conv: a random history in the slot pool, read through "
+        "cache_indices (slots in reverse order), every other sequence continuing "
+        "it (has_initial_state)",
+    )
+    p.add_argument(
         "--e2e-iters", type=int, default=100, help="--e2e: timed calls per case"
     )
     p.add_argument(
@@ -2274,7 +2377,10 @@ def main():
         f"{'none' if args.gdn_core else args.l2norm} state_dtype={args.state_dtype} decode_conv={args.decode_conv} "
         f"decode_state={args.decode_state} "
         f"conv_state={dtype_name(args.conv_state_torch_dtype)} "
-        f"{bench_mode_line(args)}" + (f" e2e_iters={args.e2e_iters}" if args.e2e else "")
+        f"{bench_mode_line(args)}"
+        + (f" e2e_iters={args.e2e_iters}" if args.e2e else "")
+        + (" host_offsets=off" if args.no_host_offsets else "")
+        + (" conv_history=on" if args.conv_history else "")
     )
 
     cases = list(build_cases(args, dtype))
@@ -2302,7 +2408,15 @@ def main():
     writer = csv_file = None
     if args.csv:
         csv_file = open(args.csv, "w", newline="")
-        writer = csv.DictWriter(csv_file, fieldnames=CSV_FIELDS, extrasaction="ignore")
+        fields = CSV_FIELDS + [
+            name
+            for name, on in (
+                ("host_offsets", args.no_host_offsets),
+                ("conv_history", args.conv_history),
+            )
+            if on
+        ]
+        writer = csv.DictWriter(csv_file, fieldnames=fields, extrasaction="ignore")
         writer.writeheader()
     try:
         with torch.inference_mode():

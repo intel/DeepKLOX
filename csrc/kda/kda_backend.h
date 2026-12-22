@@ -17,7 +17,9 @@ namespace FLASH_NAMESPACE {
 //   unset              Xe3P FlashKDA (as "flashkda") when the call is
 //                      eligible, else the "default" dispatch
 //   "default"          dispatcher defaults (hierarchical C16 on Xe3P)
-//   "flashkda"         Xe3P FlashKDA, currently the fused kernel for every shape
+//   "flashkda"         Xe3P FlashKDA (single-pass streaming kernel for short
+//                      D=128 batches with total_tokens <= batches * 16 and no
+//                      checkpoints; fused FlashKDA kernel otherwise)
 //   "flashkda_fused"   Xe3P FlashKDA, single fused kernel
 //   "flashkda_decomp"  Xe3P FlashKDA, two-stage (K1' then K2') kernels
 // An explicit FlashKDA selection never falls back: an ineligible call raises.

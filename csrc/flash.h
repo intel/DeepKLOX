@@ -322,6 +322,8 @@ struct Flash_mha_params {
   bool is_varlen_k = false;
   bool is_paged = false;
   int num_kv_splits = 1;
+  // FmhaFwdArguments::pd_mixed (mixed prefill/decode varlen batches).
+  bool pd_mixed = false;
   // Q/O strides in CUTLASS order: (seq, head_size=1, heads, batch)
   int64_t q_stride_seq = 0;
   int64_t q_stride_heads = 0;

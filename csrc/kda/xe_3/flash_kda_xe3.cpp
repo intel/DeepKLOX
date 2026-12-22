@@ -32,6 +32,8 @@
 
 namespace FLASH_NAMESPACE {
 
+bool flash_kda_built() { return KDA_FLASHKDA_BUILT; }
+
 namespace {
 
 constexpr int64_t kChunk = 16;
@@ -86,12 +88,20 @@ struct WorkspaceLayout {
   int64_t bytes = 0;
 };
 
+// With the q/k conv fused, the per-item fused kernel would convolve on its
+// 16 producers alone, so the persistent kernel runs instead, with one item
+// per work-group.
+bool runs_persistent(int64_t items, int64_t fused_groups, bool conv) {
+  return fused_groups > 0 && (items > fused_groups || conv);
+}
+
 // `fused_groups` > 0: the fused kernel on that many work-groups.
 WorkspaceLayout workspace_layout(
     int64_t batch_size,
     int64_t num_tokens,
     int64_t num_heads,
-    int64_t fused_groups = 0) {
+    int64_t fused_groups = 0,
+    bool conv = false) {
   const bool fused = fused_groups > 0;
   WorkspaceLayout layout;
   // The host does not know the per-sequence lengths. Their tile counts sum to
@@ -108,17 +118,17 @@ WorkspaceLayout workspace_layout(
       : (num_tokens + kChunk - 1) / kChunk + batch_size;
   if (fused) {
     // One launch; each work-group keeps a private ring of tiles
-    // (kFusedRing == 32). Non-persistent fused (B*H ≤ sm_count) may use
-    // Parts>1, so workspace must be sized for B*H*Parts groups.
-    // Persistent fused (B*H > sm_count) always uses Parts=1 and
-    // fused_groups = sm_count groups.
+    // (kFusedRing == 32). Non-persistent fused (B*H ≤ sm_count, no conv) may
+    // use Parts>1, so workspace must be sized for B*H*Parts groups.
+    // Persistent fused (B*H > sm_count, or the conv fused) runs
+    // fused_groups work-groups.
     layout.segment_tiles = 0;
   }
   const int64_t items = batch_size * num_heads;
   const int64_t fused_groups_max = fused
-      ? (items <= fused_groups
-             ? items * kda_flashkda_xe3::fused_parts(items)
-             : fused_groups)
+      ? (runs_persistent(items, fused_groups, conv)
+             ? fused_groups
+             : items * kda_flashkda_xe3::fused_parts(items))
       : 0;
   const int64_t tiles = fused ? fused_groups_max * 32
                               : num_heads *
@@ -181,12 +191,30 @@ bool use_fused(FlashKdaMode mode, int64_t batch_size, int64_t num_heads) {
   return true;  // auto: use fused by default for everything; decomp is slower in all tested cases.
 }
 
+// With the q/k conv fused, the two-stage path runs when there are fewer
+// (sequence, head) items than Xe-cores, which would leave the persistent
+// kernel with idle Xe-cores, or when sequences average <= 128 tokens.
+bool runs_fused(const sycl::queue& queue, FlashKdaMode mode, int64_t batch_size,
+                int64_t num_tokens, int64_t num_heads, bool conv_fused) {
+  return use_fused(mode, batch_size, num_heads) &&
+      !(conv_fused && mode == FlashKdaMode::kAuto &&
+        (batch_size * num_heads < query_sm_count(queue) ||
+         num_tokens <= 128 * batch_size));
+}
+
+// Fused: one work-group per (sequence, head) item, or with more items than
+// Xe-cores one persistent work-group per Xe-core (its SLM use admits no
+// second one) chaining the items; either way one workspace ring each.
+int64_t fused_group_count(const sycl::queue& queue, bool fused, int64_t batch_size,
+                          int64_t num_heads) {
+  return fused
+      ? std::min<int64_t>(batch_size * num_heads, query_sm_count(queue))
+      : 0;
+}
+
 // Empty: eligible. Otherwise the reason; `*is_static` tells whether it holds
-// for every batch of this process (build, dtype, head_dim, gate). Sets
-// `*fused_groups` (0 unless `fused`) after the cheap checks, right before
-// the workspace check that needs it, so most declines never query the device.
+// for every batch of this process (build, dtype, head_dim, gate).
 std::string decline_reason(
-    const sycl::queue& queue,
     bool fused,
     const at::Tensor& output,
     const at::Tensor& q,
@@ -203,10 +231,10 @@ std::string decline_reason(
     int64_t num_tokens,
     int64_t num_heads,
     int64_t head_dim,
-    int64_t* fused_groups,
+    int64_t fused_groups,
+    const FlashKdaConvParams* conv,
     bool* is_static) {
   *is_static = true;
-  *fused_groups = 0;
   if (!KDA_FLASHKDA_BUILT) {
     return "this build does not contain the FlashKDA kernels (they need "
            "DEEPKLOX_KDA_FLASHKDA_GRF_SIZE >= 512 and no "
@@ -231,17 +259,51 @@ std::string decline_reason(
   }
 
   *is_static = false;
-  if (raw_beta.scalar_type() != at::kFloat) {
-    return "beta must be float32 logits";
+  // Only the fused conv kernels read bf16 logits.
+  if (raw_beta.scalar_type() != at::kFloat &&
+      !(conv != nullptr && raw_beta.scalar_type() == at::kBFloat16)) {
+    return conv != nullptr ? "beta must be float32 or bfloat16 logits"
+                           : "beta must be float32 logits";
   }
   if (cu_seqlens.scalar_type() != at::kInt ||
       state_indices.scalar_type() != at::kInt) {
     return "cu_seqlens and state_indices must be int32";
   }
-  if (!q.is_contiguous() || !k.is_contiguous() || !v.is_contiguous() ||
-      !raw_gate.is_contiguous() || !raw_beta.is_contiguous() ||
-      !output.is_contiguous() || !dt_bias.is_contiguous()) {
+  if ((conv == nullptr && (!q.is_contiguous() || !k.is_contiguous())) ||
+      !v.is_contiguous() || !raw_gate.is_contiguous() ||
+      !raw_beta.is_contiguous() || !output.is_contiguous() ||
+      !dt_bias.is_contiguous()) {
     return "activation tensors must be contiguous";
+  }
+  if (conv != nullptr) {
+    // K1 reads the raw q/k rows with block-2D messages (24-bit pitch and
+    // height) and the weight taps with 4-byte block reads.
+    constexpr int64_t kBlock2DMax = int64_t{1} << 24;
+    for (const at::Tensor* t : {&q, &k}) {
+      if (t->scalar_type() != at::kBFloat16 || t->sizes() != v.sizes() ||
+          t->stride(2) != 1 || t->stride(1) != head_dim ||
+          t->stride(0) != q.stride(0) || t->stride(0) % 8 != 0 ||
+          t->stride(0) < num_heads * head_dim) {
+        return "q/k must be bfloat16 [T, H, D] with dense rows and a shared "
+               "row stride that is a multiple of 8";
+      }
+    }
+    // K1 addresses rows through x_stride; q.stride(0) is not the row pitch
+    // when T == 1. The block-2D pitch must cover the row and its window's
+    // width, which adds the row's offset in its 64-byte line (up to 62 bytes).
+    constexpr int64_t kLineElems = 64 / sizeof(uint16_t);
+    if (conv->x_stride % 8 != 0 ||
+        conv->x_stride < num_heads * head_dim ||
+        conv->x_stride < head_dim + kLineElems ||
+        conv->x_stride > kBlock2DMax / static_cast<int64_t>(sizeof(uint16_t)) ||
+        num_tokens > kBlock2DMax) {
+      return "q/k row pitch must be at least H * D and D + 32 elements and "
+             "at most 16 MiB, and T at most 2^24";
+    }
+    if (reinterpret_cast<uintptr_t>(conv->weight) % 4 != 0 ||
+        conv->w_stride % 2 != 0) {
+      return "conv weight must be 4-byte aligned with an even row length";
+    }
   }
   if (batch_size <= 0) {
     return "empty batch";
@@ -258,15 +320,8 @@ std::string decline_reason(
       !is_aligned(dt_bias, 32)) {
     return "activation tensors are not sufficiently aligned";
   }
-  // Fused: one work-group per (sequence, head) item, or with more items than
-  // Xe-cores one persistent work-group per Xe-core (its SLM use admits no
-  // second one) chaining the items; either way one workspace ring each.
-  if (fused) {
-    *fused_groups =
-        std::min<int64_t>(batch_size * num_heads, query_sm_count(queue));
-  }
-  const WorkspaceLayout layout =
-      workspace_layout(batch_size, num_tokens, num_heads, *fused_groups);
+  const WorkspaceLayout layout = workspace_layout(
+      batch_size, num_tokens, num_heads, fused_groups, conv != nullptr);
   if (layout.bytes > kMaxWorkspaceBytes) {
     return "workspace of " + std::to_string(layout.bytes) +
            " bytes exceeds the " + std::to_string(kMaxWorkspaceBytes) +
@@ -305,7 +360,9 @@ bool flash_kda_xe3(
     int64_t head_dim,
     FlashKdaMode mode,
     bool strict,
-    const FlashKdaCheckpoints* checkpoints) {
+    const FlashKdaCheckpoints* checkpoints,
+    const FlashKdaConvParams* conv_params,
+    std::string* decline_reason_out) {
   // kda_prefill has already checked the device; only build and input
   // eligibility remain.
   if (checkpoints != nullptr) {
@@ -359,19 +416,25 @@ bool flash_kda_xe3(
                     std::numeric_limits<int32_t>::max(),
                 "checkpoint_indices has too many entries");
   }
-  const bool fused = use_fused(mode, batch_size, num_heads);
-  int64_t fused_groups = 0;
+  const bool fused =
+      runs_fused(queue, mode, batch_size, num_tokens, num_heads,
+                 conv_params != nullptr);
+  int64_t fused_groups = fused
+      ? fused_group_count(queue, true, batch_size, num_heads)
+      : 0;
   bool is_static = false;
   const std::string why = decline_reason(
-      queue, fused, output, q, k, v, raw_gate, raw_beta, recurrent_state,
+      fused, output, q, k, v, raw_gate, raw_beta, recurrent_state,
       dt_bias, cu_seqlens, state_indices, lower_bound, batch_size, num_tokens,
-      num_heads, head_dim, &fused_groups, &is_static);
+      num_heads, head_dim, fused_groups, conv_params, &is_static);
+  if (decline_reason_out != nullptr) {
+    *decline_reason_out = why;
+  }
   if (!strict && !why.empty()) {
     return false;
   }
   TORCH_CHECK(why.empty(),
-              is_static ? "flashkda unavailable: " : "flashkda declined: ",
-              why);
+              is_static ? "flashkda unavailable: " : "flashkda declined: ", why);
 
 #if KDA_FLASHKDA_BUILT
   if (num_tokens == 0) {
@@ -380,11 +443,13 @@ bool flash_kda_xe3(
   }
 
   const int persistent_groups =
-      fused && batch_size * num_heads > fused_groups
+      fused && runs_persistent(batch_size * num_heads, fused_groups,
+                               conv_params != nullptr)
           ? static_cast<int>(fused_groups)
           : 0;
   const WorkspaceLayout layout =
-      workspace_layout(batch_size, num_tokens, num_heads, fused_groups);
+      workspace_layout(batch_size, num_tokens, num_heads, fused_groups,
+                       conv_params != nullptr);
   at::Tensor workspace =
       at::empty({layout.bytes}, q.options().dtype(at::kByte));
   uint8_t* const base = reinterpret_cast<uint8_t*>(workspace.data_ptr());
@@ -483,9 +548,27 @@ bool flash_kda_xe3(
         p.gate_prefetch_enable = env_gate_prefetch != 0;
       }
     }
+    kda_flashkda_xe3::FlashKdaConv<T> conv{};
+    if (conv_params != nullptr) {
+      conv.w = reinterpret_cast<const T*>(conv_params->weight);
+      conv.w_stride = conv_params->w_stride;
+      conv.wq_off = conv_params->q_off;
+      conv.wk_off = conv_params->k_off;
+      conv.state = reinterpret_cast<const T*>(conv_params->state);
+      conv.slot_stride = conv_params->slot_stride;
+      conv.tap_stride = conv_params->tap_stride;
+      conv.x_stride = conv_params->x_stride;
+      conv.has_init = conv_params->has_init;
+      conv.beta_bf16 = raw_beta.scalar_type() == at::kBFloat16;
+      // K1 reads the conv halo through the same slot: skip sequences whose
+      // slot lies outside either pool.
+      p.num_slots = static_cast<int>(
+          std::min<int64_t>(p.num_slots, conv_params->num_slots));
+    }
     kda_flashkda_xe3::flash_kda_launch<DEEPKLOX_KDA_FLASHKDA_GRF_SIZE, T,
                                        StateT>(
-        queue, p, /*k1_grf=*/0, fused, persistent_groups);
+        queue, p, /*k1_grf=*/0, fused, persistent_groups,
+        conv_params != nullptr ? &conv : nullptr);
   };
 
   if (recurrent_state.scalar_type() == at::kFloat) {
@@ -500,6 +583,38 @@ bool flash_kda_xe3(
   (void)a_log;
   return false;
 #endif
+}
+
+std::string flash_kda_decline_reason(
+    sycl::queue& queue,
+    const at::Tensor& output,
+    const at::Tensor& q,
+    const at::Tensor& k,
+    const at::Tensor& v,
+    const at::Tensor& raw_gate,
+    const at::Tensor& raw_beta,
+    const at::Tensor& recurrent_state,
+    const at::Tensor& dt_bias,
+    float lower_bound,
+    const at::Tensor& cu_seqlens,
+    const at::Tensor& state_indices,
+    int64_t batch_size,
+    int64_t num_tokens,
+    int64_t num_heads,
+    int64_t head_dim,
+    FlashKdaMode mode,
+    const FlashKdaConvParams* conv_params) {
+  const bool fused =
+      runs_fused(queue, mode, batch_size, num_tokens, num_heads,
+                 conv_params != nullptr);
+  int64_t fused_groups = fused
+      ? fused_group_count(queue, true, batch_size, num_heads)
+      : 0;
+  bool is_static = false;
+  return decline_reason(fused, output, q, k, v, raw_gate, raw_beta,
+                        recurrent_state, dt_bias, cu_seqlens, state_indices,
+                        lower_bound, batch_size, num_tokens, num_heads,
+                        head_dim, fused_groups, conv_params, &is_static);
 }
 
 }  // namespace FLASH_NAMESPACE

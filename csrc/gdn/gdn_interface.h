@@ -39,7 +39,8 @@ namespace FLASH_NAMESPACE {
 //   output:            [total_seq_len, num_o_heads, head_size]
 //   output_state:      [num_seqs, num_sab_heads, head_size, head_size], float32 or bfloat16;
 //                      the dtype of initial_state when one is given
-//   state_checkpoints: [total_checkpoints, num_sab_heads, head_size, head_size], float32
+//   state_checkpoints: [total_checkpoints, num_sab_heads, head_size, head_size], float32,
+//                      or bfloat16 with a bfloat16 state
 //   checkpoint_cu_starts: [num_seqs + 1], int64
 //   output_gate:       [total_seq_len, num_o_heads, V], dtype of q (fused RMSNorm only)
 //   norm_weight:       [V], float32/bfloat16 (fused RMSNorm only)
@@ -90,13 +91,11 @@ chunk_gated_delta_rule(
     std::optional<at::Tensor> &norm_weight,             // [V], fp32/bf16; iff use_fused_gated_rmsnorm
     double norm_eps,
     const std::string &norm_activation,                 // "silu" or "sigmoid"
-    // Longest nonempty sequence from host offsets, or -1 if unknown or any
-    // sequence is empty. Enables tiny-prefill recurrent routing on Xe3p.
-    int64_t max_seqlen_hint,
-    // Host copy of cu_seqlens, or none. Only routes a ragged batch on Xe3p
-    // (see gdn_xe3::chunk_gated_delta_rule); its values are not read back
-    // from the device.
-    const std::optional<at::Tensor> &cu_seqlens_cpu
+    // Host copy of cu_seqlens, or nullopt. Enables tiny-prefill recurrent
+    // routing of a batch on Xe3p.
+    const std::optional<at::Tensor> &cu_seqlens_cpu,
+    // "auto", "single" or "two" (gdn_xe3::PrefillLaunches).
+    const std::string &launch_mode
 );
 
 
@@ -330,10 +329,9 @@ chunk_gated_delta_rule_with_conv(
     double softplus_threshold,
     bool conv_in_chunk_kernels,
     bool round_v,
-    int64_t total_virtual,                               // chunk-padded total, or -1
-    int64_t max_seqlen_hint,                             // longest length, or -1
     const std::optional<at::Tensor> &query_start_loc_cpu,
-    const std::optional<at::Tensor> &weight_tap_major    // [conv_width, dim]
+    const std::optional<at::Tensor> &weight_tap_major,   // [conv_width, dim]
+    const std::string &launch_mode                       // "auto", "single" or "two"
 );
 
 std::vector<at::Tensor>

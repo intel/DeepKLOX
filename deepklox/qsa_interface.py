@@ -93,8 +93,11 @@ def qsa_sparse_paged_attention(
 ) -> torch.Tensor:
     """Drop-in replacement for the upstream Triton wrapper of the same name.
 
-    K/V caches are bf16, or float8_e4m3fn with the layer's per-tensor dequant
-    scales ``k_scale`` / ``v_scale`` as host floats, as upstream.
+    K/V caches are bf16, float8_e4m3fn (with per-tensor ``k_scale`` /
+    ``v_scale`` host floats), or uint8 OCP MXFP4 (144-byte packed rows:
+    bytes 0..127 hold 256 E2M1 values low-nibble-first, bytes 128..135
+    hold 8 inline UE8M0 block scales per 32 dims, bytes 136..143 are
+    8-byte zero padding; 16-byte aligned; ``k_scale``/``v_scale`` omitted).
 
     ``sm_scale`` is keyword-only and absent upstream, where it is always
     ``head_dim ** -0.5``.
@@ -146,6 +149,7 @@ def qsa_sparse_paged_attention_blocks(
     sm_scale: Optional[float] = None,
     output_gate: Optional[torch.Tensor] = None,
     round_before_gate: bool = False,
+    blocks_ascending: bool = False,
 ) -> torch.Tensor:
     """``qsa_sparse_paged_attention`` over selected compression blocks.
 
@@ -158,28 +162,31 @@ def qsa_sparse_paged_attention_blocks(
     rows with a negative ``slot_mapping`` (int64) entry select nothing.
 
     The result is ``qsa_sparse_paged_attention`` over those token ids, bit for
-    bit, except for the rows the bf16 prefill kernel reorders. That kernel
-    takes more than 1024 rows or more than 2048 rows x KV heads, and below 32
-    rows x KV heads a selection whose expanded width ``block_topk *
-    compress_ratio + compress_ratio - 1`` fits in one 16-token tile (e.g.
-    ``block_topk`` 3 at ``compress_ratio`` 4); other batches take the
-    split-KV decode kernels, and ``DEEPKLOX_QSA_DECODE=prefill`` forces it.
-    With bf16 K/V, ``2 <= block_topk <= 512`` and more rows than sequences
-    (``seq_lens`` entries) it walks a row with ``block_topk`` complete blocks,
-    i.e. ``min((position + 1) // compress_ratio, seq_len // compress_ratio) >=
+    bit, except for the rows the prefill kernels reorder. They take more than
+    1024 rows or more than 2048 rows x KV heads, and below 32 rows x KV heads a
+    selection whose expanded width ``block_topk * compress_ratio +
+    compress_ratio - 1`` fits in one 16-token tile (e.g. ``block_topk`` 3 at
+    ``compress_ratio`` 4); other batches take the split-KV decode kernels, and
+    ``DEEPKLOX_QSA_DECODE=prefill`` forces them. With bf16 or fp8 K/V,
+    ``2 <= block_topk <= 512`` and more rows than sequences (``seq_lens``
+    entries) they walk a row with ``block_topk`` complete blocks, i.e.
+    ``min((position + 1) // compress_ratio, seq_len // compress_ratio) >=
     block_topk``, in ascending block id order (ids compared as unsigned, so
-    negative ids come last),
-    whatever their order in ``selected_blocks``. For those rows the result is
-    ``qsa_sparse_paged_attention`` over the token ids of the ascending
-    selection, bit for bit. It differs from walking the order given by
-    rounding only, from two sources: the float32 accumulation order of the
-    softmax denominator and of P @ V, and the bf16 probabilities P, which are
-    rounded relative to the running row maximum and so depend on the order in
-    which the tiles arrive. All other rows, a batch of one row per sequence
-    (decode), fp8 K/V, the decode kernels and ``block_topk`` above 512 walk
-    ``selected_blocks`` in the order given. The ascending ids go through a
-    ``[KV heads, rows, block_topk]`` int32 scratch allocated from the torch
-    allocator.
+    negative ids come last), whatever their order in ``selected_blocks``. For
+    those rows the result is ``qsa_sparse_paged_attention`` over the token ids
+    of the ascending selection, bit for bit. It differs from walking the order
+    given by rounding only, from two sources: the float32 accumulation order
+    of the softmax denominator and of P @ V, and the 16-bit probabilities P
+    (bf16, or fp16 with fp8 K/V), which are rounded relative to the running
+    row maximum and so depend on the order in which the tiles arrive. All
+    other rows, a batch of one row per sequence (decode), the decode kernels
+    and ``block_topk`` above 512 walk ``selected_blocks`` in the order given.
+    The ascending ids go through a ``[KV heads, rows, block_topk]`` int32
+    scratch allocated from the torch allocator.
+
+    If ``blocks_ascending=True``, the caller supplies the blocks in ascending
+    order with padding last. The kernel walks the input order and does not
+    allocate sorting scratch. The flag does not validate the input order.
 
     ``compress_ratio`` must be a power of two and query positions below
     2**31. K/V caches and their scales are as for
@@ -203,6 +210,7 @@ def qsa_sparse_paged_attention_blocks(
         v_scale,
         output_gate,
         round_before_gate,
+        blocks_ascending,
     )
 
 

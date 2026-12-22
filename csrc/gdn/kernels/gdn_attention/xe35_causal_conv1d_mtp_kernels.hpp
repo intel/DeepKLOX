@@ -50,10 +50,24 @@ namespace mtp_detail {
 constexpr int kLargeGrf = 512;
 // The register file of the smaller head widths.
 constexpr int kConvMtpGrfSize = 256;
+// The occupancy variant packs two sub-groups per work-group with a smaller
+// register file, so more sub-groups share each vector engine.
+constexpr int kOccupancyGrfSize = 128;
+constexpr int kOccupancySubgroups = 2;
+// Up to this many sub-groups the default passes keep the vector engines busy
+// enough and the occupancy variant only adds latency.
+constexpr int64_t kOccupancyMaxShortSubgroups = 1024;
+// Sequences longer than four tokens stream more state than the cache holds
+// from this many sub-groups on; the eight-row pass then wins by reading the
+// window once.
+constexpr int64_t kOccupancyMaxLongSubgroups = 8192;
 
 // Transfer aligned rows: 16 channels per FP32 block, 32 per BF16 block.
 // BF16 fragments map lane l to channels l and l+16.
-template <class E, int Rows, int HeadWidth, bool Store>
+template <class E, int Rows, int HeadWidth, bool Store,
+          cute::XeLoadCachePolicy LoadPolicy = cute::XeLoadCachePolicy::kDefault,
+          cute::XeStoreCachePolicy StorePolicy =
+              cute::XeStoreCachePolicy::kDefault>
 CUTE_DEVICE void rows(E *base, int height, int dim, int pitch, int row, int col,
                       int lane, E *values) {
   using namespace cute;
@@ -71,9 +85,11 @@ CUTE_DEVICE void rows(E *base, int height, int dim, int pitch, int row, int col,
                            make_coord(_0{}, _0{}));
     auto transfer = [&]() {
       if constexpr (Store)
-        return make_block_2d_copy(XE_STORE_2D<32, Rows, 16>{}, surface);
+        return make_block_2d_copy(XE_STORE_2D<32, Rows, 16, StorePolicy>{},
+                                  surface);
       else
-        return make_block_2d_copy(XE_LOAD_2D<32, Rows, 16>{}, surface);
+        return make_block_2d_copy(XE_LOAD_2D<32, Rows, 16, 16, LoadPolicy>{},
+                                  surface);
     }();
     auto thread = transfer.get_slice(lane);
     auto frag = [&]() {
@@ -117,23 +133,26 @@ CUTE_DEVICE void rows(E *base, int height, int dim, int pitch, int row, int col,
 // Load-only rows(): reads through a const base, so call sites need no
 // const_cast. The block-2D tensor is built on a mutable pointer for both
 // directions; a load never writes through it.
-template <class E, int Rows, int HeadWidth>
+template <class E, int Rows, int HeadWidth,
+          cute::XeLoadCachePolicy Policy = cute::XeLoadCachePolicy::kDefault>
 CUTE_DEVICE void load_rows(E const *base, int height, int dim, int pitch,
                            int row, int col, int lane, E *values) {
-  rows<E, Rows, HeadWidth, false>(const_cast<E *>(base), height, dim, pitch,
-                                  row, col, lane, values);
+  rows<E, Rows, HeadWidth, false, Policy>(const_cast<E *>(base), height, dim,
+                                          pitch, row, col, lane, values);
 }
 
 // Block-2D stores carry at most 8 rows; split taller transfers.
-template <class E, int Rows, int HeadWidth>
+template <class E, int Rows, int HeadWidth,
+          cute::XeStoreCachePolicy Policy = cute::XeStoreCachePolicy::kDefault>
 CUTE_DEVICE void store_rows(E *base, int height, int dim, int pitch, int row,
                             int col, int lane, E *values) {
   constexpr int First = Rows < 8 ? Rows : 8;
-  rows<E, First, HeadWidth, true>(base, height, dim, pitch, row, col, lane,
-                                  values);
+  rows<E, First, HeadWidth, true, cute::XeLoadCachePolicy::kDefault, Policy>(
+      base, height, dim, pitch, row, col, lane, values);
   if constexpr (Rows > 8)
-    store_rows<E, Rows - 8, HeadWidth>(base, height, dim, pitch, row + 8, col,
-                                       lane, values + 8 * (HeadWidth / 16));
+    store_rows<E, Rows - 8, HeadWidth, Policy>(
+        base, height, dim, pitch, row + 8, col, lane,
+        values + 8 * (HeadWidth / 16));
 }
 
 // Values per lane a pass of Rows tokens keeps live: window, weights, kept
@@ -145,14 +164,19 @@ constexpr int kLiveValues = (3 * W + 2 * Rows - 3) * (HeadWidth / 16);
 template <int W, int HeadWidth, int Rows>
 constexpr bool kRowsFit = kLiveValues<W, HeadWidth, Rows> <= 256;
 
+// The occupancy variant runs four-row passes of BF16 state at width 4 and
+// head width 64, which fit the smaller register file.
+template <class TS, int W, int HeadWidth>
+constexpr bool kOccupancyFits = sizeof(TS) == 2 && W == 4 && HeadWidth == 64;
+
 template <class T, class TS, int W, int HeadWidth, bool Split, bool Norm,
-          int Rows, bool UniformWidth>
+          int Rows, bool UniformWidth, int Subgroups>
 class Kernel;
 
 // Each pass convolves Rows tokens of one sequence with one row block per
 // stream; the block-2D bounds drop rows past the sequence end.
 template <class T, class TS, int W, int HeadWidth, bool Split, bool Norm,
-          int Rows, bool UniformWidth = false>
+          int Rows, bool UniformWidth = false, int Subgroups = 1>
 inline void launch(sycl::queue &queue, GDNConvMTPArguments<T, TS> a) {
   constexpr int C = HeadWidth / 16, Taps = W - 1;
   constexpr int Kept = Taps > 1 ? Taps - 1 : 1;
@@ -163,20 +187,36 @@ inline void launch(sycl::queue &queue, GDNConvMTPArguments<T, TS> a) {
     a.head_q_dim = a.head_k_dim = a.head_v_dim = HeadWidth;
   }
   const int heads = a.num_q_heads + a.num_k_heads + a.num_v_heads;
+  static_assert(Subgroups == 1 ||
+                ((Rows == 2 || Rows == 4) && kOccupancyFits<TS, W, HeadWidth>));
   // From 160 live values per lane IGC spills or sits at the edge at 256 GRF.
+  // BF16 width-4 64-wide 2/4-row passes fit comfortably in 128 GRF.
   constexpr int Grf =
-      kLiveValues<W, HeadWidth, Rows> >= 160 ? kLargeGrf : kConvMtpGrfSize;
+      (Subgroups > 1 ||
+       ((Rows == 2 || Rows == 4) && kOccupancyFits<TS, W, HeadWidth>))
+          ? kOccupancyGrfSize
+          : kLiveValues<W, HeadWidth, Rows> >= 160 ? kLargeGrf
+                                                   : kConvMtpGrfSize;
   const auto props = deepklox::causal_conv1d::detail::make_kernel_props<Grf>();
+  // One sub-group per head; the last work-group may carry an idle sub-group.
+  const size_t groups = (size_t(heads) + Subgroups - 1) / Subgroups;
   deepklox::nd_launch<
-      Kernel<T, TS, W, HeadWidth, Split, Norm, Rows, UniformWidth>>(
+      Kernel<T, TS, W, HeadWidth, Split, Norm, Rows, UniformWidth, Subgroups>>(
       queue,
-      sycl::nd_range<2>{{size_t(a.batch_size), size_t(heads * 16)}, {1, 16}},
+      sycl::nd_range<2>{{size_t(a.batch_size), groups * Subgroups * 16},
+                        {1, size_t(Subgroups) * 16}},
       deepklox::causal_conv1d::detail::KernelWithProps{
           props, [=](sycl::nd_item<2> item) {
             using namespace cute;
-            const int b = static_cast<int>(item.get_group(0)),
-                      head = static_cast<int>(item.get_group(1));
-            const int lane = static_cast<int>(item.get_local_id(1));
+            const int b = static_cast<int>(item.get_group(0));
+            int head = static_cast<int>(item.get_group(1));
+            int lane = static_cast<int>(item.get_local_id(1));
+            if constexpr (Subgroups > 1) {
+              head = static_cast<int>(item.get_global_id(1)) / 16;
+              lane %= 16;
+              if (head >= heads)
+                return;
+            }
             const int qs = a.num_q_heads * a.head_q_dim;
             const int ks = a.num_k_heads * a.head_k_dim;
             const int vs = a.num_v_heads * a.head_v_dim;
@@ -259,22 +299,30 @@ inline void launch(sycl::queue &queue, GDNConvMTPArguments<T, TS> a) {
               return;
             }
             TS *state = a.state + int64_t(slot) * a.stride_slot;
+            // Overlap first-pass x load with history/weight/bias loads when it
+            // stays within the GRF budget (FP32 state at HeadWidth>=128,
+            // Rows>=4 is near the 256-GRF ceiling).
+            constexpr bool kOverlapFirstX =
+                !(sizeof(TS) > 2 && HeadWidth >= 128 && Rows >= 4);
             TS old[Kept * C] = {};
             T weights[W * C] = {}, window[W * C] = {}, bias[C] = {};
-            // Load each head at its own width to avoid crossing Q/K/V
-            // boundaries.
+            T first_x[kOverlapFirstX ? Rows * C : 1] = {};
             auto load_head = [&](auto width) {
               constexpr int H = decltype(width)::value;
               constexpr int HC = H / 16;
               TS history[Taps * HC];
               T wt[W * HC], bv[HC] = {};
-              load_rows<TS, Taps, H>(state, a.state_columns, dim,
-                                     int(a.stride_tap), rewind, offset, lane,
-                                     history);
+              T xv[kOverlapFirstX ? Rows * HC : 1];
+              load_rows<TS, Taps, H, cute::XeLoadCachePolicy::kST_CA_UC>(
+                  state, a.state_columns, dim, int(a.stride_tap), rewind,
+                  offset, lane, history);
               load_rows<T, W, H>(a.weight_tap_major, W, dim, dim, 0, offset,
                                  lane, wt);
               if (a.bias)
                 load_rows<T, 1, H>(a.bias, 1, dim, dim, 0, offset, lane, bv);
+              if constexpr (kOverlapFirstX)
+                load_rows<T, Rows, H, cute::XeLoadCachePolicy::kST_CA_UC>(
+                    a.x, end, dim, dim, start, offset, lane, xv);
               for_each(make_seq<Taps>{}, [&](auto r) {
                 for_each(make_seq<HC>{}, [&](auto c) {
                   if constexpr (int(r) > 0)
@@ -291,6 +339,13 @@ inline void launch(sycl::queue &queue, GDNConvMTPArguments<T, TS> a) {
               });
               for_each(make_seq<HC>{},
                        [&](auto c) { bias[int(c)] = bv[int(c)]; });
+              if constexpr (kOverlapFirstX) {
+                for_each(make_seq<Rows>{}, [&](auto r) {
+                  for_each(make_seq<HC>{}, [&](auto c) {
+                    first_x[int(r) * C + int(c)] = xv[int(r) * HC + int(c)];
+                  });
+                });
+              }
             };
             width_dispatch(load_head);
             // The new state is old rows 1.. then this sequence's raw x rows.
@@ -300,17 +355,60 @@ inline void launch(sycl::queue &queue, GDNConvMTPArguments<T, TS> a) {
               T seq[(Taps + Rows) * C] = {};
               for_each(make_seq<Taps * C>{},
                        [&](auto i) { seq[int(i)] = window[int(i)]; });
-              width_dispatch([&](auto w) {
-                constexpr int H = decltype(w)::value, HC = H / 16;
-                T xv[Rows * HC];
-                load_rows<T, Rows, H>(a.x, end, dim, dim, start + first, offset,
-                                      lane, xv);
-                for_each(make_seq<Rows>{}, [&](auto r) {
-                  for_each(make_seq<HC>{}, [&](auto c) {
-                    seq[(Taps + int(r)) * C + int(c)] =
-                        xv[int(r) * HC + int(c)];
+              if (kOverlapFirstX && first == 0) {
+                if constexpr (kOverlapFirstX) {
+                  for_each(make_seq<Rows * C>{}, [&](auto i) {
+                    seq[Taps * C + int(i)] = first_x[int(i)];
+                  });
+                }
+              } else {
+                width_dispatch([&](auto w) {
+                  constexpr int H = decltype(w)::value, HC = H / 16;
+                  T xv[Rows * HC];
+                  load_rows<T, Rows, H, cute::XeLoadCachePolicy::kST_CA_UC>(
+                      a.x, end, dim, dim, start + first, offset, lane, xv);
+                  for_each(make_seq<Rows>{}, [&](auto r) {
+                    for_each(make_seq<HC>{}, [&](auto c) {
+                      seq[(Taps + int(r)) * C + int(c)] =
+                          xv[int(r) * HC + int(c)];
+                    });
                   });
                 });
+              }
+              // Emit state store ahead of conv+SiLU so the store overlaps with
+              // math; input, state, and output storage are disjoint.
+              width_dispatch([&](auto w) {
+                constexpr int H = decltype(w)::value, HC = H / 16;
+                auto raw_x = [&](auto r, auto c) {
+                  return TS(float(seq[(Taps + int(r)) * C + int(c)]));
+                };
+                if (first == 0) {
+                  TS sv[(Taps - 1 + Rows) * HC];
+                  for_each(make_seq<Taps - 1>{}, [&](auto r) {
+                    for_each(make_seq<HC>{}, [&](auto c) {
+                      sv[int(r) * HC + int(c)] = old[int(r) * C + int(c)];
+                    });
+                  });
+                  for_each(make_seq<Rows>{}, [&](auto r) {
+                    for_each(make_seq<HC>{}, [&](auto c) {
+                      sv[(Taps - 1 + int(r)) * HC + int(c)] = raw_x(r, c);
+                    });
+                  });
+                  store_rows<TS, Taps - 1 + Rows, H,
+                             cute::XeStoreCachePolicy::kUC_WB_UC>(
+                      state, state_rows, dim, int(a.stride_tap), 0, offset,
+                      lane, sv);
+                } else {
+                  TS sv[Rows * HC];
+                  for_each(make_seq<Rows>{}, [&](auto r) {
+                    for_each(make_seq<HC>{}, [&](auto c) {
+                      sv[int(r) * HC + int(c)] = raw_x(r, c);
+                    });
+                  });
+                  store_rows<TS, Rows, H, cute::XeStoreCachePolicy::kUC_WB_UC>(
+                      state, state_rows, dim, int(a.stride_tap),
+                      Taps - 1 + first, offset, lane, sv);
+                }
               });
               float result[Rows * C];
               cute::Xe_Conv1D_Dw<T, float, W, Rows, C>::conv1d_dw(seq, weights,
@@ -346,43 +444,9 @@ inline void launch(sycl::queue &queue, GDNConvMTPArguments<T, TS> a) {
                 for_each(make_seq<Rows * HC>{}, [&](auto i) {
                   ov[int(i)] = out[int(i) / HC * C + int(i) % HC];
                 });
-                store_rows<T, Rows, H>(output, end, out_dim, out_dim,
-                                       start + first, out_col, lane, ov);
-              });
-              // The first pass also writes the kept old rows: the history
-              // was loaded before any state write, and FP32 state keeps its
-              // raw values.
-              width_dispatch([&](auto w) {
-                constexpr int H = decltype(w)::value, HC = H / 16;
-                auto raw_x = [&](auto r, auto c) {
-                  return TS(float(seq[(Taps + int(r)) * C + int(c)]));
-                };
-                if (first == 0) {
-                  TS sv[(Taps - 1 + Rows) * HC];
-                  for_each(make_seq<Taps - 1>{}, [&](auto r) {
-                    for_each(make_seq<HC>{}, [&](auto c) {
-                      sv[int(r) * HC + int(c)] = old[int(r) * C + int(c)];
-                    });
-                  });
-                  for_each(make_seq<Rows>{}, [&](auto r) {
-                    for_each(make_seq<HC>{}, [&](auto c) {
-                      sv[(Taps - 1 + int(r)) * HC + int(c)] = raw_x(r, c);
-                    });
-                  });
-                  store_rows<TS, Taps - 1 + Rows, H>(state, state_rows, dim,
-                                                     int(a.stride_tap), 0,
-                                                     offset, lane, sv);
-                } else {
-                  TS sv[Rows * HC];
-                  for_each(make_seq<Rows>{}, [&](auto r) {
-                    for_each(make_seq<HC>{}, [&](auto c) {
-                      sv[int(r) * HC + int(c)] = raw_x(r, c);
-                    });
-                  });
-                  store_rows<TS, Rows, H>(state, state_rows, dim,
-                                          int(a.stride_tap), Taps - 1 + first,
-                                          offset, lane, sv);
-                }
+                store_rows<T, Rows, H, cute::XeStoreCachePolicy::kUC_WB_UC>(
+                    output, end, out_dim, out_dim, start + first, out_col, lane,
+                    ov);
               });
               for_each(make_seq<Taps * C>{}, [&](auto i) {
                 window[int(i)] = seq[Rows * C + int(i)];
@@ -443,6 +507,9 @@ inline cutlass::Status causal_conv1d_mtp_launch(sycl::queue &queue,
   if (a.batch_size == 0)
     return cutlass::Status::kSuccess;
   // The most tokens a sequence can carry; longer ones take several passes.
+  // Packed lengths live on the device, so packed input takes the state width
+  // as its bound and counts as long in the occupancy gate below whenever the
+  // state holds more than four new tokens, however short the sequences are.
   const int most =
       a.query_start_loc ? a.state_columns - a.width + 2 : a.tokens_per_sequence;
   return cc_detail::dispatch_width(a.width, [&](auto w) {
@@ -453,12 +520,35 @@ inline cutlass::Status causal_conv1d_mtp_launch(sycl::queue &queue,
         constexpr bool S = decltype(split)::value, N = decltype(norm)::value;
         auto uniform = [&](auto flag) {
           constexpr bool U = decltype(flag)::value;
+          if constexpr (mtp_detail::kOccupancyFits<TS, W, H>) {
+            const int64_t heads =
+                U ? dim64 / H
+                  : int64_t(a.num_q_heads) + a.num_k_heads + a.num_v_heads;
+            const int64_t subgroups = a.batch_size * heads;
+            if (most > 1 &&
+                subgroups > mtp_detail::kOccupancyMaxShortSubgroups &&
+                (most <= 4 ||
+                 subgroups < mtp_detail::kOccupancyMaxLongSubgroups)) {
+              if (most == 2)
+                return mtp_detail::launch<T, TS, W, H, S, N, 2, U,
+                                          mtp_detail::kOccupancySubgroups>(
+                    queue, a);
+              return mtp_detail::launch<T, TS, W, H, S, N, 4, U,
+                                        mtp_detail::kOccupancySubgroups>(queue,
+                                                                         a);
+            }
+            if (most == 2)
+              return mtp_detail::launch<T, TS, W, H, S, N, 2, U>(queue, a);
+          }
           if constexpr (mtp_detail::kRowsFit<W, H, 8>)
             if (most > 4)
               return mtp_detail::launch<T, TS, W, H, S, N, 8, U>(queue, a);
-          if constexpr (mtp_detail::kRowsFit<W, H, 4>)
+          if constexpr (mtp_detail::kRowsFit<W, H, 4>) {
+            if (!a.query_start_loc && most == 2)
+              return mtp_detail::launch<T, TS, W, H, S, N, 2, U>(queue, a);
             if (most > 1)
               return mtp_detail::launch<T, TS, W, H, S, N, 4, U>(queue, a);
+          }
           mtp_detail::launch<T, TS, W, H, S, N, 1, U>(queue, a);
         };
         if constexpr (H == 64 && !N) {

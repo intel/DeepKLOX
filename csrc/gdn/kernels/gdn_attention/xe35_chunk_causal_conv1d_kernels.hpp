@@ -2035,50 +2035,70 @@ namespace detail {
  * would spill. Every case the separate path supports is a fallback here, never
  * an error, so whether a call succeeds does not depend on the problem size.
  * It reads no buffer pointer but the int32 starts, so get_conv_launch_plan()
- * can size the buffers before they exist. */
+ * can size the buffers before they exist. Returns why the conv falls back, or
+ * nullptr where it runs in the chunk kernels. */
 template <typename T>
-inline bool chunk_kernels_fall_back(sycl::queue& queue, GDNConvArguments const& conv_args,
-                                    GDNArguments const& gdn_args) {
+inline const char* chunk_kernels_fall_back_reason(sycl::queue& queue,
+                                                  GDNConvArguments const& conv_args,
+                                                  GDNArguments const& gdn_args) {
   // Features the in-kernel conv does not implement.
-  if (conv_args.fuse_l2norm || conv_args.chunk_blocked_outputs ||
-      conv_args.conv_width > kMaxChunkKernelConvWidth) {
-    return true;
+  if (conv_args.fuse_l2norm || conv_args.chunk_blocked_outputs) {
+    return "the in-kernel conv takes no fused L2 norm or chunk-blocked outputs";
+  }
+  if (conv_args.conv_width > kMaxChunkKernelConvWidth) {
+    return "the in-kernel conv takes a conv width of at most 4";
   }
   // The conv addresses sequences through the int32 starts only.
   if (gdn_args.query_start_loc_i64 != nullptr ||
       conv_args.query_start_loc != gdn_args.query_start_loc) {
-    return true;
+    return "the in-kernel conv takes the int32 sequence starts only";
   }
   /* Launch 2's V and halo loads put a sequence's row offset into the block2D
    * base, which must be 64 B aligned; stage 0 keeps it in the y coordinate. */
   constexpr int kElemsPer64B = 64 / static_cast<int>(sizeof(T));
-  if (conv_src_row_elems(conv_args) % kElemsPer64B != 0) return true;
-  if (gdn_args.head_k_dim > 2 * kChunkSize) return true;
+  if (conv_src_row_elems(conv_args) % kElemsPer64B != 0) {
+    return "the in-kernel conv needs an x row pitch that is a multiple of 64 bytes";
+  }
+  if (gdn_args.head_k_dim > 2 * kChunkSize) {
+    return "the in-kernel conv takes a head_k_dim of at most 128";
+  }
   /* Fall back when launch 1 has fewer items than groups, half or more of its
-   * rows are padding (exact total only), or launch 2 has too few pairs and chains, also counted
-   * as total / longest chunks sequences when max_seqlen_hint is known. */
+   * rows are padding (exact total only), or launch 2 has too few pairs and
+   * chains; the last is also counted as total / longest chunks sequences when
+   * max_seqlen_hint is known. */
   constexpr int kMinHalfChainsPerXeCore = 3;
   const int xe_cores = xe_core_count_of(queue.get_device());
   const int items = gdn_args.total_virtual_seqlen / kChunkSize * gdn_args.num_k_heads;
   const int groups = xe_cores * kWgsPerXeCore * compute_A_o2_groups_per_wg<T>();
-  if (items < groups) return true;
+  if (items < groups) {
+    return "the in-kernel conv needs chunks x num_k_heads of at least launch 1's work-groups";
+  }
   if (conv_args.exact_total_virtual &&
       2 * static_cast<int64_t>(gdn_args.total_seqlen) <= gdn_args.total_virtual_seqlen) {
-    return true;
+    return "half or more of launch 1's rows are chunk padding";
   }
   const int64_t seqs = gdn_args.batch_size;
   if (seqs * gdn_args.num_k_heads < xe_cores &&
       2 * seqs * gdn_args.num_v_heads < int64_t(kMinHalfChainsPerXeCore) * xe_cores) {
-    return true;
+    return "launch 2 has too few (k head, sequence) pairs and v-head chains";
   }
-  if (conv_args.max_seqlen_hint <= 0) return false;
+  if (conv_args.max_seqlen_hint <= 0) return nullptr;
   const int64_t chunks = gdn_args.total_virtual_seqlen / kChunkSize;
   const int64_t longest_chunks =
       (int64_t(conv_args.max_seqlen_hint) + kChunkSize - 1) / kChunkSize;
-  return 8 * chunks * gdn_args.num_k_heads <
-             int64_t(kChunkKernelsMinSkewedPairEighths) * xe_cores * longest_chunks &&
-         2 * chunks * gdn_args.num_v_heads <
-             int64_t(kMinHalfChainsPerXeCore) * xe_cores * longest_chunks;
+  if (8 * chunks * gdn_args.num_k_heads <
+          int64_t(kChunkKernelsMinSkewedPairEighths) * xe_cores * longest_chunks &&
+      2 * chunks * gdn_args.num_v_heads <
+          int64_t(kMinHalfChainsPerXeCore) * xe_cores * longest_chunks) {
+    return "the batch is too skewed: its longest sequence bounds launch 2";
+  }
+  return nullptr;
+}
+
+template <typename T>
+inline bool chunk_kernels_fall_back(sycl::queue& queue, GDNConvArguments const& conv_args,
+                                    GDNArguments const& gdn_args) {
+  return chunk_kernels_fall_back_reason<T>(queue, conv_args, gdn_args) != nullptr;
 }
 
 /* ConvPlacement::kChunkKernels: [weight transpose] -> [z reorder] -> launch 1

@@ -6,7 +6,7 @@ moe_gemm picks tiles, the mid-expert window and the BigK rule for the card's
 memory config. It must come from the device of the queue the call runs on,
 not from device 0 or from whichever device asked first. Every visible device
 is checked against its own memory size class (the midpoint of the two
-classes' nominal sizes, as the detection's fallback), so on a multi-card box
+classes' nominal sizes), so on a multi-card box
 with mixed classes a shared or misindexed answer fails for one of them.
 """
 

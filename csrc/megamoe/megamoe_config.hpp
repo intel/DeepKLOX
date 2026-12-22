@@ -5,6 +5,8 @@
 // MegaMOE compile-time configuration.
 #pragma once
 
+#include <type_traits>
+
 namespace megamoe {
 
 struct SoftmaxTopK;
@@ -55,6 +57,8 @@ template <int MaxTokens> struct Mxfp4Moe {
   // The MXFP4 shared expert (expert index Args::n_local) is held apart from
   // the expert tables: Args::shared_ptrs.
   static constexpr bool kSharedApart = false;
+  // Per-expert FP32 GEMM bias with caller top-k.
+  static constexpr bool kBiasedRouted = false;
   static constexpr bool kFp16 = false;
   static constexpr bool kPairOut = false;
   static constexpr int kPairHidden = 0;
@@ -102,6 +106,22 @@ template <class Base> struct SharedApart : Base {
 // Base with an MXFP8 (W8A8) shared expert.
 template <class Base> struct SharedMxfp8 : Base {
   static constexpr bool kSharedMx8 = true;
+};
+
+// Bias uses the logits and shared-gate slots and is added once per routed row.
+template <class Base> struct BiasedRouted : Base {
+  static_assert(!Base::kSharedApart && !Base::kSharedMx8 && !Base::kW16 &&
+                !Base::kRoutedMx8 && !Base::kPairOut && !Base::kGivenX &&
+                !Base::kOneUnit && !Base::kTailSplit && Base::kSwigluClamp &&
+                std::is_same_v<typename Base::Router, SoftmaxTopK>);
+  static constexpr bool kBiasedRouted = true;
+  // Keep eight hardware threads per EU for the 1024-work-item group.
+  // maximum_registers<192> needs DPC++ 2026.4; older compilers take 128.
+#if defined(__INTEL_LLVM_COMPILER) && __INTEL_LLVM_COMPILER >= 20260400
+  static constexpr int kGrf = 192;
+#else
+  static constexpr int kGrf = 128;
+#endif
 };
 
 // Base with MXFP8 (W8A8) routed experts: e4m3 weights in the grouped GEMM's

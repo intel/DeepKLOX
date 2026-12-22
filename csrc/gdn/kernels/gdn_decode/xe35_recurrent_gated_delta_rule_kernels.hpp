@@ -60,12 +60,15 @@
 #include <cute/tensor.hpp>
 #include <cute/atom/copy_traits_xe_load_store.hpp>
 
+#include "gdn/xe_3/v2/gdn_decode_slm_rmw.hpp"
+#include "gdn/xe_3/v2/gdn_step_dpas.hpp"
 #include "gdn/kernels/gdn_decode/xe35_gdn_gate_math.hpp"
 #include "gdn/kernels/gdn_decode/xe35_recurrent_gated_delta_rule.hpp"
 #include "gdn/kernels/gdn_decode/xe35_recurrent_gated_delta_rule_mtp_chunk.hpp"
 #include "gdn/kernels/gdn_decode/xe35_recurrent_gated_delta_rule_mtp_f32_chunk.hpp"
 #include "gdn/kernels/xe35_device_info.hpp"
 #include "register_policy.h"
+#include "gdn/kernels/xe35_bf16.hpp"
 #include "sycl_launch.h"
 
 namespace deepklox::gdn::detail::recurrent {
@@ -100,12 +103,16 @@ using DecodeTileLarge = DecodeTile<256, 8, 256>;
 using DecodeTileSmall = DecodeTile<128, 4, 128>;
 static constexpr int kSmallDecodeHeads = 1024;
 using DecodeTileMtp = DecodeTile<256, 8, 128, 1>;
+// fp32-state MTP launches of one token at head_k_dim 128 take the MTP tile at 512 GRF.
+using DecodeTileMtp512Grf = DecodeTile<256, 8, 512, 1>;
 /* MTP takes decode's small tile when batch * num_v_heads is at most this, and on a capture
  * launch (per-token state writes) that takes the hinted fp32 state messages, which spill on
  * DecodeTileMtp and hide those writes. Larger launches without capture are ALU-bound, and
  * there the small tile's 4x q/k loads and norm reductions per head lose; so do larger
  * capture launches with plain state messages (bf16 state, Dk 32/64). */
 static constexpr int kMtpSmallTileMaxHeads = 64;
+// One-token fp32 MTP launches at head_k_dim 128 take the 512 GRF tile above this many heads.
+static constexpr int kMtp512GrfMinHeads = 128;
 /* MTP launches of at most this many heads take the small tile at 512 GRF, which is faster on so
  * few heads; larger launches keep its 128 GRF. */
 static constexpr int64_t kMtpSmallTile512GrfMaxHeads = 32;
@@ -230,17 +237,21 @@ static constexpr int64_t kBf16SmallTileMaxHeads = 64;
  * picks its tile by the waves of these. */
 static constexpr int64_t kSubgroupsPerXeCore128Grf = 64;
 static constexpr int64_t kBf16DecodeThinWaveMaxQuarterWaves = 6;
-/* bf16 decode: the L2 write-back stores keep beating the L2-uncached ones past
- * kL2WriteBackMaxHeads, up to this many heads (B * Hv); above it the two tie. */
-static constexpr int64_t kBf16L2WriteBackMaxHeads = 1024;
+/* bf16 decode: up to this many heads (B * Hv) the state is stored L2
+ * write-back, above it L2-uncached. The write-back stores are faster in the
+ * kernel, but leave the state's lines dirty in L2 for the next kernels to write
+ * back: past 128 heads that costs them more than the decode saves. */
+static constexpr int64_t kBf16L2WriteBackMaxHeads = 128;
 /* bf16 decode on DecodeTileBf16 with more than kBf16LookaheadMinItems work-groups (B * Hv above
  * 3072 at head_v_dim 128): each work-group prefetches into L2 the state rows of the work-group
  * kBf16LookaheadItems places later in launch order, and the state loads read through L2, so that
  * work-group's loads find its rows there instead of waiting on DRAM with nothing else in flight.
  * Smaller launches keep the L2-uncached loads: when L2 starts full of dirty lines (as after the
  * benchmark's cold-L2 store sweep), the prefetch and the L2-cached loads also pay for writing
- * those lines back, and up to this size that costs more than the prefetch saves. */
-static constexpr int64_t kBf16LookaheadItems = 160;
+ * those lines back, and up to this size that costs more than the prefetch saves. The distance is
+ * set by the work-groups with the least work per row (precomputed gates): closer, their loads
+ * overtake the prefetch. */
+static constexpr int64_t kBf16LookaheadItems = 256;
 static constexpr int64_t kBf16LookaheadMinItems = 6144;
 // One 2D block prefetch of the lookahead covers this many bytes of each state row.
 static constexpr int kLookaheadBlockBytes = 64;
@@ -342,8 +353,9 @@ struct RecurrentParams {
  * arguments, not runtime checks: the K=128 MTP tile runs at the edge of its 128 GRF, and a
  * runtime check of either spills it. With both false the kernel is the table-driven one.
  * kCapture false drops the per-token state capture from the MTP token loop; the launcher
- * picks it when the call has neither capture pool. kAlignedQkv (bf16 decode): every lane's q / k
- * slice and every sub-group's v rows are whole and aligned, so each loads in one message. */
+ * picks it when the call has neither capture pool. kAlignedQkv (single-token hinted decode):
+ * every lane's q / k slice and every sub-group's v rows are whole and aligned, so each loads in
+ * one message. */
 template <bool kMultiToken, typename T, typename StateT, typename GatePolicy, int KBucket,
           class Tile, StateMsg kMsg, bool kIdentitySlots, bool kZeroInit, bool kCapture,
           bool kAlignedQkv>
@@ -367,8 +379,8 @@ CUTE_DEVICE void recurrent_gdn_kernel(
   constexpr bool kBf16State = std::is_same_v<StateT, cutlass::bfloat16_t>;
   // Hinted bf16 decode loads its state rows packed, then unpacks, updates and stores one at a time.
   constexpr bool kBf16Decode = !kMultiToken && kHinted && kBf16State;
-  static_assert(!kAlignedQkv || (kBf16Decode && sizeof(T) == 2),
-                "kAlignedQkv: bf16 state decode with 2-byte activations only");
+  static_assert(!kAlignedQkv || (!kMultiToken && kHinted && sizeof(T) == 2),
+                "kAlignedQkv: single-token hinted decode with 2-byte activations only");
   // q / k lane slices packed: one message per slice (the launcher checked the alignment).
   constexpr bool kPackedQk = kVectorizedMtp || kAlignedQkv;
   static_assert(!kLookahead || kBf16Decode,
@@ -459,6 +471,176 @@ CUTE_DEVICE void recurrent_gdn_kernel(
     }
   };
 
+  // Launch-uniform knobs; both launchers fill them (decode defaults: l2norm on, scale rsqrt).
+  const bool use_qk_l2norm = p.use_qk_l2norm;
+  const float q_scale =
+      (p.q_scale != 0.0f) ? p.q_scale : sycl::rsqrt(static_cast<float>(head_k_dim));
+
+  /* Split load/normalize so MTP can prefetch token t+1 during token t.
+   * use_qk_l2norm is launch-uniform, so the reductions it guards are safe. */
+  auto load_qk = [&](int token, float (&qd)[KBucket], float (&kd)[KBucket]) {
+    const int64_t qk_row = (static_cast<int64_t>(token) * p.num_k_heads + kh) * head_k_dim;
+    if constexpr (kPackedQk) {
+      using namespace cute;
+      using PackedSlice = intel::vector_t<uint32_t, KBucket / 2>;
+      using PackedLoadAtom = Copy_Atom<XE_LOAD<PackedSlice>, uint32_t>;
+      PackedSlice q_packed, k_packed;
+      copy(PackedLoadAtom{},
+           make_tensor(make_gmem_ptr(reinterpret_cast<const uint32_t*>(p.q + qk_row + k_col0)),
+                       Layout<Int<KBucket / 2>>{}),
+           make_tensor(make_rmem_ptr(reinterpret_cast<uint32_t*>(&q_packed)),
+                       Layout<Int<KBucket / 2>>{}));
+      copy(PackedLoadAtom{},
+           make_tensor(make_gmem_ptr(reinterpret_cast<const uint32_t*>(p.k + qk_row + k_col0)),
+                       Layout<Int<KBucket / 2>>{}),
+           make_tensor(make_rmem_ptr(reinterpret_cast<uint32_t*>(&k_packed)),
+                       Layout<Int<KBucket / 2>>{}));
+      CUTE_UNROLL
+      for (int pair = 0; pair < KBucket / 2; ++pair) {
+        qd[2 * pair] = to_float(T::bitcast(static_cast<uint16_t>(q_packed[pair])));
+        qd[2 * pair + 1] = to_float(T::bitcast(static_cast<uint16_t>(q_packed[pair] >> 16)));
+        kd[2 * pair] = to_float(T::bitcast(static_cast<uint16_t>(k_packed[pair])));
+        kd[2 * pair + 1] = to_float(T::bitcast(static_cast<uint16_t>(k_packed[pair] >> 16)));
+      }
+      return;
+    }
+    CUTE_UNROLL
+    for (int i = 0; i < KBucket; ++i) {
+      qd[i] = to_float(p.q[qk_row + k_col0 + i]);
+      kd[i] = to_float(p.k[qk_row + k_col0 + i]);
+    }
+  };
+  auto sum_normalize_qk = [&](float (&qd)[KBucket], float (&kd)[KBucket]) {
+    float q_rnorm = q_scale;
+    float k_rnorm = 1.0f;
+    if (use_qk_l2norm) {
+      float q_ss = 0.0f;
+      float k_ss = 0.0f;
+      CUTE_UNROLL
+      for (int i = 0; i < KBucket; ++i) {
+        q_ss += qd[i] * qd[i];
+        k_ss += kd[i] * kd[i];
+      }
+      q_ss = sycl::reduce_over_group(sg, q_ss, sycl::plus<>());
+      k_ss = sycl::reduce_over_group(sg, k_ss, sycl::plus<>());
+      q_rnorm = q_scale * inv_l2norm(q_ss);
+      k_rnorm = inv_l2norm(k_ss);
+    }
+    CUTE_UNROLL
+    for (int i = 0; i < KBucket; ++i) {
+      qd[i] *= q_rnorm;
+      kd[i] *= k_rnorm;
+    }
+  };
+
+  // Head-major fp32 gates (decode) or token-major activation-dtype gates (torch).
+  auto gate_index = [&](int token) -> int64_t {
+    if constexpr (GatePolicy::kTokenMajorGates) {
+      return static_cast<int64_t>(token) * num_v_heads + vh;
+    } else {
+      return static_cast<int64_t>(vh) * p.total_seqlen + token;
+    }
+  };
+
+  /* Per-row values: the vectorized tiles but DecodeTileMtpVectorizedBf16Large keep one row per
+   * lane (lane l holds rows row_base + l + sub_group_size * h, h < kLaneRowBatches); kRowSums
+   * tiles hold only the lane's own row; the other tiles hold every row on every lane. */
+  constexpr int kLaneRowBatches = v_dim_per_sg / sub_group_size;
+  constexpr bool kVecRowSums =
+      kVectorizedMtp && !std::is_same_v<Tile, DecodeTileMtpVectorizedBf16Large>;
+  constexpr int kVRegs = kRowSums ? 1 : kVecRowSums ? kLaneRowBatches : v_dim_per_sg;
+  float v_reg[kVRegs];
+  auto load_v = [&](int token, float (&vd)[kVRegs]) {
+    const int64_t vo_base = static_cast<int64_t>(token) * num_v_heads * head_v_dim +
+                            static_cast<int64_t>(vh) * head_v_dim;
+    if constexpr (kRowSums) {
+      vd[0] = (out_row < head_v_dim) ? to_float(p.v[vo_base + out_row]) : 0.0f;
+      return;
+    }
+    if constexpr (kAlignedQkv) {
+      // The sub-group's v rows in one message, the same address on every lane.
+      using VRows = cute::intel::vector_t<uint32_t, v_dim_per_sg / 2>;
+      const VRows v_packed = *reinterpret_cast<const VRows*>(p.v + vo_base + row_base);
+      CUTE_UNROLL
+      for (int j = 0; j < v_dim_per_sg; ++j) {
+        const uint32_t pair = v_packed[j / 2];
+        vd[j] = to_float(T::bitcast(static_cast<uint16_t>(pair >> (16 * (j % 2)))));
+      }
+      return;
+    }
+    if constexpr (kVecRowSums) {
+      CUTE_UNROLL
+      for (int h = 0; h < kLaneRowBatches; ++h) {
+        const int row = row_base + h * sub_group_size + sg_local_id;
+        vd[h] = (row < head_v_dim) ? to_float(p.v[vo_base + row]) : 0.0f;
+      }
+      return;
+    }
+    if constexpr (kVectorizedMtp) {
+      const int row = row_base + 2 * sg_local_id;
+      uint32_t v_packed = 0;
+      if (reinterpret_cast<uintptr_t>(p.v + vo_base + row_base) % alignof(uint32_t) == 0 &&
+          row + 1 < head_v_dim) {
+        using namespace cute;
+        using PackedLoadAtom = Copy_Atom<XE_LOAD<uint32_t>, uint32_t>;
+        copy(PackedLoadAtom{},
+             make_tensor(make_gmem_ptr(reinterpret_cast<const uint32_t*>(p.v + vo_base + row)),
+                         Layout<_1>{}),
+             make_tensor(make_rmem_ptr(&v_packed), Layout<_1>{}));
+      } else {
+        if (row < head_v_dim) {
+          v_packed = sycl::bit_cast<uint16_t>(p.v[vo_base + row]);
+        }
+        if (row + 1 < head_v_dim) {
+          v_packed |= static_cast<uint32_t>(sycl::bit_cast<uint16_t>(p.v[vo_base + row + 1])) << 16;
+        }
+      }
+      CUTE_UNROLL
+      for (int j = 0; j < v_dim_per_sg; ++j) {
+        const uint32_t pair = sycl::group_broadcast(sg, v_packed, j / 2);
+        vd[j] = to_float(T::bitcast(static_cast<uint16_t>(pair >> (16 * (j % 2)))));
+      }
+      return;
+    }
+    CUTE_UNROLL
+    for (int j = 0; j < v_dim_per_sg; ++j) {
+      const int row = row_base + j;
+      vd[j] = (row < head_v_dim) ? to_float(p.v[vo_base + row]) : 0.0f;
+    }
+  };
+
+  // Current and prefetched q/k, rotated by copy: a t&1-indexed buffer would spill.
+  float q_cur[KBucket], k_cur[KBucket];
+  float q_nxt[KBucket], k_nxt[KBucket];
+  // ---- per-v-head gate constants (scalar, identical on every lane) ----
+  // Precomputed gates do not require A_log/dt_bias.
+  float A_log_exp_h = 0.0f;
+  float dt_bias_h = 0.0f;
+  auto load_head_gates = [&] {
+    if constexpr (!GatePolicy::kPrecomputed) {
+      A_log_exp_h = decay_rate(p.A_log[vh]);
+      dt_bias_h = to_float(p.dt_bias[vh]);
+    }
+  };
+
+  // ---- per-token gates (scalar, identical on every lane) ----
+  auto load_gates = [&](int token, float& a_raw, float& b_raw) {
+    const int64_t gi = gate_index(token);
+    a_raw = to_float(p.a[gi]);
+    b_raw = to_float(p.b[gi]);
+  };
+  /* fp32 single-token decode: q/k, v and the gates do not depend on the slot, so they are
+   * issued before the slot read and arrive while the slot and the state are in flight. A bf16
+   * state and MTP issue them after the state loads. */
+  constexpr bool kEarlyLoads = !kMultiToken && !kBf16State;
+  [[maybe_unused]] float a_raw0 = 0.0f, b_raw0 = 0.0f;
+  if constexpr (kEarlyLoads) {
+    load_v(seq_bos, v_reg);
+    load_qk(seq_bos, q_cur, k_cur);
+    load_head_gates();
+    load_gates(seq_bos, a_raw0, b_raw0);
+  }
+
   const int init_slot = kIdentitySlots ? batch_idx : p.cache_indices[batch_idx];
   // Negative slot = inactive sequence: zero outputs, no state write (decode and MTP).
   if (init_slot < 0) {
@@ -479,7 +661,7 @@ CUTE_DEVICE void recurrent_gdn_kernel(
     if (seq_len <= 0) return;
   }
 
-  /* State load issued first so the q/k normalization and gate chain hide its
+  /* The state load goes out before the q/k normalization and gate chain, which hide its
    * latency. The launcher guarantees
    * ssm_state_stride_0 >= num_v_heads * head_v_dim * head_k_dim. */
   StateT* S_base = p.ssm_state + static_cast<size_t>(init_slot) * p.ssm_state_stride_0 +
@@ -576,72 +758,10 @@ CUTE_DEVICE void recurrent_gdn_kernel(
       }
       CUTE_UNROLL
       for (int i = 0; i < KBucket; ++i) {
-        S_reg[j][i] = (row_valid && init) ? static_cast<float>(S_load[s_off + i]) : 0.0f;
+        S_reg[j][i] = (row_valid && init) ? to_float(S_load[s_off + i]) : 0.0f;
       }
     }
   }
-
-  // Launch-uniform knobs; both launchers fill them (decode defaults: l2norm on, scale rsqrt).
-  const bool use_qk_l2norm = p.use_qk_l2norm;
-  const float q_scale =
-      (p.q_scale != 0.0f) ? p.q_scale : sycl::rsqrt(static_cast<float>(head_k_dim));
-
-  /* Split load/normalize so MTP can prefetch token t+1 during token t.
-   * use_qk_l2norm is launch-uniform, so the reductions it guards are safe. */
-  auto load_qk = [&](int token, float (&qd)[KBucket], float (&kd)[KBucket]) {
-    const int64_t qk_row = (static_cast<int64_t>(token) * p.num_k_heads + kh) * head_k_dim;
-    if constexpr (kPackedQk) {
-      using namespace cute;
-      using PackedSlice = intel::vector_t<uint32_t, KBucket / 2>;
-      using PackedLoadAtom = Copy_Atom<XE_LOAD<PackedSlice>, uint32_t>;
-      PackedSlice q_packed, k_packed;
-      copy(PackedLoadAtom{},
-           make_tensor(make_gmem_ptr(reinterpret_cast<const uint32_t*>(p.q + qk_row + k_col0)),
-                       Layout<Int<KBucket / 2>>{}),
-           make_tensor(make_rmem_ptr(reinterpret_cast<uint32_t*>(&q_packed)),
-                       Layout<Int<KBucket / 2>>{}));
-      copy(PackedLoadAtom{},
-           make_tensor(make_gmem_ptr(reinterpret_cast<const uint32_t*>(p.k + qk_row + k_col0)),
-                       Layout<Int<KBucket / 2>>{}),
-           make_tensor(make_rmem_ptr(reinterpret_cast<uint32_t*>(&k_packed)),
-                       Layout<Int<KBucket / 2>>{}));
-      CUTE_UNROLL
-      for (int pair = 0; pair < KBucket / 2; ++pair) {
-        qd[2 * pair] = static_cast<float>(T::bitcast(static_cast<uint16_t>(q_packed[pair])));
-        qd[2 * pair + 1] = static_cast<float>(T::bitcast(static_cast<uint16_t>(q_packed[pair] >> 16)));
-        kd[2 * pair] = static_cast<float>(T::bitcast(static_cast<uint16_t>(k_packed[pair])));
-        kd[2 * pair + 1] = static_cast<float>(T::bitcast(static_cast<uint16_t>(k_packed[pair] >> 16)));
-      }
-      return;
-    }
-    CUTE_UNROLL
-    for (int i = 0; i < KBucket; ++i) {
-      qd[i] = static_cast<float>(p.q[qk_row + k_col0 + i]);
-      kd[i] = static_cast<float>(p.k[qk_row + k_col0 + i]);
-    }
-  };
-  auto sum_normalize_qk = [&](float (&qd)[KBucket], float (&kd)[KBucket]) {
-    float q_rnorm = q_scale;
-    float k_rnorm = 1.0f;
-    if (use_qk_l2norm) {
-      float q_ss = 0.0f;
-      float k_ss = 0.0f;
-      CUTE_UNROLL
-      for (int i = 0; i < KBucket; ++i) {
-        q_ss += qd[i] * qd[i];
-        k_ss += kd[i] * kd[i];
-      }
-      q_ss = sycl::reduce_over_group(sg, q_ss, sycl::plus<>());
-      k_ss = sycl::reduce_over_group(sg, k_ss, sycl::plus<>());
-      q_rnorm = q_scale * inv_l2norm(q_ss);
-      k_rnorm = inv_l2norm(k_ss);
-    }
-    CUTE_UNROLL
-    for (int i = 0; i < KBucket; ++i) {
-      qd[i] *= q_rnorm;
-      kd[i] *= k_rnorm;
-    }
-  };
 
   /* Rounds a lane row slice (8 values) to bf16, nearest even, packed in one d32x4. The bf16 decode
    * narrows through the SYCL bf16 type: IGC emits native bf16 moves straight into the packed words
@@ -699,88 +819,11 @@ CUTE_DEVICE void recurrent_gdn_kernel(
                               static_cast<size_t>(vh) * head_state_size;
   };
 
-  // Head-major fp32 gates (decode) or token-major activation-dtype gates (torch).
-  auto gate_index = [&](int token) -> int64_t {
-    if constexpr (GatePolicy::kTokenMajorGates) {
-      return static_cast<int64_t>(token) * num_v_heads + vh;
-    } else {
-      return static_cast<int64_t>(vh) * p.total_seqlen + token;
-    }
-  };
-
-  /* Per-row values: the vectorized tiles but DecodeTileMtpVectorizedBf16Large keep one row per
-   * lane (lane l holds rows row_base + l + sub_group_size * h, h < kLaneRowBatches); kRowSums
-   * tiles hold only the lane's own row; the other tiles hold every row on every lane. */
-  constexpr int kLaneRowBatches = v_dim_per_sg / sub_group_size;
-  constexpr bool kVecRowSums =
-      kVectorizedMtp && !std::is_same_v<Tile, DecodeTileMtpVectorizedBf16Large>;
-  constexpr int kVRegs = kRowSums ? 1 : kVecRowSums ? kLaneRowBatches : v_dim_per_sg;
-  float v_reg[kVRegs];
-  auto load_v = [&](int token, float (&vd)[kVRegs]) {
-    const int64_t vo_base = static_cast<int64_t>(token) * num_v_heads * head_v_dim +
-                            static_cast<int64_t>(vh) * head_v_dim;
-    if constexpr (kRowSums) {
-      vd[0] = (out_row < head_v_dim) ? static_cast<float>(p.v[vo_base + out_row]) : 0.0f;
-      return;
-    }
-    if constexpr (kAlignedQkv) {
-      // The sub-group's v rows in one message, the same address on every lane.
-      using VRows = cute::intel::vector_t<uint32_t, v_dim_per_sg / 2>;
-      const VRows v_packed = *reinterpret_cast<const VRows*>(p.v + vo_base + row_base);
-      CUTE_UNROLL
-      for (int j = 0; j < v_dim_per_sg; ++j) {
-        const uint32_t pair = v_packed[j / 2];
-        vd[j] = static_cast<float>(T::bitcast(static_cast<uint16_t>(pair >> (16 * (j % 2)))));
-      }
-      return;
-    }
-    if constexpr (kVecRowSums) {
-      CUTE_UNROLL
-      for (int h = 0; h < kLaneRowBatches; ++h) {
-        const int row = row_base + h * sub_group_size + sg_local_id;
-        vd[h] = (row < head_v_dim) ? static_cast<float>(p.v[vo_base + row]) : 0.0f;
-      }
-      return;
-    }
-    if constexpr (kVectorizedMtp) {
-      const int row = row_base + 2 * sg_local_id;
-      uint32_t v_packed = 0;
-      if (reinterpret_cast<uintptr_t>(p.v + vo_base + row_base) % alignof(uint32_t) == 0 &&
-          row + 1 < head_v_dim) {
-        using namespace cute;
-        using PackedLoadAtom = Copy_Atom<XE_LOAD<uint32_t>, uint32_t>;
-        copy(PackedLoadAtom{},
-             make_tensor(make_gmem_ptr(reinterpret_cast<const uint32_t*>(p.v + vo_base + row)),
-                         Layout<_1>{}),
-             make_tensor(make_rmem_ptr(&v_packed), Layout<_1>{}));
-      } else {
-        if (row < head_v_dim) {
-          v_packed = sycl::bit_cast<uint16_t>(p.v[vo_base + row]);
-        }
-        if (row + 1 < head_v_dim) {
-          v_packed |= static_cast<uint32_t>(sycl::bit_cast<uint16_t>(p.v[vo_base + row + 1])) << 16;
-        }
-      }
-      CUTE_UNROLL
-      for (int j = 0; j < v_dim_per_sg; ++j) {
-        const uint32_t pair = sycl::group_broadcast(sg, v_packed, j / 2);
-        vd[j] = static_cast<float>(T::bitcast(static_cast<uint16_t>(pair >> (16 * (j % 2)))));
-      }
-      return;
-    }
-    CUTE_UNROLL
-    for (int j = 0; j < v_dim_per_sg; ++j) {
-      const int row = row_base + j;
-      vd[j] = (row < head_v_dim) ? static_cast<float>(p.v[vo_base + row]) : 0.0f;
-    }
-  };
-
-  // Current and prefetched q/k, rotated by copy: a t&1-indexed buffer would spill.
-  float q_cur[KBucket], k_cur[KBucket];
-  float q_nxt[KBucket], k_nxt[KBucket];
-  // First token's v and q/k both in flight before the q/k reduction waits on them.
-  load_v(seq_bos, v_reg);
-  load_qk(seq_bos, q_cur, k_cur);
+  // Without kEarlyLoads: the first token's v and q/k both in flight before the q/k reduction.
+  if constexpr (!kEarlyLoads) {
+    load_v(seq_bos, v_reg);
+    load_qk(seq_bos, q_cur, k_cur);
+  }
   /* Lookahead: ask L2 for the state rows this sub-group holds in the work-group
    * kBf16LookaheadItems places later in launch order (dim 2 fastest), so they are there when it
    * starts. Issued after the q/k loads, so it does not delay this work-group's own loads. */
@@ -829,22 +872,8 @@ CUTE_DEVICE void recurrent_gdn_kernel(
     }
   }
   sum_normalize_qk(q_cur, k_cur);
+  if constexpr (!kEarlyLoads) load_head_gates();
 
-  // ---- per-v-head gate constants (scalar, identical on every lane) ----
-  // Precomputed gates do not require A_log/dt_bias.
-  float A_log_exp_h = 0.0f;
-  float dt_bias_h = 0.0f;
-  if constexpr (!GatePolicy::kPrecomputed) {
-    A_log_exp_h = decay_rate(p.A_log[vh]);
-    dt_bias_h = static_cast<float>(p.dt_bias[vh]);
-  }
-
-  // ---- per-token gates (scalar, identical on every lane) ----
-  auto load_gates = [&](int token, float& a_raw, float& b_raw) {
-    const int64_t gi = gate_index(token);
-    a_raw = static_cast<float>(p.a[gi]);
-    b_raw = static_cast<float>(p.b[gi]);
-  };
   auto activate_gates = [&](float a_raw, float b_raw, float& alpha, float& beta) {
     if constexpr (GatePolicy::kPrecomputed) {
       // Match the chunk kernels' decay floor.
@@ -899,6 +928,8 @@ CUTE_DEVICE void recurrent_gdn_kernel(
         load_gates(token, a_raw, b_raw);
         activate_gates(a_raw, b_raw, alpha, beta);
       }
+    } else if constexpr (kEarlyLoads) {
+      activate_gates(a_raw0, b_raw0, alpha, beta);
     } else {
       float a_raw = 0, b_raw = 0;
       load_gates(token, a_raw, b_raw);
@@ -1038,7 +1069,8 @@ CUTE_DEVICE void recurrent_gdn_kernel(
         float o_mine = 0.0f;
         CUTE_UNROLL
         for (int row = 0; row < sub_group_size && row_offset + row < v_dim_per_sg; ++row) {
-          if (sg_local_id == row) o_mine = o_reg[row_offset + row];
+          const float o_row = o_reg[row_offset + row];
+          o_mine = sg_local_id == row ? o_row : o_mine;
         }
         store_out(token, row_offset, o_mine);
       }
@@ -1046,14 +1078,16 @@ CUTE_DEVICE void recurrent_gdn_kernel(
       float o_mine = o_reg[0];
       CUTE_UNROLL
       for (int g = 1; g < kSums; ++g) {
-        if (out_sum == g) o_mine = o_reg[g];
+        const float o_g = o_reg[g];
+        o_mine = out_sum == g ? o_g : o_mine;
       }
       store_out(token, 0, o_mine);
     } else {
       float o_mine = 0.0f;
       CUTE_UNROLL
       for (int j = 0; j < v_dim_per_sg; ++j) {
-        if (sg_local_id == j) o_mine = o_reg[j];
+        const float o_j = o_reg[j];
+        o_mine = sg_local_id == j ? o_j : o_mine;
       }
       store_out(token, 0, o_mine);
     }
@@ -1153,7 +1187,8 @@ void launch_recurrent(
  * stores of the rows before it are in flight. State stores take the kStoreMsg cache policy.
  *
  * Lane l owns columns [8 l, 8 l + 8) of every row, and the per-row arithmetic and its order are
- * those of recurrent_gdn_kernel: outputs and states are the same bit for bit.
+ * those of recurrent_gdn_kernel on DecodeTileMtpVectorized: outputs and states match that tile
+ * bit for bit. The other token-major tiles sum in another order.
  *   GroupSize  work-items per group (one head is head_v_dim / (GroupSize / 16 * VDimPerSG) groups).
  *   VDimPerSG  state rows per sub-group, a multiple or a divisor of 16.
  *   GrfSize    register file; holds Window rows (8 registers each) and 16 * kTokens of q / k.
@@ -1282,7 +1317,7 @@ CUTE_DEVICE void mtp_row_major_kernel(
     CUTE_UNROLL
     for (int word = 0; word < kVWords; ++word) {
       v_rows[t][word] =
-          lane_has_row ? static_cast<float>(p.v[vo_base + static_cast<int64_t>(word * sub_group_size) + sg_local_id])
+          lane_has_row ? to_float(p.v[vo_base + static_cast<int64_t>(word * sub_group_size) + sg_local_id])
                        : 0.0f;
     }
   }
@@ -1317,12 +1352,12 @@ CUTE_DEVICE void mtp_row_major_kernel(
                      Layout<Int<kBucket / 2>>{}));
     CUTE_UNROLL
     for (int pair = 0; pair < kBucket / 2; ++pair) {
-      q_reg[t][2 * pair] = static_cast<float>(T::bitcast(static_cast<uint16_t>(q_packed[pair])));
+      q_reg[t][2 * pair] = to_float(T::bitcast(static_cast<uint16_t>(q_packed[pair])));
       q_reg[t][2 * pair + 1] =
-          static_cast<float>(T::bitcast(static_cast<uint16_t>(q_packed[pair] >> 16)));
-      k_reg[t][2 * pair] = static_cast<float>(T::bitcast(static_cast<uint16_t>(k_packed[pair])));
+          to_float(T::bitcast(static_cast<uint16_t>(q_packed[pair] >> 16)));
+      k_reg[t][2 * pair] = to_float(T::bitcast(static_cast<uint16_t>(k_packed[pair])));
       k_reg[t][2 * pair + 1] =
-          static_cast<float>(T::bitcast(static_cast<uint16_t>(k_packed[pair] >> 16)));
+          to_float(T::bitcast(static_cast<uint16_t>(k_packed[pair] >> 16)));
     }
   }
   CUTE_UNROLL
@@ -1357,7 +1392,7 @@ CUTE_DEVICE void mtp_row_major_kernel(
     float dt_bias_h = 0.0f;
     if constexpr (!GatePolicy::kPrecomputed) {
       A_log_exp_h = decay_rate(p.A_log[vh]);
-      dt_bias_h = static_cast<float>(p.dt_bias[vh]);
+      dt_bias_h = to_float(p.dt_bias[vh]);
     }
     if constexpr (GatePolicy::kPrecomputed) {
       // Precomputed gates: no gate math to share out, so per-token loads.
@@ -1367,8 +1402,8 @@ CUTE_DEVICE void mtp_row_major_kernel(
                                ? static_cast<int64_t>(seq_bos + t) * num_v_heads + vh
                                : static_cast<int64_t>(vh) * p.total_seqlen + seq_bos + t;
         // Match the chunk kernels' decay floor.
-        alpha[t] = sycl::fmax(static_cast<float>(p.a[gi]), 1e-30f);
-        beta[t] = static_cast<float>(p.b[gi]);
+        alpha[t] = sycl::fmax(to_float(p.a[gi]), 1e-30f);
+        beta[t] = to_float(p.b[gi]);
       }
     } else {
       /* Fused gating: one gather per sub-group, as in the chunk-form kernel. Lane t < kTokens
@@ -1469,12 +1504,16 @@ void launch_mtp_row_major(
  * half lines). L1-only state loads, as the hinted paths. */
 using MtpChunkF32TileDefault = MtpChunkF32Tile<128, 512, cute::XeLoadCachePolicy::kCA_UC_UC>;
 /* Each 16-row block's K values split over two sub-groups. Taken by launches that commit a
- * state, of at least kMtpChunkF32KSplitMinTokens tokens and at most kMtpChunkF32KSplitMaxHeads
- * heads (B * Hv). */
+ * state, of at most kMtpChunkF32KSplitMaxHeads heads (B * Hv). */
 using MtpChunkF32TileKSplit = MtpChunkF32Tile<128, 512, cute::XeLoadCachePolicy::kCA_UC_UC,
                                               cute::XeStoreCachePolicy::kDefault, 2>;
 static constexpr int64_t kMtpChunkF32KSplitMaxHeads = 48;
-static constexpr int kMtpChunkF32KSplitMinTokens = 4;
+/* kMtpChunkF32LineStoreTokens-token launches that commit a state to 64 B aligned slots and do not
+ * take the K-split tile: whole-line state stores (lane pairs), written through past L2. */
+using MtpChunkF32TileLineStores =
+    MtpChunkF32Tile<128, 512, cute::XeLoadCachePolicy::kCA_UC_UC,
+                    cute::XeStoreCachePolicy::kWT_UC_UC, 1, true>;
+static constexpr int kMtpChunkF32LineStoreTokens = 4;
 static constexpr int kMtpChunkF32MinTokens = 2;
 static constexpr int kMtpChunkF32MaxTokens = 8;
 constexpr int64_t mtp_chunk_f32_max_heads(int tokens) {
@@ -1525,6 +1564,9 @@ using DecodeTileMtpChunkStateL1 = MtpChunkTile<128, 1, 256, cute::XeLoadCachePol
 /* 4-token chunk launches, and 8-token ones of up to this many heads (B * Hv), load the state
  * L1-only (DecodeTileMtpChunkStateL1, DecodeTileMtpChunkRowBlocksStateL1). */
 static constexpr int64_t kMtpChunkStateL1MaxHeads = 1024;
+// State store policy of the slot-table chunk form of up to kMtpChunkShortTokens tokens.
+static constexpr cute::XeStoreCachePolicy kMtpChunkShortStateStore =
+    cute::XeStoreCachePolicy::kWT_UC_UC;
 /* Two 16-row state blocks per sub-group, at 512 GRF: the q / k loads, the Gram and the mixing
  * coefficients of a chunk are shared by 32 state rows. Taken by the long chunk of a slot-table
  * launch from kMtpChunkRowBlocksMinHeads heads, with the state loads of the one-row-block tile
@@ -1535,7 +1577,8 @@ using DecodeTileMtpChunkRowBlocks = MtpChunkTile<64, 2, 512>;
 static constexpr int64_t kMtpChunkRowBlocksMinHeads = 192;
 
 template <typename T, typename GatePolicy, int kChunk, class Tile, bool kIdentitySlots,
-          bool kZeroInit>
+          bool kZeroInit,
+          cute::XeStoreCachePolicy kStateStorePolicy = cute::XeStoreCachePolicy::kDefault>
 struct RecurrentGdnMtpChunkKernel {
   RecurrentParams<T, T, typename GatePolicy::GateT, typename GatePolicy::DtBiasT> p;
   int batch_size;
@@ -1548,8 +1591,8 @@ struct RecurrentGdnMtpChunkKernel {
   }
 
   void operator()(sycl::nd_item<3>) const {
-    mtp_chunk_kernel<GatePolicy, kChunk, Tile, kIdentitySlots, kZeroInit>(p, batch_size,
-                                                                           block_batches_log2);
+    mtp_chunk_kernel<GatePolicy, kChunk, Tile, kIdentitySlots, kZeroInit, kStateStorePolicy>(
+        p, batch_size, block_batches_log2);
   }
 };
 
@@ -1563,7 +1606,8 @@ constexpr int kMtpChunkBlockMinVHeads = 64;
 constexpr int kMtpChunkBlockMinBatches = 64;
 
 template <typename T, typename GatePolicy, int kChunk, class Tile, bool kIdentitySlots,
-          bool kZeroInit>
+          bool kZeroInit,
+          cute::XeStoreCachePolicy kStateStorePolicy = cute::XeStoreCachePolicy::kDefault>
 void launch_mtp_chunk(
     sycl::queue& queue,
     RecurrentParams<T, T, typename GatePolicy::GateT, typename GatePolicy::DtBiasT> const& p,
@@ -1580,7 +1624,8 @@ void launch_mtp_chunk(
   sycl::range<3> global(num_blocks, p.num_v_heads, num_v_buckets * block_batches);
   deepklox::nd_launch(queue, global * local, local,
                       RecurrentGdnMtpChunkKernel<T, GatePolicy, kChunk, Tile, kIdentitySlots,
-                                                 kZeroInit>{p, batch_size, block_batches_log2});
+                                                 kZeroInit, kStateStorePolicy>{
+                          p, batch_size, block_batches_log2});
 }
 
 // Dispatch over KBucket; callers validate shape, strides, and pointers.
@@ -1627,6 +1672,46 @@ cutlass::Status recurrent_kernel_launcher(
   const int64_t heads = static_cast<int64_t>(batch_size) * p.num_v_heads;
   if constexpr (kMultiToken) {
     const bool capture = p.intermediate_states != nullptr || p.per_token_cache_indices != nullptr;
+    if constexpr (!kIdentitySlots && std::is_same_v<T, cutlass::bfloat16_t> &&
+                  GatePolicy::kTokenMajorGates &&
+                  std::is_same_v<typename GatePolicy::DtBiasT, float>) {
+      if (!capture && p.has_initial_state == nullptr &&
+          p.cache_indices != nullptr && p.head_k_dim == 128 && p.head_v_dim == 128 &&
+          (p.num_spec_tokens == 2 || p.num_spec_tokens == 3 || p.num_spec_tokens == 4 ||
+           p.num_spec_tokens == 8)) {
+        step_dpas::StepDpasParams sp{};
+        sp.q = p.q;
+        sp.k = p.k;
+        sp.v = p.v;
+        sp.a = p.a;
+        sp.b = p.b;
+        sp.A_log = p.A_log;
+        sp.dt_bias = p.dt_bias;
+        sp.state = p.ssm_state;
+        sp.state_in = p.ssm_state_in;
+        sp.state_stride = p.ssm_state_stride_0;
+        sp.state_in_stride = p.ssm_state_in_stride_0;
+        sp.slots = p.cache_indices;
+        sp.out_slots = p.out_cache_indices;
+        sp.log = nullptr;
+        sp.log_stride = 0;
+        sp.log_slots = nullptr;
+        sp.num_replay = nullptr;
+        sp.cu_seqlens = p.query_start_loc;
+        sp.out = p.core_attn_out;
+        sp.num_k_heads = p.num_k_heads;
+        sp.num_v_heads = p.num_v_heads;
+        sp.q_scale = (p.q_scale == 0.0f) ? (1.0f / std::sqrt(128.0f)) : p.q_scale;
+        sp.use_qk_l2norm = p.use_qk_l2norm;
+        sp.disable_state_update = p.disable_state_update;
+        constexpr bool kPrecomp = GatePolicy::kPrecomputed;
+        constexpr bool kFp32Raw = !kPrecomp && std::is_same_v<typename GatePolicy::GateT, float>;
+        if (step_dpas::try_launch_mtp_dpas<StateT, kPrecomp, kFp32Raw>(
+                queue, sp, batch_size, p.num_spec_tokens)) {
+          return cutlass::Status::kSuccess;
+        }
+      }
+    }
     /* Every slot base the hinted messages touch must be 32 B aligned; kL2Bypass also
      * needs the pools it stores to (ssm_state, intermediate_states) 64 B aligned. */
     auto slot_aligned = [&](const void* ptr, int64_t stride, size_t bytes) {
@@ -1713,10 +1798,16 @@ cutlass::Status recurrent_kernel_launcher(
         if (chunk_f32) {
           auto run_chunk = [&](auto tokens) {
             constexpr int kTokens = decltype(tokens)::value;
-            if constexpr (kTokens >= kMtpChunkF32KSplitMinTokens) {
-              if (heads <= kMtpChunkF32KSplitMaxHeads && !p.disable_state_update) {
-                launch_mtp_chunk_f32<T, GatePolicy, MtpChunkF32TileKSplit, kTokens>(queue, p,
-                                                                                   batch_size);
+            if (heads <= kMtpChunkF32KSplitMaxHeads && !p.disable_state_update) {
+              launch_mtp_chunk_f32<T, GatePolicy, MtpChunkF32TileKSplit, kTokens>(queue, p,
+                                                                                 batch_size);
+              return cutlass::Status::kSuccess;
+            }
+            if constexpr (kTokens == kMtpChunkF32LineStoreTokens) {
+              if (!p.disable_state_update &&
+                  slot_aligned(p.ssm_state, p.ssm_state_stride_0, kStateLineBytes)) {
+                launch_mtp_chunk_f32<T, GatePolicy, MtpChunkF32TileLineStores, kTokens>(
+                    queue, p, batch_size);
                 return cutlass::Status::kSuccess;
               }
             }
@@ -1788,7 +1879,8 @@ cutlass::Status recurrent_kernel_launcher(
       /* bf16 state, head_k_dim 128, 16 B aligned slot bases in every pool the launch reads or
        * writes: one d32x4 per lane row slice instead of 2-byte accesses. Four or more tokens on
        * more than kBf16SlicedMtpMaxHeads heads take the vectorized tile, the rest decode's sliced
-       * tiles. Stores stay L2 write-back, as on the fp32 MTP paths. */
+       * tiles. Stores are L2 write-back, except the slot-table chunk form of up to
+       * kMtpChunkShortTokens tokens (kMtpChunkShortStateStore). */
       constexpr size_t kBf16SliceBytes = 8 * sizeof(StateT);
       if (p.head_k_dim == kHintedKBucket * sub_group_size &&
           slot_aligned(p.ssm_state, p.ssm_state_stride_0, kBf16SliceBytes) &&
@@ -1830,8 +1922,10 @@ cutlass::Status recurrent_kernel_launcher(
                 }
               }
               if (p.num_spec_tokens <= kMtpChunkShortTokens) {
+                constexpr cute::XeStoreCachePolicy kStore =
+                    kIdentitySlots ? cute::XeStoreCachePolicy::kDefault : kMtpChunkShortStateStore;
                 launch_mtp_chunk<T, GatePolicy, kMtpChunkShortTokens, DecodeTileMtpChunkStateL1,
-                                 kIdentitySlots, kZeroInit>(queue, p, batch_size);
+                                 kIdentitySlots, kZeroInit, kStore>(queue, p, batch_size);
               } else if (heads <= kMtpChunkStateL1MaxHeads) {
                 launch_mtp_chunk<T, GatePolicy, kMtpChunkMaxTokens, DecodeTileMtpChunkStateL1,
                                  kIdentitySlots, kZeroInit>(queue, p, batch_size);
@@ -1900,8 +1994,55 @@ cutlass::Status recurrent_kernel_launcher(
     if (small_tile && hinted && heads <= kMtpSmallTile512GrfMaxHeads) {
       return run_mtp(DecodeTileSmall512Grf{});
     }
+    if constexpr (std::is_same_v<StateT, float>) {
+      if (!small_tile && p.num_spec_tokens == 1 && p.head_k_dim == 128 &&
+          heads > kMtp512GrfMinHeads) {
+        // num_spec_tokens == 1 bounds every sequence to one token for the
+        // prefill and rectangular callers; public varlen MTP only caps capture
+        // with it. Only K 128 runs at 512 GRF: launch it directly, not through
+        // the K switch.
+        auto launch_512 = [&](auto zero_init) {
+          launch_recurrent<true, T, StateT, GatePolicy, kHintedKBucket,
+                           DecodeTileMtp512Grf, StateMsg::kPlain,
+                           kIdentitySlots, decltype(zero_init)::value>(
+              queue, p, batch_size);
+          return cutlass::Status::kSuccess;
+        };
+        if constexpr (kIdentitySlots) {
+          return zero_initial_state ? launch_512(On{}) : launch_512(Off{});
+        } else {
+          return launch_512(Off{});
+        }
+      }
+    }
     return small_tile ? run_mtp(DecodeTileSmall{}) : run_mtp(DecodeTileMtp{});
   } else {
+    if constexpr (!kIdentitySlots && std::is_same_v<T, cutlass::bfloat16_t>) {
+      if (try_launch_gdn_decode_slm_rmw<StateT, GatePolicy>(queue, p, batch_size)) {
+        return cutlass::Status::kSuccess;
+      }
+    }
+    // The single-token hinted kernel, with kAlignedQkv when every lane's q / k slice and every
+    // sub-group's v rows are whole and at aligned addresses.
+    auto launch_hinted = [&](auto tile, auto msg) {
+      using Tile = decltype(tile);
+      if constexpr (sizeof(T) == 2) {
+        constexpr size_t kQkSliceBytes = kHintedKBucket * sizeof(T);
+        constexpr size_t kVRowsBytes = Tile::v_dim_per_sg * sizeof(T);
+        if (reinterpret_cast<uintptr_t>(p.q) % kQkSliceBytes == 0 &&
+            reinterpret_cast<uintptr_t>(p.k) % kQkSliceBytes == 0 &&
+            reinterpret_cast<uintptr_t>(p.v) % kVRowsBytes == 0 &&
+            p.head_v_dim % Tile::v_dim_per_sg == 0) {
+          return launch_recurrent<false, T, StateT, GatePolicy, kHintedKBucket, Tile,
+                                  decltype(msg)::value, false, false, true, true>(queue, p,
+                                                                                  batch_size);
+        }
+      }
+      launch_recurrent<false, T, StateT, GatePolicy, kHintedKBucket, Tile, decltype(msg)::value,
+                       false, false, true, false>(queue, p, batch_size);
+    };
+    using WriteBack = std::integral_constant<StateMsg, StateMsg::kL2WriteBack>;
+    using Bypass = std::integral_constant<StateMsg, StateMsg::kL2Bypass>;
     if constexpr (std::is_same_v<StateT, float>) {
       /* XE_LOAD d32x8 path: every lane slice (and so every slot base) must be 32 B aligned.
        * kL2Bypass stores need whole 64 B lines, so 64 B aligned slot bases: at 32 mod 64 every
@@ -1913,10 +2054,10 @@ cutlass::Status recurrent_kernel_launcher(
       };
       if (p.head_k_dim == kHintedKBucket * sub_group_size && aligned(kStateSliceBytes) &&
           (heads <= kL2WriteBackMaxHeads || aligned(kStateLineBytes))) {
-        // The 128-thread tile wins at every size on this path.
+        // The 128-thread tile wins at every size on this path. Only the small write-back launches
+        // take the one-message q / k / v loads: the larger L2-uncached ones run slower with them.
         if (heads <= kL2WriteBackMaxHeads) {
-          launch_recurrent<false, T, StateT, GatePolicy, kHintedKBucket, DecodeTileSmall,
-                           StateMsg::kL2WriteBack>(queue, p, batch_size);
+          launch_hinted(DecodeTileSmall{}, WriteBack{});
         } else {
           launch_recurrent<false, T, StateT, GatePolicy, kHintedKBucket, DecodeTileSmall,
                            StateMsg::kL2Bypass>(queue, p, batch_size);
@@ -1938,29 +2079,8 @@ cutlass::Status recurrent_kernel_launcher(
             heads <= kBf16L2WriteBackMaxHeads || !slots_aligned(kStateLineBytes);
         // The tile, and the write-back and the L2-uncached messages it takes.
         auto launch_bf16 = [&](auto tile, auto write_back_msg, auto bypass_msg) {
-          using Tile = decltype(tile);
-          auto launch = [&](auto msg, auto aligned_qkv) {
-            launch_recurrent<false, T, StateT, GatePolicy, 8, Tile, decltype(msg)::value, false,
-                             false, true, decltype(aligned_qkv)::value>(queue, p, batch_size);
-          };
-          auto launch_msg = [&](auto msg) {
-            if constexpr (sizeof(T) == 2) {
-              // Whole lane q / k slices and whole sub-group v rows, all at aligned addresses.
-              constexpr size_t kQkSliceBytes = kHintedKBucket * sizeof(T);
-              constexpr size_t kVRowsBytes = Tile::v_dim_per_sg * sizeof(T);
-              if (reinterpret_cast<uintptr_t>(p.q) % kQkSliceBytes == 0 &&
-                  reinterpret_cast<uintptr_t>(p.k) % kQkSliceBytes == 0 &&
-                  reinterpret_cast<uintptr_t>(p.v) % kVRowsBytes == 0 &&
-                  p.head_v_dim % Tile::v_dim_per_sg == 0) {
-                return launch(msg, std::true_type{});
-              }
-            }
-            launch(msg, std::false_type{});
-          };
-          write_back ? launch_msg(write_back_msg) : launch_msg(bypass_msg);
+          write_back ? launch_hinted(tile, write_back_msg) : launch_hinted(tile, bypass_msg);
         };
-        using WriteBack = std::integral_constant<StateMsg, StateMsg::kL2WriteBack>;
-        using Bypass = std::integral_constant<StateMsg, StateMsg::kL2Bypass>;
         using WriteBackLookahead =
             std::integral_constant<StateMsg, StateMsg::kL2WriteBackLookahead>;
         using BypassLookahead = std::integral_constant<StateMsg, StateMsg::kL2BypassLookahead>;

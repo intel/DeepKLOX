@@ -5,6 +5,7 @@
 from ..entry import Entry
 
 _HC = "benchmarks.benchmark_hc"
+_UP = "benchmarks.benchmark_hc_up_gate_mix"
 _PLE = "benchmarks.benchmark_hc_ple_mqa"
 _MHC = "benchmarks.benchmark_mhc"
 _IHC = "benchmarks.benchmark_ihc"
@@ -59,6 +60,17 @@ ENTRIES = [
             "smoke": [["--tokens", "4096", "1"]],
             "full": [["--tokens", *_s([1, 2, 4, 8, 16, 32, 64, 128, 256, 512,
                                        1024, 2048, 4096, 8192, 16384])]],
+        },
+    ),
+    # Both hc_up_gate_mix instances (Qwen3.8-Flash-Next and Qwen4 shapes).
+    Entry(
+        name="hc.up_gate_mix",
+        group="hc",
+        module=_UP,
+        tiers={
+            "smoke": [["--tokens", "1", "4096", "32768"]],
+            "full": [["--tokens", *_s([1, 16, 128, 512, 1000, 2048, 4096, 8192,
+                                       16384, 32768, 65536])]],
         },
     ),
     Entry(

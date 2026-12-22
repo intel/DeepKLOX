@@ -42,6 +42,7 @@ struct GreedyDecodePlan {
   int32_t *rows = nullptr;
   int32_t *scale_a = nullptr;      // scale-A element offsets (ScaleABlock)
   uint32_t *kind_plan = nullptr;   // one GreedyGrid::pack_m_plan word per expert, no sentinel
+  uint32_t *hot = nullptr;         // mixed order: hot experts' tile prefix (nullptr: not built)
 };
 
 // One expert's tile count and its kind + GreedyMPlan packed into one SLM word
@@ -65,13 +66,16 @@ template <int32_t kSubgroups, class PlanOfM>
 CUTE_DEVICE GreedyDecodePlan build_greedy_decode_plan(int32_t *smem, const int32_t *M_per_expert,
                                                        int32_t num_experts,
                                                        deepklox::moe::ScaleABlock scale_a_block,
-                                                       PlanOfM plan_of_m) {
+                                                       PlanOfM plan_of_m, int32_t hot_rows = 0) {
   static_assert(kSubgroups > 0 && kSubgroups <= kGreedyDecodePlanMaxSubgroups,
                 "raise kGreedyDecodePlanMaxSubgroups (greedy_tile_rules.hpp)");
+  uint32_t *const hot_words =
+      hot_rows > 0 ? reinterpret_cast<uint32_t *>(smem + greedy_decode_plan_words(num_experts)) : nullptr;
   const GreedyDecodePlan plan{reinterpret_cast<uint32_t *>(smem), smem + (num_experts + 1),
                               smem + 2 * (num_experts + 1),
-                              reinterpret_cast<uint32_t *>(smem + 3 * (num_experts + 1))};
+                              reinterpret_cast<uint32_t *>(smem + 3 * (num_experts + 1)), hot_words};
   int32_t *const chunk_totals = smem + 3 * (num_experts + 1) + num_experts;   // 3 * kSubgroups words
+  uint32_t *const hot_totals = hot_words != nullptr ? hot_words + num_experts + 1 : nullptr;
   auto item = compat::get_nd_item<3>();
   auto sg = item.get_sub_group();
   const int32_t sg_id = static_cast<int32_t>(sg.get_group_linear_id());
@@ -80,7 +84,7 @@ CUTE_DEVICE GreedyDecodePlan build_greedy_decode_plan(int32_t *smem, const int32
   const int32_t chunk = cute::ceil_div(num_experts, kSubgroups);
   const int32_t begin = sg_id * chunk < num_experts ? sg_id * chunk : num_experts;
   const int32_t end = begin + chunk < num_experts ? begin + chunk : num_experts;
-  uint32_t tiles = 0;
+  uint32_t tiles = 0, hot = 0;
   int32_t rows = 0, scale_a = 0;
   for (int32_t pass_base = begin; pass_base < end; pass_base += lanes) {
     const int32_t e = pass_base + lane;
@@ -99,6 +103,14 @@ CUTE_DEVICE GreedyDecodePlan build_greedy_decode_plan(int32_t *smem, const int32
       plan.scale_a[e] = scale_prefix;
       plan.kind_plan[e] = planned.pack;
     }
+    if (hot_words != nullptr) {
+      const uint32_t expert_hot = m > hot_rows ? expert_tiles : 0;
+      const uint32_t hot_prefix = hot + sycl::exclusive_scan_over_group(sg, expert_hot, sycl::plus<uint32_t>());
+      if (valid) {
+        plan.hot[e] = hot_prefix;
+      }
+      hot += sycl::reduce_over_group(sg, expert_hot, sycl::plus<uint32_t>());
+    }
     tiles += sycl::reduce_over_group(sg, expert_tiles, sycl::plus<uint32_t>());
     rows += sycl::reduce_over_group(sg, expert_rows, sycl::plus<int32_t>());
     scale_a += sycl::reduce_over_group(sg, expert_scale_a, sycl::plus<int32_t>());
@@ -107,21 +119,26 @@ CUTE_DEVICE GreedyDecodePlan build_greedy_decode_plan(int32_t *smem, const int32
     chunk_totals[sg_id] = static_cast<int32_t>(tiles);
     chunk_totals[kSubgroups + sg_id] = rows;
     chunk_totals[2 * kSubgroups + sg_id] = scale_a;
+    if (hot_totals != nullptr) {
+      hot_totals[sg_id] = hot;
+    }
   }
   sycl::group_barrier(item.get_group());
-  uint32_t tiles_offset = 0;
+  uint32_t tiles_offset = 0, hot_offset = 0;
   int32_t rows_offset = 0, scale_a_offset = 0;
   if (sg_id > 0) {
-    uint32_t t = 0;
+    uint32_t t = 0, h = 0;
     int32_t r = 0, sr = 0;
     for (int32_t i = lane; i < sg_id; i += lanes) {
       t += static_cast<uint32_t>(chunk_totals[i]);
       r += chunk_totals[kSubgroups + i];
       sr += chunk_totals[2 * kSubgroups + i];
+      h += hot_totals != nullptr ? hot_totals[i] : 0u;
     }
     tiles_offset = sycl::reduce_over_group(sg, t, sycl::plus<uint32_t>());
     rows_offset = sycl::reduce_over_group(sg, r, sycl::plus<int32_t>());
     scale_a_offset = sycl::reduce_over_group(sg, sr, sycl::plus<int32_t>());
+    hot_offset = sycl::reduce_over_group(sg, h, sycl::plus<uint32_t>());
   }
   for (int32_t pass_base = begin; pass_base < end; pass_base += lanes) {
     const int32_t e = pass_base + lane;
@@ -129,12 +146,18 @@ CUTE_DEVICE GreedyDecodePlan build_greedy_decode_plan(int32_t *smem, const int32
       plan.tiles[e] += tiles_offset;
       plan.rows[e] += rows_offset;
       plan.scale_a[e] += scale_a_offset;
+      if (hot_words != nullptr) {
+        plan.hot[e] += hot_offset;
+      }
     }
   }
   if (sg_id == kSubgroups - 1) {
     plan.tiles[num_experts] = tiles_offset + tiles;
     plan.rows[num_experts] = rows_offset + rows;
     plan.scale_a[num_experts] = scale_a_offset + scale_a;
+    if (hot_words != nullptr) {
+      plan.hot[num_experts] = hot_offset + hot;
+    }
   }
   sycl::group_barrier(item.get_group());
   return plan;
@@ -225,7 +248,7 @@ struct GreedyWork {
 //   dynamic M (Grid::kKind == All)
 //     static         grid stride; forward scan over the experts
 //     work stealing  (WorkStealing) atomic claim through the SLM slots; forward scan, or the
-//                    decode plan when use_decode_plan and StealsWithPlan
+//                    decode plan when use_decode_plan and (StealsWithPlan or the mixed order)
 //     decode plan    (use_decode_plan) grid stride; decode plan, binary search
 // A NORMAL expert's floor tile (TinyExpertSmallBucket) spans one normal-width N tile; the
 // scheduler hands out its tiny-width N sub-tiles one by one, and they are not grid tiles.
@@ -296,7 +319,7 @@ struct GreedyTileScheduler {
       flip_start_wave_ = flip_full_waves_ / 2;
       flip_offset_ = grid_size_ - 1 - 2 * wg_id;
     } else {
-      use_decode_plan_ = (!WorkStealing || StealsWithPlan) && use_decode_plan;
+      use_decode_plan_ = use_decode_plan;  // the host sets it under the handout only where the plan pays
       if (use_decode_plan_) {
         decode_plan_ = build_greedy_decode_plan<Grid::kThreads / intel::_SGSize::value>(
             scratch, M_per_expert, num_experts, scale_a_block,
@@ -304,12 +327,20 @@ struct GreedyTileScheduler {
               const ExpertKind kind = grid_.kind_of(m);
               const GreedyMPlan m_plan = grid_.m_plan(kind, m);
               return {grid_.tile_count(kind, m_plan), grid_.pack_m_plan(kind, m_plan)};
-            });
+            },
+            schedule.mix_hot_rows);
+        if (decode_plan_.hot != nullptr) {
+          mix_total_ = decode_plan_.tiles[num_experts];
+          mix_hot_ = decode_plan_.hot[num_experts];
+          mixed_ = mix_hot_ < mix_total_ && mix_hot_ * kMixMinHotShareInv >= mix_total_;
+        }
       } else if (num_experts > 0) {
         scan_to_expert(0);   // the scan cursor's expert, counted before its first tile
       }
       if constexpr (WorkStealing) {
-        claim_.slots = scratch + (use_decode_plan_ ? greedy_decode_plan_words(num_experts) : 0);
+        claim_.slots = scratch + (use_decode_plan_ ? greedy_decode_plan_words(num_experts) +
+                                                         (schedule.mix_hot_rows > 0 ? greedy_mix_plan_words(num_experts) : 0)
+                                                   : 0);
       }
     }
   }
@@ -450,12 +481,38 @@ struct GreedyTileScheduler {
     if (tile_index_ >= decode_plan_.tiles[num_experts_]) {
       return false;
     }
+    if (mixed_) {
+      // Hot tiles spread evenly over the claim order, the rest in expert order between them.
+      const uint64_t g = tile_index_;
+      const uint32_t hot_before = static_cast<uint32_t>(g * mix_hot_ / mix_total_);
+      const bool hot = static_cast<uint32_t>((g + 1) * mix_hot_ / mix_total_) > hot_before;
+      const uint32_t index = hot ? hot_before : tile_index_ - hot_before;
+      int32_t lo = 0, hi = num_experts_;
+      while (lo + 1 < hi) {
+        const int32_t mid = (lo + hi) >> 1;
+        if (mix_prefix(hot, mid) <= index) {
+          lo = mid;
+        } else {
+          hi = mid;
+        }
+      }
+      work.expert = lo;
+      within = static_cast<int32_t>(index - mix_prefix(hot, lo));
+      work.row_offset = decode_plan_.rows[lo];
+      work.scale_a_offset = decode_plan_.scale_a[lo];
+      return true;
+    }
     scan_expert_ = greedy_decode_plan_expert(decode_plan_, num_experts_, scan_expert_, tile_index_);
     work.expert = scan_expert_;
     within = static_cast<int32_t>(tile_index_ - decode_plan_.tiles[work.expert]);
     work.row_offset = decode_plan_.rows[work.expert];
     work.scale_a_offset = decode_plan_.scale_a[work.expert];
     return true;
+  }
+
+  // Expert e's first tile in the hot (or the cold) sequence of the mixed order.
+  CUTE_DEVICE uint32_t mix_prefix(bool hot, int32_t e) const {
+    return hot ? decode_plan_.hot[e] : decode_plan_.tiles[e] - decode_plan_.hot[e];
   }
 
   // Walks the cursor past every expert whose tiles end before the tile index (it only grows).
@@ -515,6 +572,8 @@ struct GreedyTileScheduler {
   // Dynamic M.
   bool use_decode_plan_ = false;
   GreedyDecodePlan decode_plan_;
+  bool mixed_ = false;
+  uint32_t mix_hot_ = 0, mix_total_ = 0;
   int32_t scan_expert_ = 0;
   uint32_t scan_expert_tiles_ = 0;   // the cursor expert's tile count
   uint32_t scan_tiles_ = 0;

@@ -43,6 +43,18 @@ set_property(
   GLOBAL PROPERTY JOB_POOLS
                   deepklox_compile=${DEEPKLOX_COMPILE_JOBS}
                   deepklox_link=${DEEPKLOX_PARALLEL_LINKS})
+# DEEPKLOX_MHA_COMPILE_TIERS lists the non-empty MHA kernel tiers (source manifest).
+# DEEPKLOX_MHA_HEAVY_JOBS=0 compiles the heavy tier in the light pool.
+if(DEEPKLOX_MHA_COMPILE_TIERS)
+  set_property(GLOBAL APPEND PROPERTY JOB_POOLS deepklox_mha_light=${DEEPKLOX_MHA_LIGHT_JOBS})
+  set(DEEPKLOX_MHA_LIGHT_POOL deepklox_mha_light)
+  set(DEEPKLOX_MHA_HEAVY_POOL deepklox_mha_light)
+  if("heavy" IN_LIST DEEPKLOX_MHA_COMPILE_TIERS AND DEEPKLOX_MHA_HEAVY_JOBS GREATER 0)
+    set_property(GLOBAL APPEND PROPERTY JOB_POOLS
+                                        deepklox_mha_heavy=${DEEPKLOX_MHA_HEAVY_JOBS})
+    set(DEEPKLOX_MHA_HEAVY_POOL deepklox_mha_heavy)
+  endif()
+endif()
 
 set(Python_EXECUTABLE "${DEEPKLOX_PYTHON_EXECUTABLE}")
 find_package(Python REQUIRED COMPONENTS Interpreter Development.Module)
@@ -136,7 +148,11 @@ function(deepklox_add_family family)
   string(TOUPPER "${family}" _family_upper)
   set(_sycl_var "DEEPKLOX_${_family_upper}_SYCL_SOURCES")
   set(_host_var "DEEPKLOX_${_family_upper}_HOST_SOURCES")
-  if("${${_sycl_var}}" STREQUAL "" AND "${${_host_var}}" STREQUAL "")
+  set(_tiers)
+  if(family STREQUAL "mha")
+    set(_tiers ${DEEPKLOX_MHA_COMPILE_TIERS})
+  endif()
+  if("${${_sycl_var}}" STREQUAL "" AND "${${_host_var}}" STREQUAL "" AND NOT _tiers)
     return()
   endif()
 
@@ -162,6 +178,22 @@ function(deepklox_add_family family)
     PRIVATE -fsycl
             -fsycl-targets=spir64_gen
             -fno-sycl-instrument-device-code)
+  # Same flags as ${_target}; only the compile job pool differs.
+  foreach(_tier IN LISTS _tiers)
+    string(TOUPPER "${_tier}" _tier_upper)
+    deepklox_resolve_sources(_tier_sources ${DEEPKLOX_MHA_${_tier_upper}_SOURCES})
+    add_library(${_target}_${_tier} OBJECT ${_tier_sources})
+    deepklox_configure_common(${_target}_${_tier})
+    target_include_directories(${_target}_${_tier} PRIVATE ${_family_include_dirs})
+    target_compile_options(
+      ${_target}_${_tier}
+      PRIVATE -fsycl
+              -fsycl-targets=spir64_gen
+              -fno-sycl-instrument-device-code)
+    set_property(TARGET ${_target}_${_tier}
+                 PROPERTY JOB_POOL_COMPILE ${DEEPKLOX_MHA_${_tier_upper}_POOL})
+    target_sources(${_target} PRIVATE $<TARGET_OBJECTS:${_target}_${_tier}>)
+  endforeach()
   target_link_options(
     ${_target}
     PRIVATE -fsycl
@@ -206,6 +238,25 @@ endfunction()
 foreach(_family mha sparse_attn sage_attn linear moe_gemm core)
   deepklox_add_family(${_family})
 endforeach()
+
+# Every compile outside the MHA pools (other families and the non-tier MHA sources) runs after
+# the MHA kernels so its memory never adds to the pools.
+# Ninja orders compiles only on a utility target that depends on the objects themselves.
+set(_mha_kernel_objects)
+foreach(_tier light heavy)
+  if(TARGET deepklox_mha_${_tier})
+    list(APPEND _mha_kernel_objects $<TARGET_OBJECTS:deepklox_mha_${_tier}>)
+  endif()
+endforeach()
+if(_mha_kernel_objects)
+  add_custom_target(deepklox_mha_kernels DEPENDS ${_mha_kernel_objects})
+  foreach(_target IN LISTS DEEPKLOX_FAMILY_TARGETS)
+    add_dependencies(${_target} deepklox_mha_kernels)
+    if(TARGET ${_target}_host)
+      add_dependencies(${_target}_host deepklox_mha_kernels)
+    endif()
+  endforeach()
+endif()
 
 add_library(_C MODULE "${CMAKE_CURRENT_SOURCE_DIR}/csrc/flash_api.cpp")
 deepklox_configure_common(_C)

@@ -15,6 +15,12 @@ FP8_DTYPE = torch.float8_e4m3fn
 # Cross both the BF16 (128 rows) and FP8 (256 rows) Q-tile boundaries.
 D256_VARLEN_GQA_CASE = ((64, 4), ([129, 257] + [17] * 6, [161, 321] + [31] * 6))
 
+# Causal mixed-format hdim128 prefill with a 256-row Q tile (split group 3 of the generated TUs).
+# Query lengths stay <= 1024: longer ones take the KV dequant pre-pass. The Q-tile heuristic needs
+# ceil(q / 256) * batch * hq >= 4 * (number of XeCores); both shapes leave room for large Xe-core counts.
+MIXED_CAUSAL_LARGE_Q_SHAPE = (2, 1024, 4096, 32, 4)  # (batch, q, kv, hq, hk)
+MIXED_CAUSAL_LARGE_Q_VARLEN_CASE = ((32, 4), ([1024] * 4, [4096] * 4))
+
 MHA_PREFILL_FULL_SCOPE_PARAMS = {
     "default": {
         "dtype": [torch.float16, torch.bfloat16],
@@ -367,12 +373,14 @@ def skip_if_xe3_mha_unsupported(
 
 
 def skip_if_head_dim_unsupported(kind: str, head_size: int, varlen: bool = False,
-                                 num_splits: int = 1) -> None:
+                                 num_splits: int = 1, seqused_k: bool = False) -> None:
     """Skip formats and modes the XE3 MHA kernels do not build for a head dimension."""
     if head_size == 72 and kind != "bf16":
         pytest.skip("hdim72 has BF16 kernels only")
     if head_size == 72 and num_splits > 1:
         pytest.skip("hdim72 has prefill kernels only, without split-KV")
+    if head_size == 72 and varlen and seqused_k:
+        pytest.skip("hdim72 has prefill kernels only, which take no seqused_k with varlen")
     if head_size == 512 and varlen:
         pytest.skip("hdim512 has no varlen kernels")
     if kind == "fp4_e2m1" and head_size in (96, 512):

@@ -34,7 +34,6 @@
 
     Covers:
     - FP16 Q with FP8 / MX FP8 K/V on the FP16 MMA (qfp16_kvfp8_e4m3_mmafp16, qfp16_kvmxfp8_e4m3_mmafp16)
-    - BF16 Q with FP8 K/V on the FP16 MMA (qbf16_kvfp8_e4m3_mmafp16, Q converted to FP16 in-kernel)
     - BF16 Q with FP8 K/V on the BF16 MMA (qbf16_kvfp8_e4m3_mmabf16)
     - BF16 Q with FP8 K/V on the FP8 MMA (qbf16_kvfp8_e4m3_mmafp8, Q quantized to FP8 in-kernel)
 
@@ -42,7 +41,7 @@
 */
 #pragma once
 
-#include "device/mha_fwd_entry.hpp"
+#include "device/prefill/mha_fwd_prefill_base.hpp"
 #include "utils/mha_port.hpp"
 
 namespace MHA_NAMESPACE::device {
@@ -51,11 +50,32 @@ namespace detail {
 
 using namespace cute;
 
+template <class Config, class D, bool StreamQ = false>
+using XeFmhaFwdPrefillMmaOpts = typename Config::template WithKvFormat<D>::template
+    WithMainloop<StreamQ, typename D::ElementMma>;
+
 // Configuration selection of xe_fmha_fwd_prefill_mixed_precision<HeadDim>(), specialized for every
 // supported head dimension: Formats lists the data formats it dispatches over and
 // select<D>(args, visit) chooses the tile configuration of data format D.
 template <int HeadDim>
 struct XeFmhaFwdPrefillMixedPrecision;
+
+// Pre-pass converts K/V to 16-bit (and folds MX E8M0 block scales), so all supported
+// formats run plain 16-bit DPAS on the full BF16 base tile table (including hdim256/512
+// and head-packed schedules).
+template <int HeadDim, class D, class Visitor>
+decltype(auto) fmha_fwd_prefill_select_kv_dequant(FmhaFwdArguments const& args, Visitor&& visit) {
+  using Converted = dtype::PreconvertedFormat<D>;
+  return XeFmhaFwdPrefillBase<HeadDim>::template select<Converted>(args,
+      [&](auto config, auto... schedule) {
+        using Config = decltype(config);
+        // Preserve FP8/MX source storage and scale semantics for the pre-pass.
+        // fmha_fwd_make_operation replaces K/V storage (and drops folded MX scales)
+        // after conversion.
+        using Prepass = typename XeFmhaFwdPrefillMmaOpts<Config, D>::WithKvDequant;
+        return visit(Prepass{}, schedule...);
+      });
+}
 
 template <>
 struct XeFmhaFwdPrefillMixedPrecision<64> {
@@ -68,7 +88,6 @@ struct XeFmhaFwdPrefillMixedPrecision<64> {
     using ElementK     = typename D::ElementK;
     using ElementV     = typename D::ElementV;
     using ElementScale = typename D::ElementScale;
-    using ElementMma   = typename D::ElementMma;
     constexpr bool BlockScale = D::BlockScale;
     constexpr bool kFp8Mma    = dtype::is_qbf16_kvfp8_mmafp8<D>;
 
@@ -79,8 +98,15 @@ struct XeFmhaFwdPrefillMixedPrecision<64> {
 
     constexpr int PipelineStages = 2;
 
-    using FMHANonCausal = XeFmhaFwdMmaOpts<XeFmhaFwdConfig<false, BlockScale, ShapeQK, ShapePV, ShapeOut, SubgroupLayoutQK, void, PipelineStages, ElementQ, ElementK, ElementV, ElementScale>, ElementMma>;
-    using FMHACausal    = XeFmhaFwdMmaOpts<XeFmhaFwdConfig<true, BlockScale, ShapeQK, ShapePV, ShapeOut, SubgroupLayoutQK, void, PipelineStages, ElementQ, ElementK, ElementV, ElementScale>, ElementMma>;
+    using FMHANonCausal = XeFmhaFwdPrefillMmaOpts<XeFmhaFwdConfig<false, BlockScale, ShapeQK, ShapePV, ShapeOut, SubgroupLayoutQK, void, PipelineStages, ElementQ, ElementK, ElementV, ElementScale>, D>;
+    using FMHACausal    = XeFmhaFwdPrefillMmaOpts<XeFmhaFwdConfig<true, BlockScale, ShapeQK, ShapePV, ShapeOut, SubgroupLayoutQK, void, PipelineStages, ElementQ, ElementK, ElementV, ElementScale>, D>;
+
+    if constexpr (dtype::supports_kv_dequant<D>) {
+      if (fmha_use_kv_dequant<typename D::ElementMma, D::BlockScale>(args)) {
+        // fmha-split-label: kv_preconverted
+        return fmha_fwd_prefill_select_kv_dequant<64, D>(args, visit);
+      }
+    }
 
     if (args.is_causal) {
       return visit(FMHACausal{});
@@ -101,7 +127,6 @@ struct XeFmhaFwdPrefillMixedPrecision<96> {
     using ElementK     = typename D::ElementK;
     using ElementV     = typename D::ElementV;
     using ElementScale = typename D::ElementScale;
-    using ElementMma   = typename D::ElementMma;
     constexpr bool BlockScale = D::BlockScale;
     constexpr bool kFp8Mma    = dtype::is_qbf16_kvfp8_mmafp8<D>;
 
@@ -112,8 +137,15 @@ struct XeFmhaFwdPrefillMixedPrecision<96> {
 
     constexpr int PipelineStages = 2;
 
-    using FMHANonCausal = XeFmhaFwdMmaOpts<XeFmhaFwdConfig<false, BlockScale, ShapeQK, ShapePV, ShapeOut, SubgroupLayoutQK, void, PipelineStages, ElementQ, ElementK, ElementV, ElementScale>, ElementMma>;
-    using FMHACausal    = XeFmhaFwdMmaOpts<XeFmhaFwdConfig<true, BlockScale, ShapeQK, ShapePV, ShapeOut, SubgroupLayoutQK, void, PipelineStages, ElementQ, ElementK, ElementV, ElementScale>, ElementMma>;
+    using FMHANonCausal = XeFmhaFwdPrefillMmaOpts<XeFmhaFwdConfig<false, BlockScale, ShapeQK, ShapePV, ShapeOut, SubgroupLayoutQK, void, PipelineStages, ElementQ, ElementK, ElementV, ElementScale>, D>;
+    using FMHACausal    = XeFmhaFwdPrefillMmaOpts<XeFmhaFwdConfig<true, BlockScale, ShapeQK, ShapePV, ShapeOut, SubgroupLayoutQK, void, PipelineStages, ElementQ, ElementK, ElementV, ElementScale>, D>;
+
+    if constexpr (dtype::supports_kv_dequant<D>) {
+      if (fmha_use_kv_dequant<typename D::ElementMma, D::BlockScale>(args)) {
+        // fmha-split-label: kv_preconverted
+        return fmha_fwd_prefill_select_kv_dequant<96, D>(args, visit);
+      }
+    }
 
     if (args.is_causal) {
       return visit(FMHACausal{});
@@ -135,7 +167,6 @@ struct XeFmhaFwdPrefillMixedPrecision<128> {
     constexpr bool BlockScale = D::BlockScale;
     using ElementQ     = typename D::ElementQ;
     using ElementScale = typename D::ElementScale;
-    using ElementMma   = typename D::ElementMma;
     constexpr bool kFp8Mma = dtype::is_qbf16_kvfp8_mmafp8<D>;
 
     using QKTileK = cute::conditional_t<kFp8Mma, _128, _64>;
@@ -164,11 +195,18 @@ struct XeFmhaFwdPrefillMixedPrecision<128> {
     constexpr int PipelineStages = 2;
     constexpr int PipelineStages8 = kFp8Mma ? 1 : 2;
 
-    using FMHANonCausal  = XeFmhaFwdMmaOpts<XeFmhaFwdConfig<false, BlockScale, ShapeQK, ShapePV, ShapeOut, SubgroupLayoutQK, void, PipelineStages, ElementQ, ElementK, ElementV, ElementScale>, ElementMma>;
-    using FMHACausal     = XeFmhaFwdMmaOpts<XeFmhaFwdConfig<true, BlockScale, ShapeQK_Causal, ShapePV_Causal, ShapeOut_Causal, SubgroupLayoutQK_Causal, void, PipelineStages, ElementQ, ElementK, ElementV, ElementScale>, ElementMma>;
-    using FMHACausal8    = XeFmhaFwdMmaOpts<XeFmhaFwdConfig<true, BlockScale, ShapeQK8, ShapePV8, ShapeOut8, SubgroupLayoutQK8, void, PipelineStages8, ElementQ, ElementK, ElementV, ElementScale>, ElementMma>;
-    using FMHANonCausal8 = XeFmhaFwdMmaOpts<XeFmhaFwdConfig<false, BlockScale, ShapeQK8, ShapePV8, ShapeOut8, SubgroupLayoutQK8, void, PipelineStages8, ElementQ, ElementK, ElementV, ElementScale>, ElementMma>;
-    using FMHACausal128  = XeFmhaFwdMmaOpts<XeFmhaFwdConfig<true, BlockScale, ShapeQK128, ShapePV128, ShapeOut128, SubgroupLayoutQK128, void, PipelineStages, ElementQ, ElementK, ElementV, ElementScale>, ElementMma>;
+    using FMHANonCausal  = XeFmhaFwdPrefillMmaOpts<XeFmhaFwdConfig<false, BlockScale, ShapeQK, ShapePV, ShapeOut, SubgroupLayoutQK, void, PipelineStages, ElementQ, ElementK, ElementV, ElementScale>, D>;
+    using FMHACausal     = XeFmhaFwdPrefillMmaOpts<XeFmhaFwdConfig<true, BlockScale, ShapeQK_Causal, ShapePV_Causal, ShapeOut_Causal, SubgroupLayoutQK_Causal, void, PipelineStages, ElementQ, ElementK, ElementV, ElementScale>, D>;
+    using FMHACausal8    = XeFmhaFwdPrefillMmaOpts<XeFmhaFwdConfig<true, BlockScale, ShapeQK8, ShapePV8, ShapeOut8, SubgroupLayoutQK8, void, PipelineStages8, ElementQ, ElementK, ElementV, ElementScale>, D>;
+    using FMHANonCausal8 = XeFmhaFwdPrefillMmaOpts<XeFmhaFwdConfig<false, BlockScale, ShapeQK8, ShapePV8, ShapeOut8, SubgroupLayoutQK8, void, PipelineStages8, ElementQ, ElementK, ElementV, ElementScale>, D>;
+    using FMHACausal128  = XeFmhaFwdPrefillMmaOpts<XeFmhaFwdConfig<true, BlockScale, ShapeQK128, ShapePV128, ShapeOut128, SubgroupLayoutQK128, void, PipelineStages, ElementQ, ElementK, ElementV, ElementScale>, D>;
+
+    if constexpr (dtype::supports_kv_dequant<D>) {
+      if (fmha_use_kv_dequant<typename D::ElementMma, D::BlockScale>(args)) {
+        // fmha-split-label: kv_preconverted
+        return fmha_fwd_prefill_select_kv_dequant<128, D>(args, visit);
+      }
+    }
 
     const int num_xe_cores = query_sm_count(*args.queue);
     int num_heads = args.num_heads_q * args.batch;
@@ -191,11 +229,13 @@ struct XeFmhaFwdPrefillMixedPrecision<128> {
       return visit(FMHANonCausal{});
     } else {
       int total_wgs_128 = ceil_div(args.seq_len_qo, 128) * num_heads;
+      int total_kv = args.seq_len_kv_cache + args.seq_len_kv;
+      int kv_cache = total_kv - std::min(args.seq_len_qo, args.seq_len_kv);
       // prefer 256 when q is large or cache fills waves; use 128 as fallback for medium q.
       bool use_256 = args.seq_len_qo >= 4096 ||
-                     (args.seq_len_kv_cache >= 2 * args.seq_len_qo && args.seq_len_qo > 128 &&
+                     (kv_cache >= 2 * args.seq_len_qo && args.seq_len_qo > 128 &&
                       (total_wgs_256 % (2 * num_xe_cores) == 0 || total_wgs_256 >= 4 * num_xe_cores)) ||
-                     (args.seq_len_qo >= 512 && args.seq_len_kv_cache >= args.seq_len_qo && total_wgs_256 == 2 * num_xe_cores);
+                     (args.seq_len_qo >= 512 && kv_cache >= args.seq_len_qo && total_wgs_256 == 2 * num_xe_cores);
       bool use_64 = !use_256 && (total_wgs_128 <= 128 || (total_wgs_128 <= 160 && args.seq_len_qo < 512));
 
       if (args.is_causal) {
@@ -223,7 +263,6 @@ struct XeFmhaFwdPrefillMixedPrecision<192> {
     using ElementK     = typename D::ElementK;
     using ElementV     = typename D::ElementV;
     using ElementScale = typename D::ElementScale;
-    using ElementMma   = typename D::ElementMma;
     constexpr bool BlockScale = D::BlockScale;
     constexpr bool kFp8Mma    = dtype::is_qbf16_kvfp8_mmafp8<D>;
 
@@ -234,8 +273,15 @@ struct XeFmhaFwdPrefillMixedPrecision<192> {
 
     constexpr int PipelineStages = 2;
 
-    using FMHANonCausal = XeFmhaFwdMmaOpts<XeFmhaFwdConfig<false, BlockScale, ShapeQK, ShapePV, ShapeOut, SubgroupLayoutQK, void, PipelineStages, ElementQ, ElementK, ElementV, ElementScale>, ElementMma>;
-    using FMHACausal    = XeFmhaFwdMmaOpts<XeFmhaFwdConfig<true, BlockScale, ShapeQK, ShapePV, ShapeOut, SubgroupLayoutQK, void, PipelineStages, ElementQ, ElementK, ElementV, ElementScale>, ElementMma>;
+    using FMHANonCausal = XeFmhaFwdPrefillMmaOpts<XeFmhaFwdConfig<false, BlockScale, ShapeQK, ShapePV, ShapeOut, SubgroupLayoutQK, void, PipelineStages, ElementQ, ElementK, ElementV, ElementScale>, D>;
+    using FMHACausal    = XeFmhaFwdPrefillMmaOpts<XeFmhaFwdConfig<true, BlockScale, ShapeQK, ShapePV, ShapeOut, SubgroupLayoutQK, void, PipelineStages, ElementQ, ElementK, ElementV, ElementScale>, D>;
+
+    if constexpr (dtype::supports_kv_dequant<D>) {
+      if (fmha_use_kv_dequant<typename D::ElementMma, D::BlockScale>(args)) {
+        // fmha-split-label: kv_preconverted
+        return fmha_fwd_prefill_select_kv_dequant<192, D>(args, visit);
+      }
+    }
 
     if (args.is_causal) {
       return visit(FMHACausal{});
@@ -256,7 +302,6 @@ struct XeFmhaFwdPrefillMixedPrecision<256> {
     using ElementK     = typename D::ElementK;
     using ElementV     = typename D::ElementV;
     using ElementScale = typename D::ElementScale;
-    using ElementMma   = typename D::ElementMma;
     constexpr bool BlockScale = D::BlockScale;
     constexpr bool kFp8Mma    = dtype::is_qbf16_kvfp8_mmafp8<D>;
 
@@ -270,8 +315,15 @@ struct XeFmhaFwdPrefillMixedPrecision<256> {
 
     constexpr int PipelineStages = 2;
 
-    using FMHANonCausal = XeFmhaFwdMmaOpts<XeFmhaFwdConfig<false, BlockScale, ShapeQK, ShapePV, ShapeOut, SubgroupLayoutQK, void, PipelineStages, ElementQ, ElementK, ElementV, ElementScale>, ElementMma>;
-    using FMHACausal    = XeFmhaFwdMmaOpts<XeFmhaFwdConfig<true, BlockScale, ShapeQK, ShapePV, ShapeOut, SubgroupLayoutQK, void, PipelineStages, ElementQ, ElementK, ElementV, ElementScale>, ElementMma>;
+    using FMHANonCausal = XeFmhaFwdPrefillMmaOpts<XeFmhaFwdConfig<false, BlockScale, ShapeQK, ShapePV, ShapeOut, SubgroupLayoutQK, void, PipelineStages, ElementQ, ElementK, ElementV, ElementScale>, D>;
+    using FMHACausal    = XeFmhaFwdPrefillMmaOpts<XeFmhaFwdConfig<true, BlockScale, ShapeQK, ShapePV, ShapeOut, SubgroupLayoutQK, void, PipelineStages, ElementQ, ElementK, ElementV, ElementScale>, D>;
+
+    if constexpr (dtype::supports_kv_dequant<D>) {
+      if (fmha_use_kv_dequant<typename D::ElementMma, D::BlockScale>(args)) {
+        // fmha-split-label: kv_preconverted
+        return fmha_fwd_prefill_select_kv_dequant<256, D>(args, visit);
+      }
+    }
 
     if (args.is_causal) {
       return visit(FMHACausal{});
@@ -292,30 +344,30 @@ struct XeFmhaFwdPrefillMixedPrecision<512> {
     using ElementK     = typename D::ElementK;
     using ElementV     = typename D::ElementV;
     using ElementScale = typename D::ElementScale;
-    using ElementMma   = typename D::ElementMma;
     constexpr bool BlockScale = D::BlockScale;
     constexpr bool kFp8Mma    = dtype::is_qbf16_kvfp8_mmafp8<D>;
-    constexpr bool kConvertQ  = !cute::is_same_v<ElementQ, ElementMma>;
 
     // A subgroup keeps an fp32 O accumulator of 8 x 512 values (256 GRF) in registers:
     // - FP8 MMA (qbf16_kvfp8_e4m3_mmafp8): keeps its FP8 Q rows (64 GRF) resident with 64-row KV
     //   blocks.
-    // - 16-bit MMA with in-kernel Q conversion (qbf16_kvfp8_e4m3_mmafp16): 16-row KV blocks fit
-    //   resident Q (converted once before the KV loop) without spills.
-    // - 16-bit MMA when Q matches ElementMma: streams Q in head-dim chunks next to the K chunks
-    //   with 32-row KV blocks.
-    using ShapeQK = cute::conditional_t<kFp8Mma, Shape<_256, _64, _64>,
-                    cute::conditional_t<kConvertQ, Shape<_256, _16, _64>, Shape<_128, _32, _64>>>;
-    using ShapePV = cute::conditional_t<kFp8Mma, Shape<_256, _64, _64>,
-                    cute::conditional_t<kConvertQ, Shape<_256, _64, _16>, Shape<_128, _64, _32>>>;
-    using ShapeOut = cute::conditional_t<kConvertQ, Shape<_256, _512>, Shape<_128, _512>>;
-    using SubgroupLayoutQK = cute::conditional_t<kConvertQ, Layout<Shape<_32, _1, _1>>, Layout<Shape<_16, _1, _1>>>;
+    // - 16-bit MMA: streams Q in head-dim chunks next to the K chunks with 32-row KV blocks.
+    using ShapeQK = cute::conditional_t<kFp8Mma, Shape<_256, _64, _64>, Shape<_128, _32, _64>>;
+    using ShapePV = cute::conditional_t<kFp8Mma, Shape<_256, _64, _64>, Shape<_128, _64, _32>>;
+    using ShapeOut = cute::conditional_t<kFp8Mma, Shape<_256, _512>, Shape<_128, _512>>;
+    using SubgroupLayoutQK = cute::conditional_t<kFp8Mma, Layout<Shape<_32, _1, _1>>, Layout<Shape<_16, _1, _1>>>;
 
     constexpr int PipelineStages = 2;
-    constexpr bool StreamQ = !kConvertQ;
+    constexpr bool StreamQ = !kFp8Mma;
 
-    using FMHANonCausal = XeFmhaFwdMainloopOpts<XeFmhaFwdConfig<false, BlockScale, ShapeQK, ShapePV, ShapeOut, SubgroupLayoutQK, void, PipelineStages, ElementQ, ElementK, ElementV, ElementScale>, StreamQ, ElementMma>;
-    using FMHACausal    = XeFmhaFwdMainloopOpts<XeFmhaFwdConfig<true, BlockScale, ShapeQK, ShapePV, ShapeOut, SubgroupLayoutQK, void, PipelineStages, ElementQ, ElementK, ElementV, ElementScale>, StreamQ, ElementMma>;
+    using FMHANonCausal = XeFmhaFwdPrefillMmaOpts<XeFmhaFwdConfig<false, BlockScale, ShapeQK, ShapePV, ShapeOut, SubgroupLayoutQK, void, PipelineStages, ElementQ, ElementK, ElementV, ElementScale>, D, StreamQ>;
+    using FMHACausal    = XeFmhaFwdPrefillMmaOpts<XeFmhaFwdConfig<true, BlockScale, ShapeQK, ShapePV, ShapeOut, SubgroupLayoutQK, void, PipelineStages, ElementQ, ElementK, ElementV, ElementScale>, D, StreamQ>;
+
+    if constexpr (dtype::supports_kv_dequant<D>) {
+      if (fmha_use_kv_dequant<typename D::ElementMma, D::BlockScale>(args)) {
+        // fmha-split-label: kv_preconverted
+        return fmha_fwd_prefill_select_kv_dequant<512, D>(args, visit);
+      }
+    }
 
     if (args.is_causal) {
       return visit(FMHACausal{});
@@ -337,12 +389,6 @@ template <int HeadDim>
 int xe_fmha_fwd_prefill_qfp16_kvfp8_mmafp16(FmhaFwdArguments const& args) {
   using Select = detail::XeFmhaFwdPrefillMixedPrecision<HeadDim>;
   return detail::fmha_fwd_run_select<false, Select>(detail::dtype::Qfp16KvFp8MmaFp16Dtypes{}, args);
-}
-
-template <int HeadDim>
-int xe_fmha_fwd_prefill_qbf16_kvfp8_mmafp16(FmhaFwdArguments const& args) {
-  using Select = detail::XeFmhaFwdPrefillMixedPrecision<HeadDim>;
-  return detail::fmha_fwd_run_select<false, Select>(detail::dtype::Qbf16KvFp8MmaFp16Dtypes{}, args);
 }
 
 template <int HeadDim>

@@ -2103,7 +2103,7 @@ static void v2_mxfp8_launch(sycl::queue& queue, int batch, int num_heads_q,
                             void* o, int o_stride_s, int o_stride_h,
                             int o_stride_b, float* lse,
                             const int32_t* head_map,
-                            int original_num_heads_q,
+                            int original_num_heads_q, bool bf16_scores,
                             // Optional host-packed K/V surfaces (steps 8/10).
                             void* k_packed = nullptr, void* v_packed = nullptr,
                             int k_head_pitch = 0, int v_head_pitch = 0) {
@@ -2126,6 +2126,7 @@ static void v2_mxfp8_launch(sycl::queue& queue, int batch, int num_heads_q,
   opts.vscaleP = nullptr; // PV uses the implicit-unit hardware P scale.
   opts.v_mean = v_mean;
   opts.is_causal = is_causal;
+  opts.bf16_scores = bf16_scores;
   opts.varlen = false;
   opts.use_tensor_strides = true;
   opts.batch = batch;
@@ -2255,7 +2256,8 @@ static void sageattn_v2_mxfp8_dispatch(
     sycl::queue &queue, const V2Shape &sh, const at::Tensor &q,
     const at::Tensor &k, const at::Tensor &v, at::Tensor &o, bool is_causal,
     float softmax_scale, bool smooth_v, const at::Tensor &qk_rotation_signs,
-    const at::Tensor &qk_rotation_mask, float *lse = nullptr,
+    const at::Tensor &qk_rotation_mask, bool bf16_scores,
+    float *lse = nullptr,
     const int32_t *head_map = nullptr, int original_num_heads_q = 0) {
   int batch = sh.batch;
   int num_heads_q = sh.num_heads_q, seq_len_q = sh.seq_len_q, head_dim = sh.head_dim;
@@ -2315,10 +2317,11 @@ static void sageattn_v2_mxfp8_dispatch(
   int64_t const padded_v_seq = (int64_t(seq_len_kv) + 63) / 64 * 64;
   int64_t const packed_v_head_stride = padded_v_seq * head_dim;
   int64_t const outer_v = int64_t(batch) * num_heads_kv;
-  // Packed V belongs to the full stack.
+  // Packed V belongs to the BF16-score full stack.
   bool const pack_v =
       sageattn::detail::sage_v2_mxfp8_pack_v(head_dim, is_causal,
                                              head_map != nullptr) &&
+      bf16_scores &&
       sageattn::detail::sage_v2_full_stack(&queue, head_map != nullptr) &&
       packed_v_head_stride > 0 &&
       outer_v <= std::numeric_limits<int>::max() / packed_v_head_stride;
@@ -2435,7 +2438,7 @@ static void sageattn_v2_mxfp8_dispatch(
                            num_heads_kv};
     // The fused V2 path stages V in the interleaved order the PV load needs.
     jv.interleave = sageattn::detail::sage_v2_mxfp8_interleave_pv(
-        head_dim, is_causal, head_map != nullptr);
+        head_dim, is_causal, head_map != nullptr, bf16_scores);
     v2_quantize_v<T>(queue, head_dim, jv);
   }
 
@@ -2454,6 +2457,7 @@ static void sageattn_v2_mxfp8_dispatch(
                      k_scale_pitch, q_scale_head_stride, k_scale_head_stride,
                      epilogue_v_mean, o.data_ptr(), sh.o_stride_s, sh.o_stride_h,
                      sh.o_stride_b, lse, head_map, original_num_heads_q,
+                     bf16_scores,
                      pack_k ? packed_k : nullptr, pack_v ? packed_v : nullptr,
                      pack_k ? int(packed_head_stride) : 0,
                      pack_v ? int(packed_v_head_stride) : 0);
@@ -2742,7 +2746,7 @@ void sageattn_v2_mxfp8_attend_fwd(
     const at::Tensor& v_data, const at::Tensor& v_scale,
     const at::Tensor& v_mean, at::Tensor& o, int64_t layout_code,
     int64_t heads_kv, int64_t kv_seq_len, bool is_causal,
-    float softmax_scale, bool smooth_v, at::Tensor lse) {
+    float softmax_scale, bool smooth_v, bool bf16_scores, at::Tensor lse) {
   constexpr char const* op = "sageattn_v2_mxfp8_attend";
   TORCH_CHECK(layout_code == 0 || layout_code == 1, op,
               ": layout_code must be 0 (HND) or 1 (NHD)");
@@ -2762,6 +2766,12 @@ void sageattn_v2_mxfp8_attend_fwd(
   int64_t const heads_q = o.size(layout_code == 0 ? 1 : 2);
   TORCH_CHECK(batch > 0 && heads_q > 0 && seq_q > 0 && head_dim > 0,
               op, ": output shape must be fully specified");
+  if (bf16_scores) {
+    TORCH_CHECK(!is_causal, op,
+                ": bf16_scores is not supported for causal attention");
+    TORCH_CHECK(head_dim == 128, op,
+                ": bf16_scores requires head_dim=128");
+  }
   TORCH_CHECK(heads_kv > 0 && kv_seq_len > 0,
               op, ": heads_kv and kv_seq_len must be positive");
   TORCH_CHECK(heads_q % heads_kv == 0,
@@ -2880,7 +2890,7 @@ void sageattn_v2_mxfp8_attend_fwd(
                        k_scale.data_ptr(), v_scale.data_ptr(), q_pitch, k_pitch,
                        q_pitch * nblk_qk, k_pitch * nblk_qk, mean_ptr,
                        o.data_ptr(), o_stride_s, o_stride_h, o_stride_b,
-                       lse_ptr, nullptr, 0);
+                       lse_ptr, nullptr, 0, bf16_scores);
   };
   if (o.scalar_type() == at::kHalf) {
     run(sycl::half{});
@@ -2996,7 +3006,7 @@ void sageattn_v2_mxfp8_forward_packed(
   auto &queue = c10::xpu::getCurrentXPUStream().queue();
   sageattn_v2_mxfp8_dispatch<sycl::ext::oneapi::bfloat16>(
       queue, sh, q, k, v, o, false, softmax_scale, smooth_v, qk_rotation_signs,
-      qk_rotation_mask, nullptr, head_map, int(heads));
+      qk_rotation_mask, false, nullptr, head_map, int(heads));
 #else
   TORCH_CHECK(false, op, ": requires an Xe3P (CRI) build");
 #endif
@@ -3013,7 +3023,8 @@ void sageattn_v2_fwd(
     bool smooth_v, int64_t precision,
     at::Tensor lse,               // [B, Hq, Sq] float32 LSE, or empty to skip
     at::Tensor qk_rotation_signs,  // 128 FP32 signs for rh128, or empty
-    at::Tensor qk_rotation_mask)   // 4 packed int32 sign words, or empty
+    at::Tensor qk_rotation_mask,   // 4 packed int32 sign words, or empty
+    bool bf16_scores)              // MXFP8 only: BF16 QK scores (opt-in)
     {
   auto& queue = at::xpu::getCurrentXPUStream().queue();
   TORCH_CHECK(q.is_xpu() && k.is_xpu() && v.is_xpu() && o.is_xpu(), "All tensors must be on XPU");
@@ -3029,13 +3040,19 @@ void sageattn_v2_fwd(
   bool use_fp8 = (precision == 1);
   if (precision == 0) use_mxfp8 = true;  // CRI default: MXFP8
 
+  if (bf16_scores) {
+    TORCH_CHECK(use_mxfp8, "sageattn_v2: bf16_scores requires precision='mxfp8'");
+    TORCH_CHECK(!is_causal, "sageattn_v2: bf16_scores is not supported for causal attention");
+    TORCH_CHECK(head_dim == 128, "sageattn_v2: bf16_scores requires head_dim=128");
+  }
+
   float* lse_ptr = (lse.defined() && lse.numel() > 0) ? lse.data_ptr<float>() : nullptr;
 
   if (q.dtype() == at::ScalarType::Half) {
     if (use_mxfp8) {
       sageattn_v2_mxfp8_dispatch<sycl::half>(queue, sh, q, k, v, o, is_causal,
                                              softmax_scale, smooth_v, qk_rotation_signs,
-                                             qk_rotation_mask, lse_ptr, nullptr,
+                                             qk_rotation_mask, bf16_scores, lse_ptr, nullptr,
                                              0);
       return;
     }
@@ -3046,7 +3063,7 @@ void sageattn_v2_fwd(
     if (use_mxfp8) {
       sageattn_v2_mxfp8_dispatch<sycl::ext::oneapi::bfloat16>(
           queue, sh, q, k, v, o, is_causal, softmax_scale, smooth_v, qk_rotation_signs,
-          qk_rotation_mask, lse_ptr, nullptr, 0);
+          qk_rotation_mask, bf16_scores, lse_ptr, nullptr, 0);
       return;
     }
     TORCH_CHECK(use_fp8 || use_mxfp8, "sageattn_v2: invalid precision mode");

@@ -1,0 +1,149 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 980 540" width="980" height="540" role="img" aria-label="GDN Xe3P FullChip 16C+16P Warp-Specialized Pipeline">
+  <defs>
+    <style>
+      .bg { fill: #ffffff; }
+      .title { font: 700 17px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; fill: #0f172a; }
+      .subtitle { font: 600 13px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; fill: #1e293b; }
+      .label { font: 600 12px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; fill: #0f172a; }
+      .small { font: 400 11px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; fill: #334155; }
+      .mono { font: 600 10.5px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: #1e293b; }
+      .prod-bg { fill: #eff6ff; stroke: #2563eb; stroke-width: 1.5; rx: 8; }
+      .slm-bg { fill: #fefce8; stroke: #ca8a04; stroke-width: 1.5; rx: 8; }
+      .cons-bg { fill: #f0fdf4; stroke: #16a34a; stroke-width: 1.5; rx: 8; }
+      .box-w { fill: #ffffff; stroke: #94a3b8; stroke-width: 1.2; rx: 6; }
+      .box-b { fill: #dbeafe; stroke: #3b82f6; stroke-width: 1.2; rx: 5; }
+      .box-y { fill: #fef9c3; stroke: #eab308; stroke-width: 1.2; rx: 5; }
+      .box-g { fill: #dcfce7; stroke: #22c55e; stroke-width: 1.2; rx: 5; }
+      .bar { fill: #fee2e2; stroke: #dc2626; stroke-width: 1.3; rx: 5; }
+      .bar-t { font: 700 11px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: #991b1b; }
+      .nbar { fill: #ede9fe; stroke: #7c3aed; stroke-width: 1.2; rx: 5; }
+      .nbar-t { font: 700 10.5px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: #5b21b6; }
+      .arrow { stroke: #475569; stroke-width: 1.8; fill: none; marker-end: url(#ah); }
+      .arrow-b { stroke: #2563eb; stroke-width: 1.8; fill: none; marker-end: url(#ah-b); }
+      .arrow-g { stroke: #16a34a; stroke-width: 1.8; fill: none; marker-end: url(#ah-g); }
+      .part-bg { fill: #f8fafc; stroke: #cbd5e1; stroke-width: 1.2; rx: 8; }
+    </style>
+    <marker id="ah" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto">
+      <polygon points="0 0, 8 3, 0 6" fill="#475569"/>
+    </marker>
+    <marker id="ah-b" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto">
+      <polygon points="0 0, 8 3, 0 6" fill="#2563eb"/>
+    </marker>
+    <marker id="ah-g" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto">
+      <polygon points="0 0, 8 3, 0 6" fill="#16a34a"/>
+    </marker>
+  </defs>
+
+  <rect class="bg" width="980" height="540" rx="10"/>
+
+  <!-- Header -->
+  <text class="title" x="24" y="32">GdnPrefillFullChipKernel&lt;StateT, G, VSplits&gt; — 16C + 16P Ping-Pong Architecture</text>
+  <text class="small" x="24" y="50">Persistent 32-SG WG (1 WG / XeCore, 512 GRF, 0 spills)  |  Chunk C = 64 tokens, D = 128  |  Single WG barrier per chunk</text>
+
+  <!-- Producer Column -->
+  <rect class="prod-bg" x="20" y="66" width="295" height="314"/>
+  <text class="subtitle" x="34" y="88">16 Producers (SG 16..31) — Chunk c+1</text>
+
+  <rect class="box-w" x="34" y="100" width="267" height="52"/>
+  <text class="label" x="44" y="118">1. Load K, Q, g, beta + Prefetch c+2</text>
+  <text class="small" x="44" y="134">2D block loads -&gt; SLM K^T, Q^T, K_VNNI</text>
+  <text class="mono" x="44" y="147">XE_PREFETCH_2D(c+2) across bar 0</text>
+
+  <rect class="nbar" x="34" y="159" width="267" height="22"/>
+  <text class="nbar-t" x="167" y="174" text-anchor="middle">named_barrier_arrive_and_wait (16P only)</text>
+
+  <rect class="box-w" x="34" y="188" width="267" height="56"/>
+  <text class="label" x="44" y="206">2. Gram &amp; Gates (10x 16x16 blocks)</text>
+  <text class="small" x="44" y="222">K*K^T, K*Q^T, L2 norms (rK, rQ)</text>
+  <text class="mono" x="44" y="236">finalize_head_gates_slm -&gt; g_cum, f1/f2/f3</text>
+
+  <rect class="nbar" x="34" y="251" width="267" height="22"/>
+  <text class="nbar-t" x="167" y="266" text-anchor="middle">named_barrier_arrive_and_wait (16P only)</text>
+
+  <rect class="box-w" x="34" y="280" width="267" height="86"/>
+  <text class="label" x="44" y="298">3. 64x64 WY Triangular Inversion</text>
+  <text class="small" x="44" y="314">Diag: invert_16x16_unit_upper_dpas (2 DPAS)</text>
+  <text class="small" x="44" y="329">Off-diag: 4 SGs/head compute_wy_offdiag</text>
+  <text class="mono" x="44" y="346">Write G x 11,072 B slots -&gt; Buf[(c+1)&amp;1]</text>
+  <text class="small" x="44" y="360">No consumer stall during all Producer phases</text>
+
+  <!-- Center SLM Column -->
+  <rect class="slm-bg" x="345" y="66" width="260" height="314"/>
+  <text class="subtitle" x="360" y="88">Ping-Pong SLM (2 Buffers)</text>
+  <text class="small" x="360" y="104">G=3: 214.5 KiB &lt;= 256 KiB | G=2: 183.9 &lt;= 192 KiB</text>
+
+  <rect class="box-y" x="360" y="116" width="230" height="90"/>
+  <text class="label" x="372" y="135">kSlmBuf0 (Chunk c — Consumer reads)</text>
+  <text class="mono" x="372" y="152">G x GdnSlotLayout (11,072 B / head)</text>
+  <text class="small" x="372" y="168">  B_T (5 KiB) | M^T (5 KiB) | f1/f2/f3 | exp(g)</text>
+  <text class="mono" x="372" y="185">Shared K^T (16K) | Q^T (16K) | K_VNNI (16K)</text>
+  <text class="small" x="372" y="199">  + 768 B gate-array stride (copy_x2/x4)</text>
+
+  <rect class="bar" x="360" y="216" width="230" height="34"/>
+  <text class="bar-t" x="475" y="231" text-anchor="middle">WG barrier(local_space) — bar 0</text>
+  <text class="small" x="475" y="244" text-anchor="middle">1 sync / chunk swaps Buf0 &lt;-&gt; Buf1</text>
+
+  <rect class="box-b" x="360" y="260" width="230" height="90"/>
+  <text class="label" x="372" y="279">kSlmBuf1 (Chunk c+1 — Producer fills)</text>
+  <text class="mono" x="372" y="296">G x GdnSlotLayout (11,072 B / head)</text>
+  <text class="small" x="372" y="312">  B_T (5 KiB) | M^T (5 KiB) | f1/f2/f3 | exp(g)</text>
+  <text class="mono" x="372" y="329">Shared K^T (16K) | Q^T (16K) | K_VNNI (16K)</text>
+  <text class="small" x="372" y="343">  Overlaps 100% with Consumer 5-GEMM</text>
+
+  <text class="mono" x="475" y="370" text-anchor="middle">Scratch: kSlmInv / KKT / KQT (Producer-only)</text>
+
+  <!-- Consumer Column -->
+  <rect class="cons-bg" x="635" y="66" width="325" height="314"/>
+  <text class="subtitle" x="650" y="88">16 Consumers (SG 0..15) — Chunk c</text>
+  <text class="small" x="650" y="104">State H held in FP32 GRFs across entire sequence</text>
+
+  <rect class="box-w" x="650" y="114" width="295" height="44"/>
+  <text class="label" x="660" y="131">Step A — GEMM 1 (fused V_adj) &amp; GEMM 2</text>
+  <text class="mono" x="660" y="148">V_adj = V - (H_bf @ K^T)*f1  |  G2 = H_bf @ Q^T</text>
+
+  <rect class="box-w" x="650" y="166" width="295" height="42"/>
+  <text class="label" x="660" y="183">Step B — GEMM 3 (WY Solve)</text>
+  <text class="mono" x="660" y="200">U = V_adj @ B_T   (B_T from GdnSlotLayout)</text>
+
+  <rect class="box-w" x="650" y="216" width="295" height="50"/>
+  <text class="label" x="660" y="233">Step C — GEMM 4 &amp; Predicated O Store</text>
+  <text class="mono" x="660" y="248">O = G2 * f2 + U @ M^T  -&gt; GMEM (BF16)</text>
+  <text class="small" x="660" y="261">Branchless XE_STORE_PRED (saves 48 GRFs)</text>
+
+  <rect class="box-w" x="650" y="274" width="295" height="46"/>
+  <text class="label" x="660" y="291">Step D — GEMM 5 (Recurrent State Update)</text>
+  <text class="mono" x="660" y="308">H = exp(g_last)*H + (U * f3) @ K_VNNI</text>
+
+  <rect class="box-g" x="650" y="328" width="295" height="40"/>
+  <text class="label" x="660" y="345">Straight-Line Loop (No hA == hB branch)</text>
+  <text class="small" x="660" y="360">Keeps GRAPH_COLORING_FF_BC_RA, 0 spills, 20 dpas_BC</text>
+
+  <!-- Arrows -->
+  <path class="arrow-b" d="M 315 316 L 358 316"/>
+  <path class="arrow-g" d="M 590 160 L 648 160"/>
+
+  <!-- Bottom: 64B-Aligned 16C V-Partitioning across G=3 and G=2 VS=1/2 -->
+  <rect class="part-bg" x="20" y="396" width="940" height="126"/>
+  <text class="subtitle" x="36" y="418">64 B-Aligned 16-Consumer V-Row Partitioning (V = 128 per V-head)</text>
+
+  <!-- Mode 1: G=3, VS=1 -->
+  <rect class="box-w" x="36" y="428" width="296" height="82"/>
+  <text class="label" x="48" y="446">G = 3, VSplits = 1 (kM = 3, 24 V-rows/SG)</text>
+  <text class="small" x="48" y="463">16 SGs cover 3 x 128 = 384 V-rows:</text>
+  <text class="mono" x="48" y="480">mb=0,1: 16 rows of head hA</text>
+  <text class="mono" x="48" y="496">mb=2:    8 rows of head hB  (192 GRF H_f)</text>
+
+  <!-- Mode 2: G=2, VS=1 -->
+  <rect class="box-w" x="344" y="428" width="296" height="82"/>
+  <text class="label" x="356" y="446">G = 2, VSplits = 1 (kM = 2, 16 V-rows/SG)</text>
+  <text class="small" x="356" y="463">16 SGs cover 2 x 128 = 256 V-rows (u &gt; 16):</text>
+  <text class="mono" x="356" y="480">SG 0..7  -&gt; head 0 (128 rows)</text>
+  <text class="mono" x="356" y="496">SG 8..15 -&gt; head 1 (128 rows, 128 GRF H_f)</text>
+
+  <!-- Mode 3: G=2, VS=2 -->
+  <rect class="box-w" x="652" y="428" width="292" height="82"/>
+  <text class="label" x="664" y="446">G = 2, VSplits = 2 Bridge (kM = 1, 8 rows/SG)</text>
+  <text class="small" x="664" y="463">2 WGs split V=128 into 64-row halves (u &lt;= 16):</text>
+  <text class="mono" x="664" y="480">WG vsplit=0: rows 0..63 | vsplit=1: 64..127</text>
+  <text class="mono" x="664" y="496">Even G=4,8: n_vgroups = G/2 WGs per K-head</text>
+</svg>

@@ -1,5 +1,5 @@
 /***************************************************************************************************
- * Copyright (C) 2026 Intel Corporation, All rights reserved.
+ * Copyright (C) 2026 - 2026 Intel Corporation, All rights reserved.
  * SPDX-License-Identifier: BSD-3-Clause
  *
  * Redistribution and use in source and binary forms, with or without
@@ -48,12 +48,12 @@
 // deepklox::gdn::kChunkSize as the single source of truth for the chunk size.
 #include "gdn/kernels/gdn_attention/xe35_chunk_gated_delta_rule.hpp"
 #include "gdn/kernels/xe35_device_info.hpp"
+#include "gdn/kernels/xe35_bf16.hpp"
 
 /*! \file
  *  \brief CuTe GEMM helpers computing C += op(A) * op(B) into the caller's
  *  register fragment, so calls chain with no round trip through memory.
- *  Naming: one letter per operand in A B C order, T = gmem, Q = SLM, S = regs;
- *  see "GEMM helper naming" in csrc/gdn/kernels/README.md. */
+ *  Naming: one letter per operand in A B C order, T = gmem, Q = SLM, S = regs. */
 
 #pragma clang diagnostic ignored "-Wpass-failed"
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
@@ -968,10 +968,19 @@ CUTE_DEVICE void gemm_QTS(
 }  // namespace deepklox::gdn::detail
 
 /*! \file
- *  \brief Xe35 SYCL device code for the chunkwise GDN forward pass: both
+ *  \brief Xe35 SYCL device code for the chunkwise GDN forward pass: its
  *  launches and the launcher that submits them, in deepklox::gdn::detail.
- *  For the stage decomposition and the U - W.S^T reassociation that lets launch
- *  2 keep W and U in SLM, see csrc/gdn/kernels/README.md. */
+ *  Launch 1 (chunk_compute_A_o2_kernel, parallel over chunks) forms and inverts
+ *  A and stores o2 in two stages. Stage 1 forms each v_head's A and inverts its
+ *  inv_block x inv_block diagonal blocks in the sub-group that computed them;
+ *  stage 2 (invert_chunk_matrix) completes the chunk_size x chunk_size inverse
+ *  from those blocks. Launch 2 (chunk_fwd_o_kernel) computes the output and
+ *  carries the state, serial over the chunks of a sequence. Under a
+ *  context-parallel split (num_segments > 1) the launcher first submits a
+ *  state-only pass (chunk_fwd_o_state_pass_kernel) that publishes the state
+ *  entering each segment; launch 2 then runs the segments in parallel, each
+ *  serial over its own chunks. Launch 2 uses the U - W.S^T reassociation, which
+ *  lets it keep W and U in SLM. */
 
 namespace deepklox::gdn::detail {
 
@@ -1059,8 +1068,7 @@ static constexpr int chunk_size = deepklox::gdn::kChunkSize;
  * output rows. The fp32 O and S accumulators carry the same e^64 before their row
  * and state rescales, which leaves them less room than the store (about |U| < e^17
  * for raw q, e^20 for S); real U is many orders below either. Chunks past it take
- * the exact path, which applies the mask to o2 element by element. See "The decay
- * mask" in csrc/gdn/kernels/README.md. */
+ * the exact path, which applies the mask to o2 element by element. */
 static constexpr float kPivotSpan = 64.0f;
 static constexpr float kFactoredDecayMax = 2.0f * kPivotSpan;
 /* The O kernel is instantiated per dk-tile count of its register-resident
@@ -1178,7 +1186,7 @@ struct GateSource {
   CUTE_DEVICE float bias(int v_head) const {
     if (precomputed) return 0.0f;
     return dt_bias_f32 != nullptr ? dt_bias_f32[v_head]
-                                  : static_cast<float>(dt_bias[v_head]);
+                                  : to_float(dt_bias[v_head]);
   }
   /* One token's log-decay, the term launch 1 cumsums. */
   CUTE_DEVICE float log_gate(float raw, float coeff_h, float bias_h) const {
@@ -1219,7 +1227,7 @@ CUTE_DEVICE void invert_diag_block(SubGroup const& sg, int sg_local_id,
                                    DiagFrag const& L_ii, CFrag& tCrC) {
   float A_col[inv_block];
   for_each(make_seq<inv_block>{},
-           [&](auto r) { A_col[r] = static_cast<float>(L_ii(r)); });
+           [&](auto r) { A_col[r] = to_float(L_ii(r)); });
 
   /* Forward substitution: row r is minus the dot product of rows 0..r-1
    * against row r of L, broadcast from lane e before lane e writes it. */
@@ -1256,8 +1264,8 @@ CUTE_DEVICE void invert_diag_block2(SubGroup const& sg, int sg_local_id, Frag0& 
   float A0[inv_block];
   float A1[inv_block];
   for_each(make_seq<inv_block>{}, [&](auto r) {
-    A0[r] = static_cast<float>(L0(r));
-    A1[r] = static_cast<float>(L1(r));
+    A0[r] = to_float(L0(r));
+    A1[r] = to_float(L1(r));
   });
   CUTE_UNROLL
   for (int r = 1; r < inv_block; ++r) {
@@ -1314,7 +1322,7 @@ CUTE_DEVICE void invert_chunk_matrix(T* A_ptr, int sg_local_id) {
   auto thr_mma = mma.get_slice(sg_local_id);
 
   /* Block forward substitution over a 4x4 grid of 16x16 blocks, in a 2x2
-   * grid of 32x32 quadrants. See csrc/gdn/kernels/README.md, "Stage 2: the block inversion". */
+   * grid of 32x32 quadrants. */
 
   /* Two views of the same in-place matrix: L feeds the DPAS A operand
    * (row-major), L_T the B operand. L_T block (n,k) is L block (k,n). */
@@ -1722,11 +1730,17 @@ CUTE_DEVICE bool checkpoint_stored(int64_t row, int64_t end, int tokens, int seq
   return tokens <= seq_len && static_cast<uint64_t>(row) < static_cast<uint64_t>(end);
 }
 
+/* StateCheckpoints as the host passes it: `bf16` rows (with a bf16 state)
+ * are stored in bfloat16 at `rows.state`, by instances of their own. */
+struct CheckpointRows {
+  StateCheckpoints rows;
+  bool bf16 = false;
+};
+
 /* Stages 1 and 2 for one (chunk, k_head): publish Q/K row norm factors,
  * compute masked KK/QK products on raw rows, and form each v_head's A.
  * Invert A in place; launch 2 applies the remaining row factors to raw o2. */
-/* o2 is stored once per k_head: launch 2 applies its per-v_head decay mask; see
- * "The decay mask" in csrc/gdn/kernels/README.md. */
+/* o2 is stored once per k_head: launch 2 applies its per-v_head decay mask. */
 /* Store: the A^-1 and o2 store policy, StoreCache or StoreCacheWT. */
 template <typename T, class TiledMMA, class TiledMMAInv, class ConvPrologue = NoConvPrologue,
           bool KNormsFromGemm = false, class Store = StoreCache>
@@ -2052,7 +2066,11 @@ CUTE_DEVICE void chunk_compute_A_o2_kernel(
     const int vh_lo = kv_head_id * kv_ratio + split * vh_per_item;
     if (has_work) {
       const int vh_hi = vh_lo + vh_per_item;
-      for (int vh = vh_lo + sg_id; vh < vh_hi; vh += sg_range) {
+      /* Stage 2 inverts v_head j on sub-group j % sg_range and the gates take
+       * the sub-groups in reverse, so with at most sg_range / 2 v_heads per
+       * item this item's gates run on sub-groups the previous inverse leaves
+       * idle. */
+      for (int vh = vh_lo + (sg_range - 1 - sg_id); vh < vh_hi; vh += sg_range) {
         const float coeff_h = gate.coeff(vh);
         const float bias_h = gate.bias(vh);
         float* vh_beta_slm_ptr = group_beta_slm_ptr + static_cast<int64_t>((vh - vh_lo) * chunk_size);
@@ -2213,7 +2231,7 @@ CUTE_DEVICE void chunk_compute_A_o2_kernel(
         q_pk.w = q_w[u][s];
         CUTE_UNROLL
         for (int e = 0; e < elem_per_item; ++e) {
-          float q_value = static_cast<float>(q_pk.e[e]);
+          float q_value = to_float(q_pk.e[e]);
           q_sum[u] += q_value * q_value;
         }
         if constexpr (!kKNormsFromGemm) {
@@ -2221,7 +2239,7 @@ CUTE_DEVICE void chunk_compute_A_o2_kernel(
           k_pk.w = k_w[u][s];
           CUTE_UNROLL
           for (int e = 0; e < elem_per_item; ++e) {
-            float k_value = static_cast<float>(k_pk.e[e]);
+            float k_value = to_float(k_pk.e[e]);
             k_sum[u] += k_value * k_value;
           }
         }
@@ -2242,10 +2260,10 @@ CUTE_DEVICE void chunk_compute_A_o2_kernel(
               k_dim_idx += k_elems_per_step) {
           CUTE_UNROLL
           for (int e = 0; e < elem_per_item; ++e) {
-            float q_value = q_row[u][k_dim_idx + e];
+            float q_value = to_float(q_row[u][k_dim_idx + e]);
             q_sum[u] += q_value * q_value;
             if constexpr (!kKNormsFromGemm) {
-              float k_value = k_row[u][k_dim_idx + e];
+              float k_value = to_float(k_row[u][k_dim_idx + e]);
               k_sum[u] += k_value * k_value;
             }
           }
@@ -2535,9 +2553,10 @@ CUTE_DEVICE void chunk_compute_A_o2_kernel(
         store_one(tSrA_c, g_idx);
       }
     }
-    /* One WAR fence per chunk: each v_head read its own SLM slot, so the only
-     * hazard is the next item's gate loop. It also publishes A to the siblings,
-     * which is why the fence spans global as well as local. */
+    /* The item's one WAR fence: the next item's SLM writes (beta, g, r_k, r_q)
+     * wait here for this item's reads. It also publishes each A, stored by
+     * the whole group, to the sub-group that inverts it, which is why the
+     * fence spans global as well as local. */
     item.barrier(sycl::access::fence_space::global_and_local);
 
     /* Stage 2: one sub-group per v_head inverts a 64x64 L in place, in the same
@@ -2553,9 +2572,9 @@ CUTE_DEVICE void chunk_compute_A_o2_kernel(
       invert_chunk_matrix<T, TiledMMAInv, Store>(A_ptr, sg_local_id);
     }
 
-    /* One WG barrier closes the inverse: one sub-group produced each A but
-     * the whole group and its siblings consume it. */
-    item.barrier(sycl::access::fence_space::global_and_local);
+    /* Stage 2 must stay sub-group-private (no SLM, no group barrier) and
+     * nothing in launch 1 may read A^-1: the next item starts beside it,
+     * ordered only by the fence above. */
   }
 }
 
@@ -2615,7 +2634,7 @@ CUTE_DEVICE bool bf16_state_runs_aligned(const void* slot) {
 
 template <typename T, typename StateT, class TiledMMA, int DkTiles,
           bool StateOnly, bool PrefetchNext, bool ExactU2 = false,
-          class VConv = NoConvVSource, bool Ckpt = false>
+          class VConv = NoConvVSource, bool Ckpt = false, class CkptRowT = float>
 CUTE_DEVICE void chunk_fwd_o_kernel(
     const sycl::local_accessor<float, 1>& slm_f32_const,  // [2 * gate_set_floats<ExactU2>]
     const sycl::local_accessor<T, 1>& slm_io_const,       // [2 * chunk*tile_n]
@@ -2921,13 +2940,13 @@ CUTE_DEVICE void chunk_fwd_o_kernel(
           } else {
             CUTE_UNROLL
             for (int v = 0; v < tSrS.size(); ++v) {
-              tSrS(v) = static_cast<float>(ssm_state_in_ptr[s_gmem_index(d, v)]);
+              tSrS(v) = to_float(ssm_state_in_ptr[s_gmem_index(d, v)]);
             }
           }
         } else {
           CUTE_UNROLL
           for (int v = 0; v < tSrS.size(); ++v) {
-            tSrS(v) = static_cast<float>(ssm_state_in_ptr[s_gmem_index(d, v)]);
+            tSrS(v) = to_float(ssm_state_in_ptr[s_gmem_index(d, v)]);
           }
         }
         /* Published by chunk 0's barrier [1]. */
@@ -2950,16 +2969,29 @@ CUTE_DEVICE void chunk_fwd_o_kernel(
      * is never prefetched: it is needed at once, so its prefetch only added
      * sends. */
     constexpr int kPfSGs = kSplitPrefetch ? 4 : decltype(size(mma))::value / sub_group_size;
-    auto prefetch_chunk = [&](int cid) {
+    /* Split prefetch: the tiles are numbered in issue order (Q and K per dk
+     * tile, V, then Ainv and o2 two each); the gate half (local_id <
+     * chunk_size) takes the last kPfGateTiles beside its gate set and the other
+     * half the rest, so both reach the next [1] together. */
+    constexpr int kPfTiles = 2 * DkTiles + 5;
+    constexpr int kPfGateTiles = 6;
+    // The split numbering and the slice index below assume two halves of chunk_size items.
+    static_assert(!kSplitPrefetch || decltype(size(mma))::value == 2 * chunk_size);
+    // The non-split path ignores the tile index and the half: dummy arguments.
+    auto prefetch_chunk = [&](int cid, auto gate_half) {
+      constexpr bool kGateHalf = decltype(gate_half)::value;
       const int64_t off = static_cast<int64_t>(pre_chunks + cid) * chunk_size;
       const int64_t in_off = in_row(cid);
       const int rows = in_rows(cid);
       using PfTile = Shape<Int<chunk_size>, Int<chunk_size>>;
-      auto pf_tile = [&](auto const& G, int col) {
-        auto pf = make_block_2d_prefetch<kPfSGs>(PfTile{}, G);
-        Tensor gT = local_tile(make_identity_tensor(G.shape()), PfTile{},
-                               make_coord(0, col));
-        prefetch(pf, pf.get_slice(kSplitPrefetch ? local_id - chunk_size : local_id).partition_S(gT));
+      auto pf_tile = [&](auto idx, auto const& G, int col) {
+        if constexpr (!kSplitPrefetch ||
+                      (decltype(idx)::value >= kPfTiles - kPfGateTiles) == kGateHalf) {
+          auto pf = make_block_2d_prefetch<kPfSGs>(PfTile{}, G);
+          Tensor gT = local_tile(make_identity_tensor(G.shape()), PfTile{},
+                                 make_coord(0, col));
+          prefetch(pf, pf.get_slice(kSplitPrefetch ? local_id % chunk_size : local_id).partition_S(gT));
+        }
       };
       auto qk_layout = make_layout(make_shape(rows, head_k_dim),
                                    make_stride(head_k_dim * num_k_heads, _1{}));
@@ -2973,36 +3005,51 @@ CUTE_DEVICE void chunk_fwd_o_kernel(
       auto Kn = make_tensor(
           make_gmem_ptr(k + in_off * num_k_heads * head_k_dim + kv_head_id * head_k_dim),
           qk_layout);
-      for (int kt = 0; kt < dk_tiles; ++kt) {
-        if constexpr (!StateOnly) {
-          pf_tile(Qn, kt);
+      if constexpr (kSplitPrefetch) {
+        // Compile-time tile numbers, so each half keeps only its own sends.
+        cute::for_each(cute::make_int_sequence<DkTiles>{}, [&](auto kt_) {
+          constexpr int kt = decltype(kt_)::value;
+          pf_tile(Int<2 * kt>{}, Qn, kt);
+          pf_tile(Int<2 * kt + 1>{}, Kn, kt);
+        });
+      } else {
+        for (int kt = 0; kt < dk_tiles; ++kt) {
+          if constexpr (!StateOnly) {
+            pf_tile(Int<0>{}, Qn, kt);
+          }
+          pf_tile(Int<0>{}, Kn, kt);
         }
-        pf_tile(Kn, kt);
       }
       if constexpr (VConv::kEnabled) {
-        pf_tile(make_tensor(make_gmem_ptr(vconv.x_row(seq_start_offset + cid * chunk_size, v_head_id)),
+        pf_tile(Int<2 * DkTiles>{},
+                make_tensor(make_gmem_ptr(vconv.x_row(seq_start_offset + cid * chunk_size, v_head_id)),
                             make_layout(make_shape(real_rows(cid), head_v_dim),
                                         make_stride(vconv.p.src_row_elems, _1{}))),
                 dv);
       } else {
-        pf_tile(make_tensor(make_gmem_ptr(v + in_off * num_v_heads * head_v_dim +
+        pf_tile(Int<2 * DkTiles>{},
+                make_tensor(make_gmem_ptr(v + in_off * num_v_heads * head_v_dim +
                                           v_head_id * head_v_dim),
                             make_layout(make_shape(rows, head_v_dim),
                                         make_stride(head_v_dim * num_v_heads, _1{}))),
                 dv);
       }
       // Prefetch the left half and lower-right quadrant; omit the zero quadrant.
-      auto pf_tri = [&](const T* base) {
-        pf_tile(make_tensor(make_gmem_ptr(base), tri_left_layout), 0);
-        pf_tile(make_tensor(make_gmem_ptr(base + zero_quad_col * chunk_size + zero_quad_col),
+      auto pf_tri = [&](auto idx, const T* base) {
+        constexpr int i = decltype(idx)::value;
+        pf_tile(Int<i>{}, make_tensor(make_gmem_ptr(base), tri_left_layout), 0);
+        pf_tile(Int<i + 1>{},
+                make_tensor(make_gmem_ptr(base + zero_quad_col * chunk_size + zero_quad_col),
                             tri_quad_layout),
                 0);
       };
-      pf_tri(A_inv + static_cast<int64_t>(v_head_id) * total_virtual_seqlen * chunk_size +
-             off * chunk_size);
+      pf_tri(Int<2 * DkTiles + 1>{},
+             A_inv + static_cast<int64_t>(v_head_id) * total_virtual_seqlen * chunk_size +
+                 off * chunk_size);
       if constexpr (!StateOnly) {
-        pf_tri(o2 + static_cast<int64_t>(kv_head_id) * total_virtual_seqlen * chunk_size +
-               off * chunk_size);
+        pf_tri(Int<2 * DkTiles + 3>{},
+               o2 + static_cast<int64_t>(kv_head_id) * total_virtual_seqlen * chunk_size +
+                   off * chunk_size);
       }
     };
 
@@ -3480,9 +3527,13 @@ CUTE_DEVICE void chunk_fwd_o_kernel(
         }
         if constexpr (PrefetchNext) {
           if constexpr (kSplitPrefetch) {
-            if (local_id >= chunk_size) prefetch_chunk(chunk_id + 1);
+            if (local_id < chunk_size) {
+              prefetch_chunk(chunk_id + 1, std::true_type{});
+            } else {
+              prefetch_chunk(chunk_id + 1, std::false_type{});
+            }
           } else {
-            prefetch_chunk(chunk_id + 1);
+            prefetch_chunk(chunk_id + 1, std::false_type{});
           }
         }
         if constexpr (!(kStageNextGates)) {
@@ -3613,7 +3664,7 @@ CUTE_DEVICE void chunk_fwd_o_kernel(
           const int64_t end =
               checkpoint_rows_end(checkpoints.cu_starts, checkpoints.rows, batch_id);
           if (checkpoint_stored(row, end, tokens, seq_len)) {
-            store_state(checkpoints.state +
+            store_state(reinterpret_cast<CkptRowT*>(checkpoints.state) +
                         (row * num_v_heads + v_head_id) * head_v_dim * head_k_dim);
           }
         }
@@ -3921,13 +3972,13 @@ CUTE_DEVICE void chunk_fwd_o_state_pass_kernel(
           } else {
             CUTE_UNROLL
             for (int v = 0; v < tSrS.size(); ++v) {
-              tSrS(v) = static_cast<float>(ssm_state_in_ptr[s_gmem_index(d, v)]);
+              tSrS(v) = to_float(ssm_state_in_ptr[s_gmem_index(d, v)]);
             }
           }
         } else {
           CUTE_UNROLL
           for (int v = 0; v < tSrS.size(); ++v) {
-            tSrS(v) = static_cast<float>(ssm_state_in_ptr[s_gmem_index(d, v)]);
+            tSrS(v) = to_float(ssm_state_in_ptr[s_gmem_index(d, v)]);
           }
         }
         /* Published by chunk 0's barrier [1]. */
@@ -4432,6 +4483,12 @@ template <typename T, typename StateT, int DkTiles, bool StateOnly,
           bool Ckpt = false>
 class ChunkFwdOKernel;
 
+/* Launch 2's instances that store bf16 checkpoint rows (a bf16 state only),
+ * under a name of their own; Bf16CheckpointRows selects them. */
+template <typename T, int DkTiles, bool PrefetchNext, bool ExactU2>
+class ChunkFwdOBf16RowsKernel;
+struct Bf16CheckpointRows : std::true_type {};
+
 /* Launch 1's A / o2 MMA, and the cooperative groups one of its work-groups
  * hosts. */
 template <typename T>
@@ -4633,7 +4690,8 @@ void launch_stage_fwd_o(
     const int total_virtual_seqlen, const int num_k_heads, const int head_k_dim,
     const int num_v_heads, const int head_v_dim, const float out_scale,
     const int num_segments, float* cp_state, const bool exact_u2,
-    const StateCheckpoints checkpoints = {}, const VConv vconv = {}) {
+    const CheckpointRows checkpoint_rows = {}, const VConv vconv = {}) {
+  const StateCheckpoints checkpoints = checkpoint_rows.rows;
   using Element_non_CV = cutlass::platform::remove_cv_t<T>;
   auto op = XE_DPAS_TT<8, float, Element_non_CV>{};
   using MMAFwdO = typename TiledMMAHelper<
@@ -4669,6 +4727,11 @@ void launch_stage_fwd_o(
     using Pf = decltype(prefetch_next_c);
     using Eu = decltype(exact_u2_c);
     using Ck = decltype(ckpt_c);
+    constexpr bool bf16_rows = std::is_same_v<Ck, Bf16CheckpointRows>;
+    using RowT = std::conditional_t<bf16_rows, cutlass::bfloat16_t, float>;
+    using Name = std::conditional_t<
+        bf16_rows, ChunkFwdOBf16RowsKernel<T, Dk::value, Pf::value, Eu::value>,
+        ChunkFwdOKernel<T, StateT, Dk::value, StateOnly, Pf::value, VConv, Eu::value, Ck::value>>;
     queue.submit([&](sycl::handler& cgh) {
       sycl::local_accessor<float, 1> slm_f32(sycl::range<1>(2 * gate_set_floats<Eu::value>), cgh);
       constexpr bool separate_u = kFwdOSeparateU<StateOnly, Pf::value, Dk::value>;
@@ -4678,8 +4741,7 @@ void launch_stage_fwd_o(
           cgh);
       /* head_k_dim as the compile-time Dk::value * chunk_size: one kernel
        * argument fewer, which keeps the 3-dk-tile walk within 512 GRF. */
-      cgh.parallel_for<ChunkFwdOKernel<T, StateT, Dk::value, StateOnly, Pf::value, VConv,
-                                       Eu::value, Ck::value>>(
+      cgh.parallel_for<Name>(
           sycl::nd_range<3>{global_range * local_range, local_range}, props,
           [=](auto) {
             if constexpr (StateOnly) {
@@ -4692,7 +4754,7 @@ void launch_stage_fwd_o(
                   num_v_heads, head_v_dim, out_scale, num_segments, cp_state);
             } else if constexpr (Ck::value) {
               chunk_fwd_o_kernel<Element_non_CV, StateT, MMAFwdO, Dk::value,
-                                 false, Pf::value, Eu::value, VConv, true>(
+                                 false, Pf::value, Eu::value, VConv, true, RowT>(
                   slm_f32, slm_io, core_attn_out, o2, A_inv, q, k, v, g_cumsum,
                   gate, ssm_state, ssm_state_in, ssm_state_stride_0, query_start_loc,
                   cache_indices, has_initial_state, seq_order,
@@ -4724,8 +4786,13 @@ void launch_stage_fwd_o(
        * (validate_chunk_arguments), so a walk without them carries none of their code. */
       if constexpr (!StateOnly) {
         if (checkpoints.every > 0) {
-          return submit(cute::Int<kCheckpointHeadKDim / chunk_size>{}, prefetch_next_c,
-                        exact_u2_c, std::true_type{});
+          constexpr auto dk = cute::Int<kCheckpointHeadKDim / chunk_size>{};
+          if constexpr (std::is_same_v<StateT, cutlass::bfloat16_t>) {
+            if (checkpoint_rows.bf16) {
+              return submit(dk, prefetch_next_c, exact_u2_c, Bf16CheckpointRows{});
+            }
+          }
+          return submit(dk, prefetch_next_c, exact_u2_c, std::true_type{});
         }
       }
       return (dk_tiles == 1)
@@ -4800,7 +4867,7 @@ void kernel_launcher(
     const int cp_segments, float* cp_state, const bool has_tail,
     const bool packed_inputs, const int vhead_splits,
     const GDNArguments::SeqOrder seq_order_mode, const bool exact_u2,
-    const StateCheckpoints checkpoints,
+    const CheckpointRows checkpoints,
     const ConvPrologue conv = {}, const VConv vconv = {}) {
   const int xe_core_count = xe_core_count_of(queue.get_device());
   /* GDNArguments::launch2_seq_order; it needs launch 1's table. */
@@ -4986,6 +5053,10 @@ inline cutlass::Status chunk_gated_delta_rule_submit(
   if (auto s = validate_chunk_arguments(args); s != cutlass::Status::kSuccess) {
     return s;
   }
+  /* bf16 checkpoint rows have instances with a bf16 state only. */
+  if (args.checkpoint_bf16 && !std::is_same_v<StateT, cutlass::bfloat16_t>) {
+    return cutlass::Status::kErrorInvalidProblem;
+  }
   if (is_empty_chunk_problem(args)) {
     return cutlass::Status::kSuccess;
   }
@@ -5057,8 +5128,11 @@ inline cutlass::Status chunk_gated_delta_rule_submit(
       args.launch1_vhead_splits,
       args.launch2_seq_order,
       args.exact_decay_u2,
-      detail::StateCheckpoints{args.checkpoint_state, args.checkpoint_cu_starts,
-                               args.checkpoint_rows, args.checkpoint_every},
+      detail::CheckpointRows{
+          detail::StateCheckpoints{static_cast<float*>(args.checkpoint_state),
+                                   args.checkpoint_cu_starts, args.checkpoint_rows,
+                                   args.checkpoint_every},
+          args.checkpoint_bf16},
       conv,
       vconv);
 

@@ -51,6 +51,14 @@ CUTE_DEVICE auto make_greedy_tensor(T *ptr, int r, int c) {
 }
 
 // A bucket as a compile-time value: the kernel's switch hands it to its run.
+// A GmemTiledCopyD wrapped in MoeTinyExpertDefaultStore: tiny-expert tiles store D with the
+// default cache policy, every other tile with Base.
+template <class Base> struct MoeTinyExpertDefaultStore {};
+template <class CopyD, bool kTiny> struct MoeTileCopyD { using type = CopyD; };
+template <class Base, bool kTiny> struct MoeTileCopyD<MoeTinyExpertDefaultStore<Base>, kTiny> {
+  using type = std::conditional_t<kTiny, cute::C<cute::XeStoreCachePolicy::kDefault>, Base>;
+};
+
 template <TileId Id>
 using GreedyBucket = std::integral_constant<TileId, Id>;
 
@@ -123,7 +131,7 @@ MoEGEMMGreedy(const ElementA *Activations, const ElementB *Weights,
   auto A = make_A(0, M_uniform);
   auto B = make_B(0);
   auto D = make_D(0, M_uniform);
-  auto scales = expert_scales.operands(0, 0, M_uniform);
+  auto scales = expert_scales.operands(0, 0, M_uniform, 0);
   cute::conditional_t<kBias, MoeBias, MoeNoBias> bias{};
   // A bias kernel stores D after its epilogue, where the bias is added: the host runs it as
   // MoeDeferStoreOff (select_kernel, launch_kernel_kind).
@@ -149,7 +157,7 @@ MoEGEMMGreedy(const ElementA *Activations, const ElementB *Weights,
       A = make_A(work.row_offset, work.rows);
       B = make_B(work.expert);
       D = make_D(work.row_offset, work.rows);
-      scales = expert_scales.operands(work.expert, work.scale_a_offset, work.rows);
+      scales = expert_scales.operands(work.expert, work.scale_a_offset, work.rows, work.row_offset);
       if constexpr (kBias) {
         bias = Bias.row(work.expert, N);
       }
@@ -160,6 +168,10 @@ MoEGEMMGreedy(const ElementA *Activations, const ElementB *Weights,
     auto run = [&](auto bucket) {
       constexpr TileId kId = decltype(bucket)::value;
       using TileMma = typename Tiles::template Mma<kId>;
+      using TileCopyD = typename MoeTileCopyD<
+          GmemTiledCopyD, kId == TileId::TinyExpertTinyBucket || kId == TileId::TinyExpertSmallBucket ||
+                              kId == TileId::TinyExpertMediumBucket || kId == TileId::TinyExpertLargeBucket ||
+                              kId == TileId::TinyExpertHugeBucket>::type;
       // Tested by MMA TYPE, not kId: a NarrowN / SmallK Config's floor (TinyExpertSmallBucket) is
       // the same Mma as its NormalExpertSmallBucket twin, so a kId test would wrongly deny the
       // floor tile the policy its twin gets.
@@ -173,14 +185,33 @@ MoEGEMMGreedy(const ElementA *Activations, const ElementB *Weights,
       using TilePolicy = MoeTilePolicy<kPolicyTile && DeferStore::in_place,
                                        kPolicyTile && DeferStore::scales_ahead, kDefer>;
       if constexpr (Grid::template kRuns<kId>) {
-        moe_mainloop<GmemTiledCopyA, GmemTiledCopyB, GmemTiledCopyD, Mainloop, TilePolicy, Activation>(
+        // bf16 / fp16, mxfp4 and W4A8 tiny tiles read a full tile of A rows (clamped to A),
+        // the rows past the expert's discarded by the D store.
+        constexpr bool kFullTileA =
+            (!kScaled || cute::is_same_v<ElementA, cutlass::float_e2m1_t> ||
+             cute::is_same_v<ElementB, cutlass::float_e2m1_t>) &&
+            (kId == TileId::TinyExpertTinyBucket || kId == TileId::TinyExpertSmallBucket ||
+             kId == TileId::TinyExpertMediumBucket || kId == TileId::TinyExpertLargeBucket ||
+             kId == TileId::TinyExpertHugeBucket);
+        if constexpr (kFullTileA) {
+          constexpr int32_t kTileM = MoeTileShape<TileMma>::BLK_M;
+          const int32_t a_rows =
+              cute::min(work.m_offset + kTileM, schedule.a_rows - static_cast<int32_t>(work.row_offset));
+          if (a_rows > work.rows) {
+            moe_mainloop<GmemTiledCopyA, GmemTiledCopyB, TileCopyD, Mainloop, TilePolicy, Activation>(
+                make_A(work.row_offset, a_rows), B, scales, D, tile_coord, TileMma{}, store, bias,
+                schedule.store_spins);
+            return;
+          }
+        }
+        moe_mainloop<GmemTiledCopyA, GmemTiledCopyB, TileCopyD, Mainloop, TilePolicy, Activation>(
             A, B, scales, D, tile_coord, TileMma{}, store, bias, schedule.store_spins);
       }
     };
 
     if constexpr (kDeferLargeTile) {
       if (work.tile_id != TileId::NormalExpertLargeBucket) {
-        store.template flush<GmemTiledCopyD>(typename Tiles::template Mma<TileId::NormalExpertLargeBucket>{});
+        store.template flush<typename MoeTileCopyD<GmemTiledCopyD, false>::type>(typename Tiles::template Mma<TileId::NormalExpertLargeBucket>{});
       }
     }
     // A kernel compiles only the buckets it can run (Grid::kRuns); the other ids never occur in it.
@@ -200,7 +231,7 @@ MoEGEMMGreedy(const ElementA *Activations, const ElementB *Weights,
   }
   scheduler.release_tile_counter();
   if constexpr (kDeferLargeTile) {   // the last parked tile
-    store.template flush<GmemTiledCopyD>(typename Tiles::template Mma<TileId::NormalExpertLargeBucket>{});
+    store.template flush<typename MoeTileCopyD<GmemTiledCopyD, false>::type>(typename Tiles::template Mma<TileId::NormalExpertLargeBucket>{});
   }
 }
 

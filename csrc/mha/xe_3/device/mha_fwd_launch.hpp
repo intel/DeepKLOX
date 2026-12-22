@@ -43,6 +43,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <type_traits>
 
 #include <sycl/sycl.hpp>
 #include <sycl/ext/intel/experimental/grf_size_properties.hpp>
@@ -70,6 +71,16 @@ using namespace cute;
 // Launch
 /////////////////////////////////////////////////////////////////////////////////////////////////
 
+template <class Kernel, class = void>
+struct fmha_use_max_regs_512 : std::false_type {};
+
+template <class Kernel>
+struct fmha_use_max_regs_512<Kernel, std::void_t<decltype(Kernel::CollectiveMainloop::kIsDecodeTile)>>
+  : std::bool_constant<
+      Kernel::CollectiveMainloop::kIsDecodeTile &&
+      (Kernel::CollectiveMainloop::BLK_K >= 128 || Kernel::SGPerWG::value >= 16 ||
+       (!Kernel::BlockScale && cute::sizeof_bits_v<typename Kernel::ElementK> == 8))> {};
+
 // The GemmUniversalAdapter does not support flash attention, hence this launch function.
 // `min_smem_size` raises the SLM reserved for the work-group above Kernel::SharedStorageSize.
 template <class Kernel>
@@ -86,18 +97,27 @@ inline void fmha_launch_kernel(typename Kernel::Params params, sycl::queue queue
   compat::experimental::launch_properties launch_props {
     syclex::work_group_scratch_size(smem_size),
   };
-  compat::experimental::kernel_properties kernel_props{
-    syclex::sub_group_size<cute::intel::sg_size>,
-    MHA_GRF_SIZE(512)
-  };
-  compat::experimental::launch_policy policy{sycl_grid, sycl_block, launch_props, kernel_props};
-  // Internal debug/profiling switch only; frameworks need not define it, and when unset it costs nothing.
+  auto launch_with_props = [&](auto kernel_props) {
+    compat::experimental::launch_policy policy{sycl_grid, sycl_block, launch_props, kernel_props};
+    // Internal debug/profiling switch only; frameworks need not define it, and when unset it costs nothing.
 #if defined(CUTLASS_SYCL_PROFILING_ENABLED)
-  auto event = compat::experimental::launch<cutlass::device_kernel<Kernel>, Kernel>(policy, queue, params);
-  EventManager::getInstance().addEvent(event);
+    auto event = compat::experimental::launch<cutlass::device_kernel<Kernel>, Kernel>(policy, queue, params);
+    EventManager::getInstance().addEvent(event);
 #else
-  compat::experimental::launch<cutlass::device_kernel<Kernel>, Kernel, false>(policy, queue, params);
+    compat::experimental::launch<cutlass::device_kernel<Kernel>, Kernel, false>(policy, queue, params);
 #endif
+  };
+  if constexpr (fmha_use_max_regs_512<Kernel>::value) {
+    launch_with_props(compat::experimental::kernel_properties{
+      syclex::sub_group_size<cute::intel::sg_size>,
+      MHA_MAX_REGISTERS(512)
+    });
+  } else {
+    launch_with_props(compat::experimental::kernel_properties{
+      syclex::sub_group_size<cute::intel::sg_size>,
+      MHA_GRF_SIZE(512)
+    });
+  }
 }
 
 // FmhaFwdOperation of one kernel: kernel parameters plus the device metadata they point to.
@@ -169,24 +189,29 @@ public:
     if constexpr (isVarLen) {
       // Ordinary varlen kernels rebuild Q/O and K/V strides from each request's layout.
       if constexpr (!IsPersistent) {
-        bool const qo_nhd = fmha_is_nhd(args.stride_q, args.num_heads_q);
-        bool const kv_nhd = fmha_is_nhd(args.stride_k, args.num_heads_kv);
-        char const* unsupported = nullptr;
-        if (fmha_is_nhd(args.stride_o, args.num_heads_q) != qo_nhd ||
-            fmha_is_nhd(args.stride_v, args.num_heads_kv) != kv_nhd) {
-          unsupported = "Varlen Q/O and K/V must each use one layout (NHD or HND)";
-        } else if ((qo_nhd || kv_nhd) && BlockScale) {
-          unsupported = "NHD varlen layout does not support block scales";
-        }
-        if (unsupported != nullptr) {
-          if (args.error_message != nullptr) {
-            *args.error_message = unsupported;
+        if constexpr (DecodeVarLen) {
+          // validate_decode_varlen() already checked that Q/O are contiguous single-token
+          // [batch, heads, 1, dim] tensors and that K/V rows match fmha_blhd_layout(args).
+          shape.qo_nhd = false;
+          shape.kv_nhd = fmha_blhd_layout(args);
+        } else {
+          bool const qo_nhd = fmha_is_nhd(args.stride_q, args.num_heads_q);
+          bool const kv_nhd = fmha_is_nhd(args.stride_k, args.num_heads_kv);
+          char const* unsupported = nullptr;
+          if (fmha_is_nhd(args.stride_o, args.num_heads_q) != qo_nhd ||
+              fmha_is_nhd(args.stride_v, args.num_heads_kv) != kv_nhd) {
+            unsupported = "Varlen Q/O and K/V must each use one layout (NHD or HND)";
           }
-          std::cerr << unsupported << std::endl;
-          return cutlass::Status::kErrorInvalidProblem;
+          if (unsupported != nullptr) {
+            if (args.error_message != nullptr) {
+              *args.error_message = unsupported;
+            }
+            std::cerr << unsupported << std::endl;
+            return cutlass::Status::kErrorInvalidProblem;
+          }
+          shape.qo_nhd = qo_nhd;
+          shape.kv_nhd = kv_nhd;
         }
-        shape.qo_nhd = qo_nhd;
-        shape.kv_nhd = kv_nhd;
       }
 
       // The kernels read the per-sequence lengths from the device; the maxima size the grid.
@@ -197,6 +222,13 @@ public:
       shape.seq_len_qo.cumulative_length = const_cast<int*>(args.cu_seqlens_q);
       shape.seq_len_kv.cumulative_length = const_cast<int*>(args.cu_seqlens_kv);
       shape.seq_len_kv_cache.cumulative_length = const_cast<int*>(args.cu_seqlens_kv_cache);
+      shape.seq_len_kv.lengths = const_cast<int*>(args.seqused_kv);
+      shape.pd_mixed = args.pd_mixed;
+      if constexpr (!DecodeVarLen && !PacksGqa) {
+        if (args.pd_mixed && args.total_seq_len_q > 0) {
+          shape.packed_q_tiles = int(fmha_q_tiles_per_head(args, CollectiveMainloop::BLK_Q));
+        }
+      }
       // Varlen kernels rebuild the block-scale strides from each sequence's shape, so the packed
       // batch below only sizes the placeholder scaleQ; batch * max length bounds the Q rows.
       scale_batch = 1;
@@ -275,7 +307,8 @@ public:
       } else {
         saturation_cores_hint = MHA_NAMESPACE::kernel::estimate_saturation_cores_for_shape(
             shape.batch, shape.num_heads_kv, shape.seq_len_qo,
-            shape.seq_len_kv, shape.seq_len_kv_cache, qk_kv_tile_size);
+            shape.seq_len_kv, shape.seq_len_kv_cache, qk_kv_tile_size,
+            shape.num_heads_q);
       }
     }
 
@@ -318,10 +351,19 @@ public:
     if constexpr (IsPersistent) {
       arguments.saturation_cores_hint = saturation_cores_hint;
     }
-    if constexpr (!isVarLen && FMHAKernel::kPacksGqa && CollectiveMainloop::BLK_Q <= 16) {
+    if constexpr ((!isVarLen || DecodeVarLen) && FMHAKernel::kPacksGqa && CollectiveMainloop::BLK_Q <= 16) {
       bool const step_32kb = CollectiveMainloop::BLK_K * shape.head_size_qk * sizeof_bits_v<ElementK> / 8 >= 32 * 1024;
-      if (shape.head_size_qk == 128 && step_32kb &&
-          fmha_decode_one_wg_per_xecore(shape.batch, shape.num_heads_kv, shape.seq_len_kv + shape.seq_len_kv_cache)) {
+      int const kv_len_total = max_seq_len_kv_total;
+      bool const long_enough_for_cap = (sizeof_bits_v<ElementK> == 8 && !BlockScale)
+          ? (kv_len_total > 4096)
+          : true;
+      bool const full_v_tile = int(get<1>(typename FMHAKernel::TileShapeO{})) == shape.head_size_vo;
+      bool const one_wg_grid =
+          fmha_decode_one_wg_per_xecore(shape.batch, shape.num_heads_kv, kv_len_total) ||
+          (kv_len_total > 4096 && shape.batch * shape.num_heads_kv >= 64) ||
+          (CollectiveMainloop::BlhdGqa && shape.num_heads_kv >= 2 &&
+           kv_len_total > 16384 && shape.batch * shape.num_heads_kv > 32);
+      if (full_v_tile && shape.head_size_qk == 128 && step_32kb && long_enough_for_cap && one_wg_grid) {
         // Temporary workaround: Using >50% of the SLM restricts execution to one work-group per XeCore for rapid feature enablement.
         // Note that expanding smem consumes L1 cache resources as a trade-off.
         //
@@ -374,6 +416,9 @@ public:
       params_->kernel.scaleK = external_ptr<ElementScale>(args.block_scale_k);
       params_->kernel.scaleV = external_ptr<ElementScale>(args.block_scale_v);
     }
+    if constexpr (isVarLen) {
+      params_->kernel.shape.seq_len_kv.lengths = const_cast<int*>(args.seqused_kv);
+    }
   }
 
   // Launches attention followed by the reduction when multiple partitions are active;
@@ -403,7 +448,7 @@ private:
     int const dim = args.head_size_qk;
     if (args.queue == nullptr || !args.queue->is_in_order()
         || args.q == nullptr || args.k == nullptr || args.v == nullptr || args.o == nullptr
-        || args.cu_seqlens_q == nullptr || args.cu_seqlens_kv == nullptr
+        || args.cu_seqlens_q == nullptr || (args.cu_seqlens_kv == nullptr && args.seqused_kv == nullptr)
         || (BlockScale && (args.block_scale_k == nullptr || args.block_scale_v == nullptr
             || (!F8kvF16mma && args.block_scale_q == nullptr)))
         || (args.page_table != nullptr && (args.page_size <= 0 || args.max_pages_per_seq <= 0))
@@ -420,23 +465,19 @@ private:
     }
     int64_t const max_kv = int64_t(args.seq_len_kv) + args.seq_len_kv_cache;
     if ((args.page_table != nullptr && max_kv > int64_t(args.max_pages_per_seq) * args.page_size)
-        || args.kv_pool_rows < 0
-        || args.kv_pool_rows > CollectiveMainloop::kMaxBlock2DRows
-        || (args.kv_pool_rows > 0 && (args.kv_pool_rows % args.page_size != 0
-            || int64_t(args.kv_pool_rows) * dim > std::numeric_limits<int>::max()))) {
+        || !fmha_decode_varlen_pool_fits(args.kv_pool_rows, dim)
+        || (args.kv_pool_rows > 0 && args.kv_pool_rows % args.page_size != 0)) {
       return reject("Invalid decode varlen page capacity or KV pool rows.");
     }
 
     // Q/O are contiguous [batch, heads, 1, dim]. K/V rows are contiguous in the selected layout.
-    int const kv_rows = args.kv_pool_rows;
     bool const is_blhd = fmha_blhd_layout(args);
-    int const kv_seq_stride = is_blhd ? args.num_heads_kv * dim : dim;
-    int const kv_head_stride = is_blhd ? dim : kv_rows * dim;
-    if (args.stride_q.head != dim || args.stride_q.batch != args.num_heads_q * dim
-        || args.stride_o.head != dim || args.stride_o.batch != args.num_heads_q * dim
-        || args.stride_k.seq != kv_seq_stride || args.stride_v.seq != kv_seq_stride
-        || (kv_rows > 0 && (args.stride_k.head != kv_head_stride
-            || args.stride_v.head != kv_head_stride))) {
+    if (!fmha_decode_varlen_qo_packed(args.stride_q.head, args.stride_q.batch, args.num_heads_q, dim)
+        || !fmha_decode_varlen_qo_packed(args.stride_o.head, args.stride_o.batch, args.num_heads_q, dim)
+        || !fmha_decode_varlen_kv_packed(args.stride_k, is_blhd, args.num_heads_kv, dim,
+                                         args.kv_pool_rows)
+        || !fmha_decode_varlen_kv_packed(args.stride_v, is_blhd, args.num_heads_kv, dim,
+                                         args.kv_pool_rows)) {
       return reject("Decode varlen requires contiguous Q/O and packed KV pool rows.");
     }
     return cutlass::Status::kSuccess;

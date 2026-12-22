@@ -5,10 +5,10 @@
 // DeepSeek V4 MHC pre-processing kernel with Split-K optimization.
 //
 // Two-path design:
-//   Small M (< DISPATCH_THRESHOLD): vector dot-product path
+//   Small M (< MhcPrePolicy::pre_small_max_tokens): vector dot-product path
 //     → standalone Stage 2
 //
-//   Large M (≥ DISPATCH_THRESHOLD): run the policy-selected Split-K GEMM
+//   Large M (otherwise): run the policy-selected Split-K GEMM
 //     + fused Reduce+Stage2
 //     Current MhcPrePolicy default: BF16x2, split-K=16.
 //     Pass 1: 3D nd_range GEMM kernel (N-groups, M-groups, n_splits)
@@ -566,6 +566,20 @@ void launch_mhc_pre_fused_reduce_stage2(
     static_assert(WG_THREADS >= HC3_PLUS1 && WG_THREADS % SG_SIZE == 0,
                   "WG_THREADS must cover the 25 reducers and contain full subgroups");
 
+    if constexpr (WgThreads == 128 && SgSize == 32) {
+        const int wide = norm_weight != nullptr
+            ? MhcPrePolicy::stage2_norm_wg_threads(num_tokens) : WgThreads;
+#define MHC_STAGE2_WIDE(W)                                                       \
+        if (wide == W)                                                          \
+            return launch_mhc_pre_fused_reduce_stage2<GrfSize, W, SgSize>(       \
+                q, ws_c, ws_sqr, residual, hc_scale, hc_base, post_mix,         \
+                comb_mix, layer_input, num_tokens, hidden_size, n_splits,       \
+                M_padded, K, rms_eps, hc_pre_eps, hc_sinkhorn_eps,              \
+                hc_post_mult_value, sinkhorn_repeat, norm_weight, norm_eps);
+        MHC_STAGE2_WIDE(256)
+        MHC_STAGE2_WIDE(512)
+#undef MHC_STAGE2_WIDE
+    }
     // Max supported n_splits for SLM sizing.
     static constexpr int MAX_SPLITS = MhcPrePolicy::gemm_max_n_splits;
     TORCH_CHECK(n_splits > 0 && n_splits <= MAX_SPLITS,
@@ -581,7 +595,10 @@ void launch_mhc_pre_fused_reduce_stage2(
         //   [0 .. HC3]           → mixes_slm: 25 floats (24 mixes + 1 rms_coeff)
         //   [HC3+1 .. HC3+1 + MAX_SPLITS*HC3_PLUS1 - 1] → reduce_buf
         static constexpr int SLM_SIZE = HC3_PLUS1 + MAX_SPLITS * HC3_PLUS1;
-        static constexpr int NORM_RED_SIZE = WG_THREADS / SG_SIZE;
+        // Wide SIMD32 workgroups also stage the rounded layer_input here.
+        static constexpr int NORM_RED_SIZE = WG_THREADS / SG_SIZE +
+            (SG_SIZE == 32 && WG_THREADS > 128
+                 ? deepklox::mhc::detail::MHC_PRE_FUSED_NORM_MAX_HIDDEN : 0);
 
         struct Kernel {
             const float* ws_c;
@@ -1362,6 +1379,8 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> mhc_pre(
     TORCH_CHECK(!norm_weight.has_value() || !norm_weight->defined() ||
                     norm_weight->device() == residual.device(),
                 "norm_weight must be on the same XPU device as input");
+    TORCH_CHECK(is_xe3p_arch(residual.device().index()),
+                "mhc_pre: requires an Xe3P (CRI) device");
     TORCH_CHECK(residual.scalar_type() == at::kBFloat16, "residual must be bfloat16");
     TORCH_CHECK(fn.scalar_type() == at::kFloat, "fn must be float32");
     TORCH_CHECK(hc_scale.scalar_type() == at::kFloat, "hc_scale must be float32");
@@ -1432,7 +1451,9 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> mhc_pre(
     // Dispatch: vector path for small M, split-K DPAS for large M
     // =====================================================================
 
-    static constexpr int DISPATCH_THRESHOLD = 24;
+    // See MhcPrePolicy::pre_small_max_tokens for the cutoffs.
+    const int small_max_tokens =
+        MhcPrePolicy::pre_small_max_tokens(fn_split_in.has_value());
 
 #define RUN_MHC_PRE_SMALL_PATH(                                                       \
     STAGE1_GRF_SIZE, STAGE2_GRF_SIZE, TILE_N, N_SPLITS)                              \
@@ -1509,7 +1530,7 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> mhc_pre(
             norm_weight_ptr, static_cast<float>(norm_eps));                            \
     } while (0)
 
-    if (M < DISPATCH_THRESHOLD) {
+    if (M < small_max_tokens) {
         // --- Small M: Tile-N + Split-K vector path ---
 
         if (is_xe3p_arch()) {

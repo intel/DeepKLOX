@@ -22,7 +22,7 @@ inline int load_groups(const Args &a, const Sync &q, Slm<T> &slm,
   const int tid = int(it.get_local_linear_id());
   const int P = a.M * a.topk;
   if (a.M == 1)
-    return P;
+    return is_pad_token<T>(a, 0) ? 0 : P;
   auto sg = it.get_sub_group();
   const int sg_id = int(sg.get_group_linear_id());
   const int lane = int(sg.get_local_linear_id());
@@ -33,7 +33,7 @@ inline int load_groups(const Args &a, const Sync &q, Slm<T> &slm,
     for (int e = tid; e < kMaxExperts; e += T::kThreads)
       lmask[e] = 0;
     sycl::group_barrier(it.get_group());
-    if (tid < P && a.ids[tid] >= 0)
+    if (tid < P && a.ids[tid] >= 0 && !is_pad_token<T>(a, tid / a.topk))
       sycl::atomic_ref<int, sycl::memory_order::relaxed,
                        sycl::memory_scope::work_group,
                        sycl::access::address_space::local_space>(
@@ -42,7 +42,8 @@ inline int load_groups(const Args &a, const Sync &q, Slm<T> &slm,
     if constexpr (kSharedPair<T>)
       if (tid == 0)
         for (int t = 0; t < a.M; ++t)
-          lmask[a.n_local] |= shared_mine(a, t) ? 1 << t : 0;
+          lmask[a.n_local] |=
+              (!is_pad_token<T>(a, t) && shared_mine(a, t)) ? 1 << t : 0;
     sycl::group_barrier(it.get_group());
   } else {
     if (tid == 0)
@@ -441,6 +442,26 @@ inline void routed_task(const Args &a, Slm<T> &slm, const sycl::nd_item<1> &it,
     if ((one ? slm.pe[1] : slm.grp_e[gB]) == a.n_local)
       limB = a.shared_limit;
   }
+  const auto activate = [&](int h, int col, float g, float u) {
+    const float limit = h ? limB : limA;
+    if constexpr (T::kBiasedRouted) {
+      const int e = a.M == 1 ? slm.pe[h] : slm.grp_e[h ? gB : gA];
+      const int c = (h ? cB : cA) * T::kSlice + col;
+      // GEMM1 bias follows the reduction across K parts.
+      const float *bias = a.bias13 + int64_t(e) * 2 * a.I;
+      g += bias[c];
+      u += bias[a.I + c];
+      if (a.is_per_expert) {
+        const float gate = sycl::fmin(float(bf16(g)), limit);
+        const float up = sycl::clamp(float(bf16(u)), -limit, limit);
+        const float sigmoid = 1.0f / (1.0f + sycl::exp(-1.702f * gate));
+        return float(bf16(gate * sigmoid * (up + 1.0f)));
+      }
+    }
+    return silu_mul<T::kSwigluClamp,
+                    std::conditional_t<T::kFp16, sycl::half, bf16>,
+                    !T::kPairOut>(g, u, limit);
+  };
   if constexpr (T::kThreads == 2 * kGroupRows * T::kSlice) {
     {
       const int h = tid / (kGroupRows * T::kSlice);
@@ -455,11 +476,7 @@ inline void routed_task(const Args &a, Slm<T> &slm, const sycl::nd_item<1> &it,
                      [col % kSG];
         }
       }
-      slm.act[h][r][col] =
-          r < nr ? silu_mul<T::kSwigluClamp,
-                            std::conditional_t<T::kFp16, sycl::half, bf16>,
-                            !T::kPairOut>(g, u, h ? limB : limA)
-                 : 0.0f;
+      slm.act[h][r][col] = r < nr ? activate(h, col, g, u) : 0.0f;
     }
   } else {
     for (int i = tid; i < 2 * kGroupRows * T::kSlice; i += T::kThreads) {
@@ -475,11 +492,7 @@ inline void routed_task(const Args &a, Slm<T> &slm, const sycl::nd_item<1> &it,
                      [col % kSG];
         }
       }
-      slm.act[h][r][col] =
-          r < nr ? silu_mul<T::kSwigluClamp,
-                            std::conditional_t<T::kFp16, sycl::half, bf16>,
-                            !T::kPairOut>(g, u, h ? limB : limA)
-                 : 0.0f;
+      slm.act[h][r][col] = r < nr ? activate(h, col, g, u) : 0.0f;
     }
   }
   sycl::group_barrier(it.get_group());
@@ -740,6 +753,11 @@ inline void routed_task(const Args &a, Slm<T> &slm, const sycl::nd_item<1> &it,
               }
             }
           }
+          if constexpr (T::kBiasedRouted) {
+            // Slice zero adds the bias once before mixture weighting.
+            if (cu == 0)
+              d += a.bias2[int64_t(u ? eB : eA) * a.H + col];
+          }
           if (nu == 1) {
             if constexpr (T::kPairOut)
               atomic_add(row0[col], d[0]);
@@ -816,8 +834,11 @@ inline void routed_loop(const Args &a, const Sync &q, Slm<T> &slm,
   int prev = -1;
   for (;;) {
     if (a.M == 1) {
+      const bool pad0 = is_pad_token<T>(a, 0);
       // One token: thread 0 claims, waits for the token and loads the pairs.
-      if (prev < 0 && a.ids && tid < kSG) {
+      if (pad0 && prev < 0 && tid == 0)
+        slm.n_lp = 0;
+      if (!pad0 && prev < 0 && a.ids && tid < kSG) {
         // Sub-group 0: one id a lane.
         const int lane = tid;
         const uint32_t mask = sycl::reduce_over_group(
@@ -841,7 +862,7 @@ inline void routed_loop(const Args &a, const Sync &q, Slm<T> &slm,
           // The local picks are known once the token is routed. Every
           // work-group reads them once; the last reader clears them (not the
           // token's completion: a late work-group would miss them).
-          if (prev < 0) {
+          if (!pad0 && prev < 0) {
             wait_at_least(q.picks, 1, kRoutePollTicks);
             const int v = dev_atomic(*q.picks).fetch_add(1 << 16);
             if ((v >> 16) + 1 == int(it.get_group_range(0)))
@@ -858,7 +879,8 @@ inline void routed_loop(const Args &a, const Sync &q, Slm<T> &slm,
         const int cnt =
             prev < 0 ? 0 : (T::kOneUnit ? 1 : 1 + (2 * prev + 1 < units));
         // No local pick: the first claim writes the zero row.
-        const bool none = kRouterEP<T> && prev < 0 && units == 0 && nt == 0;
+        const bool none =
+            !pad0 && kRouterEP<T> && prev < 0 && units == 0 && nt == 0;
         const bool fin = none || (cnt && dev_atomic(q.done[0]).fetch_add(cnt) ==
                                              per_token - cnt);
         slm.task = nt;

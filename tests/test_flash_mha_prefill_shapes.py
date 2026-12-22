@@ -8,6 +8,7 @@ import torch
 from deepklox.flash_attn_interface import _flash_attn_forward
 
 from .mha_test_utils import (
+    MIXED_CAUSAL_LARGE_Q_SHAPE,
     QuantizedMha,
     is_xe3,
     mha_attention_ref,
@@ -103,6 +104,13 @@ def _run_prefill_shape(kind, head_size, causal, shape, paged, page_size=128) -> 
 @torch.inference_mode()
 def test_flash_mha_prefill_shapes(kind, head_size, causal, shape, paged) -> None:
     _run_prefill_shape(kind, head_size, causal, shape, paged)
+
+
+@pytest.mark.parametrize("kind", ["fp16q_fp8kv", "bf16q_fp8kv"])
+@pytest.mark.parametrize("paged", [False, True], ids=["dense", "paged"])
+@torch.inference_mode()
+def test_flash_mha_prefill_mixed_causal_large_q(kind, paged) -> None:
+    _run_prefill_shape(kind, 128, True, MIXED_CAUSAL_LARGE_Q_SHAPE, paged)
 
 
 # (batch, query_len, kv_len, num_query_heads, num_kv_heads): the KV crosses a 1024-row page

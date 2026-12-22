@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: BSD-3-Clause
 """Fused normalization and quantization kernels."""
 
-from typing import List, Optional
+from typing import List, Optional, Union
 
 import torch
 
@@ -40,6 +40,10 @@ def fused_norm_rope_quant(
     epsilon: float,
     positions: Optional[torch.Tensor] = None,
     ring_precision: str = "mxfp4",
+    smooth_v: bool = False,
+    qk_rotation: Optional[Union[str, bool]] = "none",
+    rotation_seed: int = 42,
+    valid_kv_len: Optional[int] = None,
 ) -> List[torch.Tensor]:
     """Fuse Q/K RMSNorm, affine weighting, interleaved RoPE and quantization.
 
@@ -56,20 +60,39 @@ def fused_norm_rope_quant(
             Values must be in [0, cos_sin.numel() / 128). If None, token i
             uses cache row i. Debug builds validate explicit index ranges;
             release builds rely on callers to supply valid indices.
-        ring_precision: Output format: "bf16", "mxfp4" (default), or
-            "fp8_mixed". Both quantized formats use MXFP4 Q/K;
-            fp8_mixed uses FP8 V instead of MXFP4 V.
+        ring_precision: Output format: "bf16", "mxfp4" (default),
+            "fp8_mixed", or "mxfp8". mxfp4 and fp8_mixed use MXFP4 Q/K;
+            fp8_mixed uses E4M3 FP8 V instead of MXFP4 V.
+            mxfp8 uses block-scaled E4M3 FP8 for all Q/K/V.
+        smooth_v: MXFP8 V mean subtraction; defaults to False.
+        qk_rotation: MXFP8 RH128: "auto" or "rh128" enables rotation;
+            "none" (default), None or False disables it. DeepSymm defaults
+            correspond to smooth_v=True and qk_rotation="auto".
+        rotation_seed: RH128 random-sign seed; defaults to 42.
+        valid_kv_len: MXFP8 valid K/V rows in [0, S]; defaults to S.
 
     Returns:
+        With smooth_v=True, append FP32 [1, H, 128] V mean as the seventh
+        output; consumers must restore it. Otherwise return six outputs.
         [q, k, v, q_scale, k_scale, v_scale]. BF16 payloads are [S, H, 128]
         with empty uint8 scales. Quantized outputs are uint8, with
-        P = ceil(S / 64) * 64: Q/K bytes [H, P, 64], Q/K scales [H, 4, P],
-        and V scales [H, P / 32, 128]. V bytes are [H, P, 128] for fp8_mixed,
-        or [H, P / 64, 4096] BDPAS-packed tile bytes for mxfp4 (not token-major
-        FP4). Flattening a contiguous output recovers the original byte layout.
+        P = ceil(S / 64) * 64: Q/K bytes [H, P, 128] for mxfp8 (one E4M3
+        value per byte), or [H, P, 64] otherwise (two E2M1 FP4 values per
+        byte). Q/K scales are [H, 4, P]; V scales are [H, P / 32, 128].
+        V bytes are [H, P, 128] E4M3 for fp8_mixed and mxfp8, or
+        [H, P / 64, 4096] BDPAS-packed tile bytes for mxfp4 (not token-major
+        FP4). Scale bytes use E8M0: e in [0, 254] represents 2**(e - 127);
+        255 encodes NaN. Decode a payload value by multiplying by its scale.
+        For mxfp8, q/k_scale[h, d // 32, t] scales 32 adjacent features
+        within token t; v_scale[h, t // 32, d] scales 32 adjacent tokens
+        at feature d. Payload indexing is [h, t, d] for all three operands.
+        Flattening a contiguous output recovers the original byte layout.
     """
+    if qk_rotation is False:
+        qk_rotation = None
     return _kernel("fused_norm_rope_quant")(
-        qkv, q_weight, k_weight, cos_sin, epsilon, positions, ring_precision
+        qkv, q_weight, k_weight, cos_sin, epsilon, positions, ring_precision,
+        smooth_v, qk_rotation, rotation_seed, valid_kv_len,
     )
 
 

@@ -5,6 +5,7 @@
  * Fused causal convolution, activation, QKV split, and Q/K L2 normalization.
  ******************************************************************************/
 
+#include <algorithm>
 #include <cmath>
 #include <limits>
 
@@ -18,6 +19,7 @@
 #include "../../utils.h"
 #include "../xe_3/gdn_conv_xe3.h"
 #include "../xe_3/gdn_prefill_xe3.h"
+#include "gdn_seq_offsets.h"
 
 namespace FLASH_NAMESPACE {
 namespace {
@@ -542,7 +544,9 @@ causal_conv1d_fn(
     TORCH_CHECK(
         gdn_xe3::can_run_causal_conv1d_fn(
             x, weight, bias, conv_states, query_start_loc,
-            query_start_loc_cpu, num_q_heads, num_k_heads, num_v_heads,
+            read_host_seq_offsets(query_start_loc_cpu, num_seqs, x.size(1),
+                                  /*chunk_size=*/1),
+            num_q_heads, num_k_heads, num_v_heads,
             head_q_dim, head_k_dim, head_v_dim, apply_qkv_split,
             apply_l2norm, l2norm_eps),
         "causal_conv1d_fn on Xe3p supports bf16 x, apply_qkv_split=true, "
@@ -606,12 +610,12 @@ chunk_gated_delta_rule_with_conv(
     double softplus_threshold,
     bool conv_in_chunk_kernels,
     bool round_v,
-    int64_t total_virtual,
-    int64_t max_seqlen_hint,
     const std::optional<at::Tensor> &query_start_loc_cpu,
-    const std::optional<at::Tensor> &weight_tap_major) {
+    const std::optional<at::Tensor> &weight_tap_major,
+    const std::string &launch_mode) {
     TORCH_CHECK(x.is_xpu() && is_xe3p_arch(x.device().index()),
                 "chunk_gated_delta_rule_with_conv: requires an Xe3P (CRI) device");
+    const auto launches = gdn_xe3::parse_prefill_launches(launch_mode);
     const auto shape = make_shape(num_k_heads, num_k_heads, num_v_heads,
                                   head_k_dim, head_k_dim, head_v_dim);
     validate_common(x, weight, bias, shape);
@@ -635,12 +639,10 @@ chunk_gated_delta_rule_with_conv(
     TORCH_CHECK(softplus_beta > 0.0, "softplus_beta must be positive");
     const int num_seqs = gdn_dim_i32(query_start_loc.size(0) - 1, "num_seqs");
     const int64_t total_tokens = x.size(1);
-    // Each sequence pads its last chunk by at most 63 rows.
-    TORCH_CHECK(total_virtual < 0 ||
-                    (total_virtual % 64 == 0 && total_virtual >= total_tokens &&
-                     total_virtual <= total_tokens + int64_t(num_seqs) * 64),
-                "total_virtual must be the chunk-padded total of the sequence "
-                "lengths, or -1");
+    // The one host read of the offsets: bounds, longest and padded total.
+    const HostSeqOffsets host_offsets = read_host_seq_offsets(
+        query_start_loc_cpu, num_seqs, total_tokens,
+        gdn_xe3::kPrefillCheckpointAlignment);
 
     CHECK_DEVICE(conv_states);
     TORCH_CHECK(conv_states.scalar_type() == x.scalar_type() ||
@@ -731,7 +733,7 @@ chunk_gated_delta_rule_with_conv(
         total_tokens == 0 ||
         gdn_xe3::can_run_chunk_gated_delta_rule_with_conv(
             x, weight, bias, mixed_ba, conv_states, query_start_loc,
-            query_start_loc_cpu, output_state, num_k_heads, num_v_heads,
+            host_offsets, output_state, num_k_heads, num_v_heads,
             head_k_dim, head_v_dim, gating),
         "chunk_gated_delta_rule_with_conv on Xe3p supports bf16 x, weight "
         "and bias, bf16 or float32 conv_states, causal_conv1d_fn's x and "
@@ -745,17 +747,15 @@ chunk_gated_delta_rule_with_conv(
         "/", num_v_heads, ", Dk/Dv=", head_k_dim, "/", head_v_dim,
         ", mixed_ba ", mixed_ba.scalar_type(), " ", mixed_ba.sizes(),
         ", conv_states strides=", conv_states.strides());
-    // After the offsets check, whose message names the real cause.
-    TORCH_CHECK(max_seqlen_hint <= total_tokens,
-                "max_seqlen_hint must not exceed total_tokens (", total_tokens,
-                "); got ", max_seqlen_hint);
     auto &queue = at::xpu::getCurrentXPUStream().queue();
     gdn_xe3::chunk_gated_delta_rule_with_conv(
         queue, output, output_state, x, weight, weight_tap_major, bias,
         mixed_ba, conv_states, cache_indices, has_initial_state,
         query_start_loc, initial_state, num_k_heads, num_v_heads,
         head_k_dim, head_v_dim, !activation.empty(), _scale, gating,
-        conv_in_chunk_kernels, round_v, total_virtual, max_seqlen_hint);
+        conv_in_chunk_kernels, round_v, host_offsets.chunk_padded_total,
+        host_offsets.max_seqlen, host_offsets.longest_seqlen,
+        launches);
     return {output, output_state};
 }
 

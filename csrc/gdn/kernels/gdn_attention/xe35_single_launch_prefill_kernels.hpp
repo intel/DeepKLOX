@@ -91,8 +91,8 @@
  *  consumers, so each 2D store row is one whole 64 B line; at G = 2 each
  *  consumer stores its 32 B half lines from registers (kDirectO); at G = 1
  *  O still goes through the SLM pair tiles. The final state, and in the Ckpt
- *  instances the fp32 state at each checkpoint, is stored as one contiguous
- *  message per row or 16-column half. */
+ *  instances the state at each checkpoint, is stored as one contiguous
+ *  message per row or 16-column half (bf16 rows: per row). */
 
 #include <cmath>
 #include <type_traits>
@@ -100,6 +100,7 @@
 #include <sycl/sycl.hpp>
 
 #include "gdn/kernels/gdn_attention/xe35_single_launch_prefill_common.hpp"
+#include "gdn/kernels/gdn_attention/xe35_single_launch_prefill_conv.hpp"
 #include "register_policy.h"
 #include "sycl_launch.h"
 
@@ -420,6 +421,31 @@ CUTE_DEVICE StateLine<StateT> ld_state_line(const StateT *p) {
   return StateLine<StateT>{};
 #endif
 }
+
+/* ld_state_line of an fp32 state cached in L1 only (no L2 allocation), for
+ * data read once. */
+template <class StateT>
+CUTE_DEVICE StateLine<StateT> ld_state_line_l1(const StateT *p) {
+  static_assert(cute::is_same_v<StateT, float>, "d32x32t: an fp32 state line");
+#if defined(__SYCL_DEVICE_ONLY__)
+  StateLine<StateT> r;
+  const uint64_t a = reinterpret_cast<uint64_t>(p);
+  /* Inline vISA: no sycl-tla atom issues this transposed message with a cache
+   * policy. The send's address must start a register: copy it to an aligned
+   * one. */
+  asm volatile("{\n"
+               ".decl SL_A v_type=G type=uq num_elts=1 align=wordx32\n"
+               "mov (M1_NM, 1) SL_A(0,0)<1> %1(0,0)<0;1,0>\n"
+               "lsc_load.ugm.ca.uc.uc (M1_NM, 1) %0:d32x32t flat[SL_A]:a64\n"
+               "}\n"
+               : "=rw"(r)
+               : "rw.u"(a));
+  return r;
+#else
+  (void)p;
+  return StateLine<StateT>{};
+#endif
+}
 /* One element of a state line, widened exactly. */
 template <class StateT> CUTE_DEVICE float widen_state(StateBits<StateT> bits) {
   if constexpr (cute::is_same_v<StateT, float>)
@@ -449,6 +475,28 @@ CUTE_DEVICE void st_state_line(StateT *p, float lo, float hi) {
 #endif
 }
 
+/* k-tile D of the 16 bf16 state rows at p (on 64 B lines: prefill_supported)
+ * into tS, row m as ld_state_line's lane values (tS(m), tS(m + 16)), by one
+ * 2D load that skips L2. */
+template <int D, class Frag>
+CUTE_DEVICE void ld_state_tile_l1(const T *p, Frag &tS) {
+#if defined(__SYCL_DEVICE_ONLY__)
+  constexpr int kRowBytes = kDk * int(sizeof(T));
+  int *pl = __builtin_IB_subgroup_createBlock2DAddressPayload(
+      reinterpret_cast<long>(p), kRowBytes - 1, kCols - 1, kRowBytes - 1,
+      32 * D, 0, 32, 16, 1);
+  uint16_t a[32];
+  XE_LOAD_2D<16, 16, 32, 32, XeLoadCachePolicy::kCA_UC_UC>::copy(pl, a);
+  CUTE_UNROLL
+  for (int m = 0; m < 16; ++m) {
+    tS(m) = widen_state<T>(a[2 * m]);
+    tS(m + 16) = widen_state<T>(a[2 * m + 1]);
+  }
+#else
+  (void)p, (void)tS;
+#endif
+}
+
 /* Fragment f of the upper product: F0 (0,0), F1 (1,0), F2 (0,1), F3 (1,1),
  * F4 (2,1), F5 (3,1) as (16-row block, 32-column block). */
 CUTE_DEVICE int frag_m(int f) { return f < 2 ? f : f - 2; }
@@ -463,6 +511,11 @@ struct Unit {
   int len;
   int nchunks;
   int seq;
+  /* Conv instances: the work-group's q/k ring and its tile counts
+   * (kConvFlagLines lines), the consumer's v tile. */
+  T *ring;
+  SlmPtr vtile; // consumers: this sub-group's v tile
+  FlagPtr conv_done;
 };
 
 /* Chunk c of a unit: its first token, its real rows (the rest of the 64 are
@@ -483,13 +536,56 @@ CUTE_DEVICE ChunkRows chunk_rows(Problem const &p, Unit const &u, int c) {
   cr.qp = p.q + cr.tok0 * cr.qk_row + static_cast<int64_t>(u.hk * kDk);
   return cr;
 }
+/* Conv: the same chunk, its q and k rows in the ring slot of chunk gc. */
+CUTE_DEVICE ChunkRows chunk_rows_ring(Problem const &p, Unit const &u, int c,
+                                      uint32_t gc) {
+  ChunkRows cr = chunk_rows(p, u, c);
+  cr.qk_row = kRingRow;
+  cr.qp = u.ring + int64_t(gc % kConvSlots) * kRingSlotElems;
+  cr.kp = cr.qp + kDk;
+  return cr;
+}
+/* Conv: ring slot g % kConvSlots is free once every chain's consumers are
+ * done with chunk g - kConvSlots (the last reader of its q/k). */
+template <int G, int R, class SubGroup>
+CUTE_DEVICE void conv_slot_free(SubGroup const &sg, int lane, FlagPtr flags,
+                                uint32_t g) {
+  using L = SlmLayout<G, R>;
+  if (g >= kConvSlots) {
+    const uint32_t d = g - kConvSlots;
+    CUTE_UNROLL
+    for (int h = 0; h < G; ++h)
+      wait_at_least(sg, lane, flags + kLine * (L::kDone + h * R + d % R),
+                    uint32_t(kChainSGs) * (d / R + 1));
+  }
+}
+/* Conv: every q/k tile of chunk gc is in the ring. */
+template <class SubGroup>
+CUTE_DEVICE void conv_ready(SubGroup const &sg, int lane, Problem const &p,
+                            Unit const &u, uint32_t gc) {
+  FlagPtr f = u.conv_done + kLine * 2 * (gc % kConvSlots);
+  const uint32_t n = gc / kConvSlots + 1;
+  wait_at_least(sg, lane, f, uint32_t(p.conv.n_kprod) * n);
+  wait_at_least(sg, lane, f + kLine, uint32_t(p.conv.n_hprod) * n);
+  ring_acquire();
+}
+/* Conv: this producer's piece of chunk g is in. */
+template <class SubGroup>
+CUTE_DEVICE void conv_count(SubGroup const &sg, int lane, FlagPtr count) {
+  ring_release();
+  sycl::group_barrier(sg);
+  if (lane == 0)
+    LocalU32(*count).fetch_add(1u, sycl::memory_order::release);
+}
 
 /* ---------------- consumers ----------------
  * Chain hv with its own ring (R slots), O pair tiles (unless kDirectO) and
  * flag words; the state pools hold StateT. Ckpt: the consumers also store
- * state checkpoints. */
+ * state checkpoints. kL1 (G 3): the data read once, the initial state and v,
+ * is cached in L1 only. InitFlags: p.has_initial_state may start a sequence
+ * from zeros. */
 template <int G, int R, bool kSlmState, bool kDirectO, class StateT, bool Ckpt,
-          class SubGroup>
+          class CkptRowT, bool kL1, bool Conv, bool InitFlags, class SubGroup>
 CUTE_DEVICE void consumer_unit(SubGroup const &sg, int lane, int col,
                                Problem const &p, Unit const &u, int hv,
                                SlmPtr ring, SlmPtr otiles_chain,
@@ -613,22 +709,36 @@ CUTE_DEVICE void consumer_unit(SubGroup const &sg, int lane, int col,
 
   static_assert(cute::is_same_v<StateT, float> || cute::is_same_v<StateT, T>,
                 "an fp32 or a bf16 state");
+  /* Only the InitFlags instances read the flag: a read in the plain ones
+   * changes the code of the whole kernel. */
+  bool seq_init = true;
+  if constexpr (InitFlags)
+    seq_init = p.has_initial_state == nullptr || p.has_initial_state[u.seq];
   cute::for_each(make_int_sequence<4>{}, [&](auto d_) {
     constexpr int d = decltype(d_)::value;
     auto &tS = pick4<d>(tS0, tS1, tS2, tS3);
-    if (p.state_in != nullptr) {
+    if (p.state_in != nullptr && seq_init) {
       const StateT *st_in = static_cast<const StateT *>(p.state_in) + st_off;
       if constexpr (kSlmState) {
         CUTE_UNROLL
         for (int v = 0; v < 32; ++v)
           tS(v) = widen_to_float(
               st_in[(v % 16) * kDk + 32 * d + 16 * (v / 16) + lane]);
+      } else if constexpr (kL1 && !cute::is_same_v<StateT, float>) {
+        /* L1 only, so no dirty L2 line is evicted for it: one 2D load (rows
+         * on 64 B lines: prefill_supported). */
+        ld_state_tile_l1<d>(st_in, tS);
       } else {
-        /* The tile's 16 lines in flight together, then widened. */
+        /* The tile's 16 lines in flight together, then widened; kL1: L1
+         * only. */
         StateLine<StateT> lines[16];
         CUTE_UNROLL
-        for (int m = 0; m < 16; ++m)
-          lines[m] = ld_state_line(st_in + m * kDk + 32 * d);
+        for (int m = 0; m < 16; ++m) {
+          if constexpr (kL1)
+            lines[m] = ld_state_line_l1(st_in + m * kDk + 32 * d);
+          else
+            lines[m] = ld_state_line(st_in + m * kDk + 32 * d);
+        }
         CUTE_UNROLL
         for (int m = 0; m < 16; ++m) {
           tS(m) = widen_state<StateT>(lines[m][0]);
@@ -647,14 +757,20 @@ CUTE_DEVICE void consumer_unit(SubGroup const &sg, int lane, int col,
   /* The unit's whole sequence of q/k rows, with its 2D-load copies built once
    * per unit: chunk c is token tiles 2c, 2c + 1 (32 rows each) of K.S / Q.S
    * and k-tile c of the state update; rows past the sequence read as zeros. */
-  const int64_t qk_row_u = int64_t(p.hk) * kDk;
-  const T *k_seq = p.k + u.bos * qk_row_u + static_cast<int64_t>(u.hk * kDk);
-  const T *q_seq = p.q + u.bos * qk_row_u + static_cast<int64_t>(u.hk * kDk);
-  auto Ks = chunk_rows_view(k_seq, u.len, qk_row_u);
-  auto Qs = chunk_rows_view(q_seq, u.len, qk_row_u);
-  auto KsT = make_tensor(
-      make_gmem_ptr(k_seq),
-      make_layout(make_shape(Int<kDk>{}, u.len), make_stride(_1{}, qk_row_u)));
+  /* Conv: the ring instead, chunk gc in slot gc % kConvSlots (padding rows
+   * stored as zeros). */
+  const int64_t qk_row_u = Conv ? int64_t(kRingRow) : int64_t(p.hk) * kDk;
+  const T *k_seq =
+      Conv ? u.ring + kDk
+           : p.k + u.bos * qk_row_u + static_cast<int64_t>(u.hk * kDk);
+  const T *q_seq =
+      Conv ? u.ring : p.q + u.bos * qk_row_u + static_cast<int64_t>(u.hk * kDk);
+  const int qk_rows = Conv ? kConvSlots * kC : u.len;
+  auto Ks = chunk_rows_view(k_seq, qk_rows, qk_row_u);
+  auto Qs = chunk_rows_view(q_seq, qk_rows, qk_row_u);
+  auto KsT = make_tensor(make_gmem_ptr(k_seq),
+                         make_layout(make_shape(Int<kDk>{}, qk_rows),
+                                     make_stride(_1{}, qk_row_u)));
   auto cpK = get_block_2d_copy_B<void>(mma32, Ks);
   auto cpQ = get_block_2d_copy_B<void>(mma32, Qs);
   auto cpKT = get_block_2d_copy_B<void>(mma64, KsT);
@@ -679,6 +795,20 @@ CUTE_DEVICE void consumer_unit(SubGroup const &sg, int lane, int col,
         for (int m = 0; m < 16; ++m)
           st_state_line(out + m * kDk + 32 * d, tS(m), tS(m + 16));
       }
+    });
+  };
+
+  /* bf16 checkpoint rows as whole lines, also on G = 2: 16 lanes of bf16
+   * would fill half a line. */
+  auto store_row_lines = [&](auto *out) {
+    cute::for_each(make_int_sequence<4>{}, [&](auto d_) {
+      constexpr int d = decltype(d_)::value;
+      auto &tS = pick4<d>(tS0, tS1, tS2, tS3);
+      if constexpr (kSlmState)
+        frag_from_slm(st_slm + d * kFragBytes, lane, tS);
+      CUTE_UNROLL
+      for (int m = 0; m < 16; ++m)
+        st_state_line(out + m * kDk + 32 * d, tS(m), tS(m + 16));
     });
   };
 
@@ -719,20 +849,33 @@ CUTE_DEVICE void consumer_unit(SubGroup const &sg, int lane, int col,
     /* V^T for this sub-group's 16 columns, lane = token (one 32 B run per
      * 16-token block), issued at the chunk top; padding rows read row 0 and
      * are zeroed where they are used. */
+    /* Conv: v is this sub-group's own conv of its columns; the chunk's q/k
+     * tile index in the ring, once every piece is in. */
+    const int ct = Conv ? int(gc % kConvSlots) : c;
     RawBVec v_raw[4];
-    CUTE_UNROLL
-    for (int nb = 0; nb < 4; ++nb) {
-      const int e = 16 * nb + lane;
-      v_raw[nb] = ld_run(p.v + (cr.tok0 + (e < rows ? e : 0)) * v_row +
-                         int64_t(hv) * kDv + dv0);
+    if constexpr (Conv) {
+      conv_v(sg, lane, p, u.seq, u.bos, u.len, c,
+             2 * p.hk * kDk + hv * kDv + dv0, u.vtile, v_raw);
+      conv_ready(sg, lane, p, u, gc);
+    } else {
+      CUTE_UNROLL
+      for (int nb = 0; nb < 4; ++nb) {
+        const int e = 16 * nb + lane;
+        const T *vp = p.v + (cr.tok0 + (e < rows ? e : 0)) * v_row +
+                      int64_t(hv) * kDv + dv0;
+        if constexpr (kL1)
+          v_raw[nb] = ld_run_l1(vp);
+        else
+          v_raw[nb] = ld_run(vp);
+      }
     }
     /* Token tile h of this chunk's q or k (is_q), k-tile d, as a B operand. */
     auto ld_qk = [&](auto is_q_, int h, int d, auto &tB) {
       constexpr bool is_q = decltype(is_q_)::value;
       if constexpr (is_q)
-        load_B_tile_with(mma32, cpQ, Qs, 2 * c + h, d, tB, lane);
+        load_B_tile_with(mma32, cpQ, Qs, 2 * ct + h, d, tB, lane);
       else
-        load_B_tile_with(mma32, cpK, Ks, 2 * c + h, d, tB, lane);
+        load_B_tile_with(mma32, cpK, Ks, 2 * ct + h, d, tB, lane);
     };
     /* acc = (or +=, d > 0) S_d . B: the first k-tile's DPAS writes acc
      * without reading it, so acc needs no clear. */
@@ -902,7 +1045,7 @@ CUTE_DEVICE void consumer_unit(SubGroup const &sg, int lane, int col,
       auto tBk1 = thr64.partition_sg_fragment_B(
           make_identity_tensor(make_shape(_32{}, _64{})));
       auto ld_kt = [&](int d, auto &tBk) {
-        load_B_tile_with(mma64, cpKT, KsT, d, c, tBk, lane);
+        load_B_tile_with(mma64, cpKT, KsT, d, ct, tBk, lane);
       };
       ld_kt(0, tBk0);
       ld_kt(1, tBk1);
@@ -943,9 +1086,16 @@ CUTE_DEVICE void consumer_unit(SubGroup const &sg, int lane, int col,
       LocalU32(*done).fetch_add(1u, sycl::memory_order::release);
     if constexpr (Ckpt) {
       if (c == ck_next) {
-        if (gdn::detail::checkpoint_stored(ck_row, ck_end, (c + 1) * kC, u.len))
-          store_state(p.ckpt_state + ck_row * int64_t(p.hv) * kDv * kDk +
-                      (st_off - u.seq_state));
+        if (gdn::detail::checkpoint_stored(ck_row, ck_end, (c + 1) * kC,
+                                           u.len)) {
+          CkptRowT *row = reinterpret_cast<CkptRowT *>(p.ckpt_state) +
+                          ck_row * int64_t(p.hv) * kDv * kDk +
+                          (st_off - u.seq_state);
+          if constexpr (std::is_same_v<CkptRowT, float>)
+            store_state(row);
+          else
+            store_row_lines(row);
+        }
         ck_next += ck_stride;
         ++ck_row;
       }
@@ -1031,12 +1181,12 @@ CUTE_DEVICE void kq_frag(ChunkRows const &cr, int f, SlmPtr ks, int lane) {
  * cumsums within 64 of mask_frag's pivot and the pivot at least -192: the
  * scan's rounded prefixes need not lie between the chunk's ends nor fall
  * token by token, and above -256 their rounding stays below 2^-10 nats. */
-template <class SubGroup>
+template <bool Conv = false, class SubGroup>
 CUTE_DEVICE bool gates_to_slm(SubGroup const &sg, int lane, Problem const &p,
                               int hv, float coeff, float bias,
                               ChunkRows const &cr, SlmPtr dst) {
   float a[4], beta[4];
-  chunk_gates(sg, lane, p, hv, coeff, bias, cr.tok0, cr.rows, a, beta);
+  chunk_gates<Conv>(sg, lane, p, hv, coeff, bias, cr.tok0, cr.rows, a, beta);
   const float a_first = sycl::group_broadcast(sg, a[0], 0);
   const float pivot =
       a_first - 0.5f * (a_first - sycl::group_broadcast(sg, a[3], 15));
@@ -1124,10 +1274,59 @@ CUTE_DEVICE void prefetch_gate_rows(Problem const &p, Unit const &u,
 #endif
 }
 
-template <int G, int R, class StateT, class SubGroup>
+/* Conv: a producer's walk over the work-group's chunk sequence (the same
+ * unit list and gc as its own loop), ahead of its own chunk, for its q/k
+ * tiles lo .. hi - 1. */
+struct ConvCursor {
+  int unit = 0, c = 0;
+  uint32_t g = 0;
+  int lo = 0, hi = 0;
+  FlagPtr count = nullptr;
+  Unit u{};
+};
+
+template <class MakeUnit>
+CUTE_DEVICE void conv_seek(ConvCursor &a, int units, int grid,
+                           MakeUnit const &make_unit) {
+  for (; a.unit < units; a.unit += grid) {
+    a.u = make_unit(a.unit);
+    if (a.u.nchunks > 0)
+      break;
+  }
+  a.c = 0;
+}
+
+/* This producer's tiles of every chunk up to upto. */
+template <int G, int R, class SubGroup, class MakeUnit>
+CUTE_DEVICE void conv_ahead(SubGroup const &sg, int lane, Problem const &p,
+                            FlagPtr flags, ConvCursor &a, uint32_t upto,
+                            int units, int grid, MakeUnit const &make_unit) {
+  if (a.lo >= a.hi)
+    return;
+  while (a.unit < units && a.g <= upto) {
+    conv_slot_free<G, R>(sg, lane, flags, a.g);
+    T *slot = a.u.ring + int64_t(a.g % kConvSlots) * kRingSlotElems;
+    for (int b = a.lo / kConvRowTiles; b * kConvRowTiles < a.hi; ++b)
+      conv_run(lane, p, a.u.seq, a.u.hk, a.u.bos, a.u.len, a.c, slot, b,
+               sycl::max(a.lo - b * kConvRowTiles, 0),
+               sycl::min(a.hi - b * kConvRowTiles, kConvRowTiles));
+    conv_count(sg, lane, a.count + kLine * 2 * (a.g % kConvSlots));
+    ++a.g;
+    if (++a.c == a.u.nchunks) {
+      a.unit += grid;
+      conv_seek(a, units, grid, make_unit);
+    }
+  }
+}
+
+/* Conv: ahead(sg, lane, g) convolves this producer's q/k tiles of every
+ * chunk up to g. */
+template <int G, int R, class StateT, bool Conv = false, class Ahead = int,
+          class SubGroup>
 CUTE_DEVICE void kside_unit(SubGroup const &sg, int lane, int me,
                             Problem const &p, Unit const &u, SlmPtr slm,
-                            FlagPtr flags, uint32_t &gc) {
+                            FlagPtr flags, uint32_t &gc,
+                            Ahead const &ahead = Ahead{}) {
   using L = SlmLayout<G, R>;
   /* This producer's task slot (see kGatesAlone); me itself at G = 1 and 3. */
   const int tm = L::kGatesAlone ? (me + L::kShift) % L::kKProd : me;
@@ -1152,7 +1351,12 @@ CUTE_DEVICE void kside_unit(SubGroup const &sg, int lane, int me,
   const bool kside_gates = !gates_on_heads<G>(p) && (!L::kHeadKQ || me == 0);
   for (int c = 0; c < u.nchunks; ++c, ++gc) {
     SlmPtr ks = slm + L::kKs + (gc & 1) * L::kKsBytes;
-    const ChunkRows cr = chunk_rows(p, u, c);
+    if constexpr (Conv) {
+      ahead(sg, lane, gc); // the first chunk
+      conv_ready(sg, lane, p, u, gc);
+    }
+    const ChunkRows cr =
+        Conv ? chunk_rows_ring(p, u, c, gc) : chunk_rows(p, u, c);
     const int rows = cr.rows;
     auto Kt = chunk_rows_view(cr.kp, rows, cr.qk_row);
     /* Whether every factor this producer stores for the chunk is in mask
@@ -1161,7 +1365,7 @@ CUTE_DEVICE void kside_unit(SubGroup const &sg, int lane, int me,
     bool in_range = true;
     /* G = 2 only: at G = 3 the gate rows are off the critical path; at G = 1
      * the K-side already sets the period. */
-    if constexpr (L::kFactorMasks)
+    if constexpr (L::kFactorMasks && !Conv)
       if (kside_gates && tm == L::kPrefetchSlot && c + 1 < u.nchunks)
         prefetch_gate_rows(p, u, chunk_rows(p, u, c + 1));
     /* Buffer gc & 1 was last read for chunk gc - 2 (kSideMasks: also by the
@@ -1241,12 +1445,13 @@ CUTE_DEVICE void kside_unit(SubGroup const &sg, int lane, int me,
       const int h = t - kTaskGate;
       const int hv = u.hv0 + h;
       if constexpr (L::kFactorMasks) {
-        in_range &=
-            gates_to_slm(sg, lane, p, hv, p.gate.coeff(hv), p.gate.bias(hv), cr,
-                         ks + kKsGates + static_cast<int64_t>(h * kHeadGateBytes));
+        in_range &= gates_to_slm<Conv>(
+            sg, lane, p, hv, p.gate.coeff(hv), p.gate.bias(hv), cr,
+            ks + kKsGates + static_cast<int64_t>(h * kHeadGateBytes));
       } else {
-        gates_to_slm(sg, lane, p, hv, p.gate.coeff(hv), p.gate.bias(hv), cr,
-                     ks + kKsGates + static_cast<int64_t>(h * kHeadGateBytes));
+        gates_to_slm<Conv>(
+            sg, lane, p, hv, p.gate.coeff(hv), p.gate.bias(hv), cr,
+            ks + kKsGates + static_cast<int64_t>(h * kHeadGateBytes));
       }
     }
     /* G = 2: marks chunk gc's factors as out of mask range (mask_frag) when
@@ -1284,6 +1489,10 @@ CUTE_DEVICE void kside_unit(SubGroup const &sg, int lane, int me,
             slm + L::kSlots + (h * R + r) * kSlotBytes, factors_in_range);
         publish(sg, lane, flags + kLine * (L::kMdone + me), gc + 1);
       }
+    }
+    /* Conv: after this chunk's tasks, off the K.K^T critical path. */
+    if constexpr (Conv) {
+      ahead(sg, lane, gc + kConvAheadK);
     }
   }
 }
@@ -1543,10 +1752,14 @@ CUTE_DEVICE void rowscale_store(SubGroup const &sg, int lane, F &src,
   store_C_frag_slm_B<T>(Fc, tile, sgm, sgn, lane);
 }
 
-template <int G, int R, class StateT, class SubGroup>
+/* Conv: ahead(sg, lane, g) convolves this producer's q/k tiles of every
+ * chunk up to g. */
+template <int G, int R, class StateT, bool Conv = false, class Ahead = int,
+          class SubGroup>
 CUTE_DEVICE void head_unit(SubGroup const &sg, int lane, int q,
                            Problem const &p, Unit const &u, SlmPtr slm,
-                           FlagPtr flags, uint32_t &gc) {
+                           FlagPtr flags, uint32_t &gc,
+                           Ahead const &ahead = Ahead{}) {
   using L = SlmLayout<G, R>;
   const int h = q >> 1;
   const bool side_b = (q & 1) != 0;
@@ -1568,6 +1781,9 @@ CUTE_DEVICE void head_unit(SubGroup const &sg, int lane, int q,
     g_bias = p.gate.bias(hv);
   }
   for (int c = 0; c < u.nchunks; ++c, ++gc) {
+    if constexpr (Conv) {
+      ahead(sg, lane, gc + kConvAhead - 1); // the first chunks
+    }
     const int r = gc % R;
     SlmPtr lt = slm + L::kLt +
                 (h * L::kLtCopies + (L::kSideMasks ? (gc & 1) : 0)) * kLtBytes;
@@ -1728,6 +1944,10 @@ CUTE_DEVICE void head_unit(SubGroup const &sg, int lane, int q,
                                      slot + kSlotLinv);
       publish(sg, lane, flags + kLine * (L::kReadyB + h * R + r), gc + 1);
     }
+    /* Conv: after this chunk's hand-off, off its critical path. */
+    if constexpr (Conv) {
+      ahead(sg, lane, gc + kConvAhead);
+    }
   }
 }
 
@@ -1742,16 +1962,22 @@ CUTE_DEVICE void head_unit(SubGroup const &sg, int lane, int q,
  * the fp32 and bf16 kernels share none of this file's lambdas: a lambda
  * called from both is inlined differently than one called from one kernel,
  * which would change the fp32 kernels' code. */
-template <int G, int R, class StateT, bool Ckpt>
+template <int G, int R, class StateT, bool Ckpt, class CkptRowT, bool kL1,
+          bool Conv = false, bool InitFlags = false>
 CUTE_DEVICE void prefill_body(sycl::nd_item<1> item, SlmPtr slm,
                               Problem const &p, int batch) {
   using L = SlmLayout<G, R>;
+  static_assert(!Conv || (G == 2 && !Ckpt && !kL1 && L::kSlmState &&
+                          L::kKProd + L::kHeadProd == kConvProducers),
+                "the conv front end is built for two chains, no checkpoints, "
+                "16 producers sharing the q/k tiles");
   auto sg = item.get_sub_group();
   const int sg_id = static_cast<int>(sg.get_group_linear_id());
   const int lane = static_cast<int>(sg.get_local_linear_id());
   const int lid = static_cast<int>(item.get_local_linear_id());
   FlagPtr flags = reinterpret_cast<FlagPtr>(slm + L::kFlags);
-  for (int i = lid; i < L::kLines * kLine; i += kWgSize)
+  for (int i = lid; i < (L::kLines + (Conv ? kConvFlagLines : 0)) * kLine;
+       i += kWgSize)
     flags[i] = 0;
   /* The (2,0) and (3,0) blocks of every L^-1 and O2 tile stay zero. */
   constexpr int kZeroWords = kZeroRunBytes / 4;
@@ -1791,14 +2017,69 @@ CUTE_DEVICE void prefill_body(sycl::nd_item<1> item, SlmPtr slm,
     u.len = bounds_ok ? eos - bos : 0;
     u.nchunks = (u.len + kC - 1) / kC;
     u.seq_state = int64_t(seq) * p.state_stride_0;
+    if constexpr (Conv) {
+      u.ring = p.conv.ring + int64_t(wg) * kConvSlots * kRingSlotElems;
+      u.conv_done = flags + kLine * L::kLines;
+      u.vtile =
+          slm + L::kSlmBytes + kConvFlagLines * kLine * 4 + sg_id * kVTileBytes;
+    }
     return u;
   };
-  if constexpr (L::kSlmState) {
+  if constexpr (Conv) {
+    /* Role split outside the unit loop, so LICM does not hoist conv state
+     * across consumer_unit. */
+    if (sg_id < L::kCons) {
+      const int h = sg_id / kChainSGs;
+      for (int unit = wg; unit < units; unit += grid) {
+        Unit u = make_unit(unit);
+        consumer_unit<G, R, L::kSlmState, L::kDirectO, StateT, Ckpt, CkptRowT,
+                      kL1, Conv,
+                      Conv || InitFlags>(
+            sg, lane, sg_id - h * kChainSGs, p, u, u.hv0 + h,
+            slm + L::kSlots + h * R * kSlotBytes,
+            slm + L::kOTiles + h * kChainOBytes,
+            flags + kLine * (L::kReadyA + h * R),
+            flags + kLine * (L::kReadyB + h * R),
+            flags + kLine * (L::kDone + h * R),
+            flags + kLine * (L::kPair + h * kChainSGs),
+            slm + L::kState + sg_id * kStateBytes, gc);
+      }
+    } else {
+      /* This producer's q/k tiles [lo, hi), from ConvIn::split. */
+      const bool head = sg_id < L::kCons + L::kHeadProd;
+      const int pr =
+          head ? L::kKProd + sg_id - L::kCons : sg_id - L::kCons - L::kHeadProd;
+      ConvCursor a;
+      a.unit = wg;
+      for (int i = 0; i < pr; ++i)
+        a.lo += int((p.conv.split >> (4 * i)) & 15u);
+      a.hi = a.lo + int((p.conv.split >> (4 * pr)) & 15u);
+      a.count = flags + kLine * (L::kLines + (head ? 1 : 0));
+      conv_seek(a, units, grid, make_unit);
+      auto ahead = [&](auto const &sg_, int lane_, uint32_t upto) {
+        conv_ahead<G, R>(sg_, lane_, p, flags, a, upto, units, grid, make_unit);
+      };
+      if (head) {
+        for (int unit = wg; unit < units; unit += grid) {
+          Unit u = make_unit(unit);
+          head_unit<G, R, StateT, true>(sg, lane, sg_id - L::kCons, p, u, slm,
+                                        flags, gc, ahead);
+        }
+      } else {
+        for (int unit = wg; unit < units; unit += grid) {
+          Unit u = make_unit(unit);
+          kside_unit<G, R, StateT, true>(sg, lane, pr, p, u, slm, flags, gc,
+                                         ahead);
+        }
+      }
+    }
+  } else if constexpr (L::kSlmState) {
     for (int unit = wg; unit < units; unit += grid) {
       Unit u = make_unit(unit);
       if (sg_id < L::kCons) {
         const int h = sg_id / kChainSGs;
-        consumer_unit<G, R, L::kSlmState, L::kDirectO, StateT, Ckpt>(
+        consumer_unit<G, R, L::kSlmState, L::kDirectO, StateT, Ckpt, CkptRowT,
+                      kL1, Conv, Conv || InitFlags>(
             sg, lane, sg_id - h * kChainSGs, p, u, u.hv0 + h,
             slm + L::kSlots + h * R * kSlotBytes,
             slm + L::kOTiles + h * kChainOBytes,
@@ -1811,8 +2092,8 @@ CUTE_DEVICE void prefill_body(sycl::nd_item<1> item, SlmPtr slm,
         head_unit<G, R, StateT>(sg, lane, sg_id - L::kCons, p, u, slm, flags,
                                 gc);
       } else {
-        kside_unit<G, R, StateT>(sg, lane, sg_id - L::kCons - L::kHeadProd, p,
-                                 u, slm, flags, gc);
+        kside_unit<G, R, StateT, Conv>(
+            sg, lane, sg_id - L::kCons - L::kHeadProd, p, u, slm, flags, gc);
       }
     }
   } else {
@@ -1822,7 +2103,8 @@ CUTE_DEVICE void prefill_body(sycl::nd_item<1> item, SlmPtr slm,
       const int h = sg_id / kChainSGs;
       for (int unit = wg; unit < units; unit += grid) {
         Unit u = make_unit(unit);
-        consumer_unit<G, R, L::kSlmState, L::kDirectO, StateT, Ckpt>(
+        consumer_unit<G, R, L::kSlmState, L::kDirectO, StateT, Ckpt, CkptRowT,
+                      kL1, Conv, Conv || InitFlags>(
             sg, lane, sg_id - h * kChainSGs, p, u, u.hv0 + h,
             slm + L::kSlots + h * R * kSlotBytes,
             slm + L::kOTiles + h * kChainOBytes,
@@ -1841,8 +2123,8 @@ CUTE_DEVICE void prefill_body(sycl::nd_item<1> item, SlmPtr slm,
     } else {
       for (int unit = wg; unit < units; unit += grid) {
         Unit u = make_unit(unit);
-        kside_unit<G, R, StateT>(sg, lane, sg_id - L::kCons - L::kHeadProd, p,
-                                 u, slm, flags, gc);
+        kside_unit<G, R, StateT, Conv>(
+            sg, lane, sg_id - L::kCons - L::kHeadProd, p, u, slm, flags, gc);
       }
     }
   }
@@ -1850,18 +2132,40 @@ CUTE_DEVICE void prefill_body(sycl::nd_item<1> item, SlmPtr slm,
 
 /* The checkpoint arguments, a base of the Ckpt kernels only, so the other
  * kernels keep their argument list and with it their code. */
-template <bool Ckpt> struct CheckpointArgs {};
-template <> struct CheckpointArgs<true> {
-  float *__restrict ckpt_state;
+template <bool Ckpt, class CkptRowT> struct CheckpointArgs {};
+template <class CkptRowT> struct CheckpointArgs<true, CkptRowT> {
+  CkptRowT *__restrict ckpt_state;
   const int64_t *__restrict ckpt_cu_starts;
   int64_t ckpt_rows;
   int ckpt_every;
 };
 
-/* StateT: the state pools' type, float or bf16 (T). Ckpt: the instance stores
- * state checkpoints. */
-template <int G, int R, class StateT, bool Ckpt>
-struct SingleLaunchPrefillKernel : CheckpointArgs<Ckpt> {
+/* The bf16-row instance's StateT: a bf16 state, with bf16 checkpoint rows. */
+struct Bf16Rows {};
+
+/* An instance's state pool and checkpoint row types: StateT with fp32 rows,
+ * or both bf16 for Bf16Rows. */
+template <class StateT> struct InstanceTypes {
+  using State = StateT;
+  using CkptRow = float;
+};
+template <> struct InstanceTypes<Bf16Rows> {
+  using State = T;
+  using CkptRow = T;
+};
+
+/* StateT: the state pools' type, float or bf16 (T), or Bf16Rows. Ckpt: the
+ * instance stores state checkpoints. InitFlags: the instance reads
+ * has_initial_state. */
+template <int G, int R, class StateT, bool Ckpt, bool kL1 = false,
+          bool InitFlags = false>
+struct SingleLaunchPrefillKernel
+    : CheckpointArgs<Ckpt, typename InstanceTypes<StateT>::CkptRow> {
+  static_assert(!kL1 || G == 3, "kL1: the state is read from global at G 3");
+  static_assert(!InitFlags || (!Ckpt && !kL1),
+                "InitFlags: the instances without checkpoints or kL1 reads");
+  using State = typename InstanceTypes<StateT>::State;
+  using CkptRow = typename InstanceTypes<StateT>::CkptRow;
   const T *__restrict q;
   const T *__restrict k;
   const T *__restrict v;
@@ -1872,8 +2176,9 @@ struct SingleLaunchPrefillKernel : CheckpointArgs<Ckpt> {
   const int *__restrict query_start_loc;
   const int64_t *__restrict query_start_loc_i64;
   /* Not restrict: the initial state may be read in place from state_out. */
-  const StateT *state_in;
-  StateT *state_out;
+  const State *state_in;
+  const bool *__restrict has_initial_state;
+  State *state_out;
   T *__restrict o;
   int64_t state_stride_0;
   int batch_size;
@@ -1894,7 +2199,7 @@ struct SingleLaunchPrefillKernel : CheckpointArgs<Ckpt> {
         syclex::work_group_scratch_size(SlmLayout<G, R>::kSlmBytes + 64)};
   }
 
-  void operator()(sycl::nd_item<1> item) const {
+  CUTE_DEVICE Problem problem() const {
     Problem p;
     p.q = q;
     p.k = k;
@@ -1911,6 +2216,7 @@ struct SingleLaunchPrefillKernel : CheckpointArgs<Ckpt> {
     p.gate.softplus_threshold = softplus_threshold;
     p.starts = SeqStarts{query_start_loc, query_start_loc_i64, total_seqlen};
     p.state_in = state_in;
+    p.has_initial_state = has_initial_state;
     p.state_out = state_out;
     p.state_stride_0 = state_stride_0;
     p.o = o;
@@ -1920,11 +2226,16 @@ struct SingleLaunchPrefillKernel : CheckpointArgs<Ckpt> {
     p.q_scale = q_scale;
     p.negate_o = negate_output != 0;
     if constexpr (Ckpt) {
-      p.ckpt_state = this->ckpt_state;
+      p.ckpt_state = reinterpret_cast<float *>(this->ckpt_state);
       p.ckpt_cu_starts = this->ckpt_cu_starts;
       p.ckpt_rows = this->ckpt_rows;
       p.ckpt_every = this->ckpt_every;
     }
+    return p;
+  }
+
+  void operator()(sycl::nd_item<1> item) const {
+    const Problem p = problem();
     /* Align work-group scratch to a 64 B SLM line: work_group_scratch_size
      * has 1 B alignment, so any static SLM reservation shifts raw off a line. */
     SlmPtr raw =
@@ -1934,17 +2245,56 @@ struct SingleLaunchPrefillKernel : CheckpointArgs<Ckpt> {
             .get();
     const std::uintptr_t rem = reinterpret_cast<std::uintptr_t>(raw) & 63u;
     SlmPtr slm = raw + ((64u - rem) & 63u);
-    prefill_body<G, R, StateT, Ckpt>(item, slm, p, batch_size);
+    prefill_body<G, R, State, Ckpt, CkptRow, kL1, false, InitFlags>(item, slm, p,
+                                                              batch_size);
+  }
+};
+
+/* The single launch with the causal conv1d in front (see
+ * xe35_single_launch_prefill_conv.hpp): reads mixed_qkv and mixed_ba in
+ * place of q, k, v and the gates, and rolls the conv history. */
+template <int G, int R, class StateT>
+struct SingleLaunchConvPrefillKernel
+    : SingleLaunchPrefillKernel<G, R, StateT, false> {
+  ConvIn conv;
+
+  /* Then the conv counts and the consumers' v tiles. */
+  static constexpr int kSlmBytes = SlmLayout<G, R>::kSlmBytes +
+                                   kConvFlagLines * kLine * 4 +
+                                   SlmLayout<G, R>::kCons * kVTileBytes;
+  static_assert(kSlmBytes + 64 <= kXeCoreSlmBytes,
+                "the conv counts and v tiles fit the Xe-core's SLM");
+
+  auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+    namespace syclex = sycl::ext::oneapi::experimental;
+    return syclex::properties{syclex::sub_group_size<kLanes>,
+                              DEEPKLOX_GRF_PROP(512),
+                              syclex::work_group_scratch_size(kSlmBytes + 64)};
+  }
+
+  void operator()(sycl::nd_item<1> item) const {
+    Problem p = this->problem();
+    p.conv = conv;
+    SlmPtr raw =
+        sycl::address_space_cast<sycl::access::address_space::local_space,
+                                 sycl::access::decorated::yes>(
+            deepklox::scratch_ptr<char>())
+            .get();
+    const std::uintptr_t rem = reinterpret_cast<std::uintptr_t>(raw) & 63u;
+    prefill_body<G, R, StateT, false, float, false, true>(
+        item, raw + ((64u - rem) & 63u), p, this->batch_size);
   }
 };
 
 /* Launch `wgs` persistent work-groups (arguments already checked by
  * prefill_supported, so every size fits its int field) with the state pools
  * in StateT (a.bf16_state), storing checkpoints in the Ckpt instances. */
-template <int G, int R, class StateT, bool Ckpt>
-inline void submit_prefill(sycl::queue &queue, PrefillArguments const &a,
-                           int wgs) {
-  SingleLaunchPrefillKernel<G, R, StateT, Ckpt> kernel{};
+template <int G, int R, class StateT, bool Ckpt, bool kL1, bool InitFlags>
+inline void fill_prefill_kernel(
+    SingleLaunchPrefillKernel<G, R, StateT, Ckpt, kL1, InitFlags> &kernel,
+    PrefillArguments const &a) {
+  using Kernel = SingleLaunchPrefillKernel<G, R, StateT, Ckpt, kL1, InitFlags>;
+  using State = typename Kernel::State;
   kernel.q = static_cast<const T *>(a.q);
   kernel.k = static_cast<const T *>(a.k);
   kernel.v = static_cast<const T *>(a.v);
@@ -1954,8 +2304,9 @@ inline void submit_prefill(sycl::queue &queue, PrefillArguments const &a,
   kernel.dt_bias = a.dt_bias;
   kernel.query_start_loc = a.query_start_loc;
   kernel.query_start_loc_i64 = a.query_start_loc_i64;
-  kernel.state_in = static_cast<const StateT *>(a.state_in);
-  kernel.state_out = static_cast<StateT *>(a.state_out);
+  kernel.state_in = static_cast<const State *>(a.state_in);
+  kernel.has_initial_state = a.has_initial_state;
+  kernel.state_out = static_cast<State *>(a.state_out);
   kernel.o = static_cast<T *>(a.o);
   kernel.state_stride_0 = a.state_stride_0;
   kernel.batch_size = static_cast<int>(a.batch_size);
@@ -1973,11 +2324,35 @@ inline void submit_prefill(sycl::queue &queue, PrefillArguments const &a,
   kernel.softplus_beta = a.softplus_beta;
   kernel.softplus_threshold = a.softplus_threshold;
   if constexpr (Ckpt) {
-    kernel.ckpt_state = a.checkpoint_state;
+    kernel.ckpt_state =
+        static_cast<typename Kernel::CkptRow *>(a.checkpoint_state);
     kernel.ckpt_cu_starts = a.checkpoint_cu_starts;
     kernel.ckpt_rows = a.checkpoint_rows;
     kernel.ckpt_every = static_cast<int>(a.checkpoint_every);
   }
+}
+
+template <int G, int R, class StateT, bool Ckpt, bool kL1 = false,
+          bool InitFlags = false>
+inline void submit_prefill(sycl::queue &queue, PrefillArguments const &a,
+                           int wgs) {
+  SingleLaunchPrefillKernel<G, R, StateT, Ckpt, kL1, InitFlags> kernel{};
+  fill_prefill_kernel(kernel, a);
+  deepklox::nd_launch(
+      queue,
+      sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(wgs) * kWgSize),
+                        sycl::range<1>(kWgSize)),
+      kernel);
+}
+
+/* submit_prefill with the conv front end: q, k, v and the gates of `a` are
+ * unused; conv.ring holds wgs * kConvSlots * kRingSlotElems elements. */
+template <int G, int R, class StateT>
+inline void submit_conv_prefill(sycl::queue &queue, PrefillArguments const &a,
+                                ConvIn const &conv, int wgs) {
+  SingleLaunchConvPrefillKernel<G, R, StateT> kernel{};
+  fill_prefill_kernel<G, R, StateT, false, false, false>(kernel, a);
+  kernel.conv = conv;
   deepklox::nd_launch(
       queue,
       sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(wgs) * kWgSize),
@@ -1991,12 +2366,13 @@ inline constexpr int kRingSlots = 2;
 
 /* Whether the device gives instance (G, StateT, Ckpt)'s work-group its SLM
  * and its work-items; a device the query fails on gets the two-launch path. */
-template <int G, class StateT, bool Ckpt>
+template <int G, class StateT, bool Ckpt, bool kL1 = false,
+          bool InitFlags = false>
 bool instance_fits(sycl::queue &queue, const sycl::device &dev) {
   try {
     const size_t slm = dev.get_info<sycl::info::device::local_mem_size>();
-    const auto id = sycl::get_kernel_id<
-        SingleLaunchPrefillKernel<G, kRingSlots, StateT, Ckpt>>();
+    const auto id = sycl::get_kernel_id<SingleLaunchPrefillKernel<
+        G, kRingSlots, StateT, Ckpt, kL1, InitFlags>>();
     const size_t max_wg =
         sycl::get_kernel_bundle<sycl::bundle_state::executable>(
             queue.get_context(), {dev}, {id})
@@ -2012,47 +2388,73 @@ bool instance_fits(sycl::queue &queue, const sycl::device &dev) {
 
 /* instance_fits for G = 1, 2 and 3, each with an fp32 and a bf16 state, as
  * fits[G - 1][bf16 state]. */
-template <bool Ckpt>
+template <bool Ckpt, bool InitFlags = false>
 void instances_fit(sycl::queue &queue, const sycl::device &dev,
                    bool (&fits)[3][2]) {
-  fits[0][0] = instance_fits<1, float, Ckpt>(queue, dev);
-  fits[0][1] = instance_fits<1, T, Ckpt>(queue, dev);
-  fits[1][0] = instance_fits<2, float, Ckpt>(queue, dev);
-  fits[1][1] = instance_fits<2, T, Ckpt>(queue, dev);
-  fits[2][0] = instance_fits<3, float, Ckpt>(queue, dev);
-  fits[2][1] = instance_fits<3, T, Ckpt>(queue, dev);
+  fits[0][0] = instance_fits<1, float, Ckpt, false, InitFlags>(queue, dev);
+  fits[0][1] = instance_fits<1, T, Ckpt, false, InitFlags>(queue, dev);
+  fits[1][0] = instance_fits<2, float, Ckpt, false, InitFlags>(queue, dev);
+  fits[1][1] = instance_fits<2, T, Ckpt, false, InitFlags>(queue, dev);
+  fits[2][0] = instance_fits<3, float, Ckpt, false, InitFlags>(queue, dev);
+  fits[2][1] = instance_fits<3, T, Ckpt, false, InitFlags>(queue, dev);
 }
 
 /* submit_prefill for a's instance: G from select_heads_per_group(a)
  * (1, 2 or 3), the state pools in bf16 or fp32 as a.bf16_state says. */
-template <bool Ckpt>
+template <bool Ckpt, bool InitFlags = false>
 void submit_instance(sycl::queue &queue, PrefillArguments const &a, int wgs) {
   const int64_t g = select_heads_per_group(a);
   if (a.bf16_state) {
     if (g == 3)
-      submit_prefill<3, kRingSlots, T, Ckpt>(queue, a, wgs);
+      submit_prefill<3, kRingSlots, T, Ckpt, false, InitFlags>(queue, a, wgs);
     else if (g == 2)
-      submit_prefill<2, kRingSlots, T, Ckpt>(queue, a, wgs);
+      submit_prefill<2, kRingSlots, T, Ckpt, false, InitFlags>(queue, a, wgs);
     else
-      submit_prefill<1, kRingSlots, T, Ckpt>(queue, a, wgs);
+      submit_prefill<1, kRingSlots, T, Ckpt, false, InitFlags>(queue, a, wgs);
   } else {
     if (g == 3)
-      submit_prefill<3, kRingSlots, float, Ckpt>(queue, a, wgs);
+      submit_prefill<3, kRingSlots, float, Ckpt, false, InitFlags>(
+          queue, a, wgs);
     else if (g == 2)
-      submit_prefill<2, kRingSlots, float, Ckpt>(queue, a, wgs);
+      submit_prefill<2, kRingSlots, float, Ckpt, false, InitFlags>(
+          queue, a, wgs);
     else
-      submit_prefill<1, kRingSlots, float, Ckpt>(queue, a, wgs);
+      submit_prefill<1, kRingSlots, float, Ckpt, false, InitFlags>(
+          queue, a, wgs);
   }
 }
 
 /* instances_fit<true> and submit_instance<true>, defined in
  * gdn_prefill_single_launch_checkpoint_xe3.cpp, the one translation unit that
- * compiles the checkpoint instances. IGC compiles a translation unit's kernels
- * as one module, and in a module with the checkpoint instances, the bf16
- * instances without checkpoints compile to different code. */
+ * compiles the fp32-row checkpoint instances. IGC compiles a translation
+ * unit's kernels as one module, and in a module with the checkpoint instances,
+ * the bf16 instances without checkpoints compile to different code. */
 void checkpoint_instances_fit(sycl::queue &queue, const sycl::device &dev,
                               bool (&fits)[3][2]);
 void submit_checkpoint_instance(sycl::queue &queue, PrefillArguments const &a,
                                 int wgs);
+
+/* instance_fits and submit_prefill for the Bf16Rows instance (G = 2), defined
+ * in gdn_prefill_single_launch_bf16_rows_xe3.cpp for the same reason: beside
+ * it, the bf16-state checkpoint instance compiles to different code. */
+bool bf16_rows_instance_fits(sycl::queue &queue, const sycl::device &dev);
+void submit_bf16_rows_instance(sycl::queue &queue, PrefillArguments const &a,
+                               int wgs);
+
+/* The G = 3 kL1 instances without checkpoints (prefill_l1_reads), as
+ * fits[bf16 state], and their submit, defined in
+ * gdn_prefill_single_launch_l1_xe3.cpp for the same reason: the default
+ * instances keep their module. */
+void l1_instances_fit(sycl::queue &queue, const sycl::device &dev,
+                      bool (&fits)[2]);
+void submit_l1_instance(sycl::queue &queue, PrefillArguments const &a, int wgs);
+
+/* instances_fit<false, true> and submit_instance<false, true>: the instances
+ * that read has_initial_state (PrefillArguments), defined in
+ * gdn_prefill_single_launch_flags_xe3.cpp for the same reason. */
+void flags_instances_fit(sycl::queue &queue, const sycl::device &dev,
+                         bool (&fits)[3][2]);
+void submit_flags_instance(sycl::queue &queue, PrefillArguments const &a,
+                           int wgs);
 
 } // namespace deepklox::gdn::single_launch::detail

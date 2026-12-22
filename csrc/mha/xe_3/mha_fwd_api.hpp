@@ -53,9 +53,8 @@ namespace MHA_NAMESPACE::device {
 // 512: no FP4 data and no varlen):
 //   xe_fmha_fwd_prefill_base<N>                  bf16 / fp8 / fp4 data
 //   xe_fmha_fwd_prefill_mxfp<N>                  MX block-scaled data
-//   xe_fmha_fwd_prefill_mixed_precision<N>       fp16 / bf16 Q with fp8 / MX fp8 K/V on the fp8 / fp16 / bf16 MMA
-//   xe_fmha_fwd_prefill_qfp16_kvfp8_mmafp16<N>   fp16 / bf16 Q with fp8 K/V on the fp16 / bf16 MMA
-//   xe_fmha_fwd_prefill_qbf16_kvfp8_mmafp16<N>   bf16 Q with fp8 K/V on the fp16 MMA (Q converted in-kernel)
+//   xe_fmha_fwd_prefill_mixed_precision<N>       fp16 / bf16 Q with fp8 / MX fp8 K/V on the fp16 / bf16 / fp8 MMA
+//   xe_fmha_fwd_prefill_qfp16_kvfp8_mmafp16<N>   fp16 Q with fp8 / MX fp8 K/V on the fp16 MMA
 //   xe_fmha_fwd_prefill_qbf16_kvfp8_mmabf16<N>   bf16 Q with fp8 K/V on the bf16 MMA
 //   xe_fmha_fwd_prefill_qbf16_kvfp8_mmafp8<N>    bf16 Q with fp8 K/V on the fp8 MMA (Q quantized in-kernel)
 //   xe_fmha_fwd_prefill_varlen<N>                variable sequence lengths (cu_seqlens_*)
@@ -65,7 +64,6 @@ template <int HeadDim> int xe_fmha_fwd_prefill_base(FmhaFwdArguments const& args
 template <int HeadDim> int xe_fmha_fwd_prefill_mxfp(FmhaFwdArguments const& args);
 template <int HeadDim> int xe_fmha_fwd_prefill_mixed_precision(FmhaFwdArguments const& args);
 template <int HeadDim> int xe_fmha_fwd_prefill_qfp16_kvfp8_mmafp16(FmhaFwdArguments const& args);
-template <int HeadDim> int xe_fmha_fwd_prefill_qbf16_kvfp8_mmafp16(FmhaFwdArguments const& args);
 template <int HeadDim> int xe_fmha_fwd_prefill_qbf16_kvfp8_mmabf16(FmhaFwdArguments const& args);
 template <int HeadDim> int xe_fmha_fwd_prefill_qbf16_kvfp8_mmafp8(FmhaFwdArguments const& args);
 template <int HeadDim> int xe_fmha_fwd_prefill_varlen(FmhaFwdArguments const& args);
@@ -74,9 +72,8 @@ template <int HeadDim> int xe_fmha_fwd_prefill_varlen(FmhaFwdArguments const& ar
 // N = 64, 96, 128, 192, 256 or 512 as template argument (512: no FP4 data or varlen):
 //   xe_fmha_fwd_decode_base<N>                   bf16 / fp8 / fp4 data
 //   xe_fmha_fwd_decode_mxfp<N>                   MX block-scaled data
-//   xe_fmha_fwd_decode_mixed_precision<N>        fp16 / bf16 Q with fp8 / MX fp8 K/V on the fp8 / fp16 / bf16 MMA
-//   xe_fmha_fwd_decode_qfp16_kvfp8_mmafp16<N>    fp16 / bf16 Q with fp8 K/V on the fp16 / bf16 MMA
-//   xe_fmha_fwd_decode_qbf16_kvfp8_mmafp16<N>    bf16 Q with fp8 K/V on the fp16 MMA (Q converted in-kernel)
+//   xe_fmha_fwd_decode_mixed_precision<N>        fp16 / bf16 Q with fp8 / MX fp8 K/V on the fp16 / bf16 / fp8 MMA
+//   xe_fmha_fwd_decode_qfp16_kvfp8_mmafp16<N>    fp16 Q with fp8 / MX fp8 K/V on the fp16 MMA
 //   xe_fmha_fwd_decode_qbf16_kvfp8_mmabf16<N>    bf16 Q with fp8 K/V on the bf16 MMA
 //   xe_fmha_fwd_decode_qbf16_kvfp8_mmafp8<N>     bf16 Q with fp8 K/V on the fp8 MMA (Q quantized in-kernel)
 //   xe_fmha_fwd_decode_varlen<N>                 one query token per request with variable KV lengths
@@ -86,7 +83,7 @@ template <int HeadDim> int xe_fmha_fwd_prefill_varlen(FmhaFwdArguments const& ar
 // otherwise. xe_fmha_fwd_decode_base<HeadDim>() is defined in device/decode/mha_fwd_decode_base.hpp.
 //
 // xe_fmha_fwd_decode_varlen<N> requires an in-order args.queue, cu_seqlens_q[b + 1] -
-// cu_seqlens_q[b] == 1 and a positive KV length (cu_seqlens_kv plus the optional
+// cu_seqlens_q[b] == 1 and a positive KV length (cu_seqlens_kv or seqused_kv, plus the optional
 // cu_seqlens_kv_cache) for every request. Q/O are contiguous [batch, num_heads_q, 1, head_dim]
 // (stride_q = stride_o = {head_dim, head_dim, num_heads_q * head_dim}). K/V of request b start
 // at its first logical page; with kv_pool_rows > 0 page ids instead index one head-major page
@@ -99,7 +96,6 @@ template <int HeadDim> int xe_fmha_fwd_decode_base(FmhaFwdArguments const& args)
 template <int HeadDim> int xe_fmha_fwd_decode_mxfp(FmhaFwdArguments const& args);
 template <int HeadDim> int xe_fmha_fwd_decode_mixed_precision(FmhaFwdArguments const& args);
 template <int HeadDim> int xe_fmha_fwd_decode_qfp16_kvfp8_mmafp16(FmhaFwdArguments const& args);
-template <int HeadDim> int xe_fmha_fwd_decode_qbf16_kvfp8_mmafp16(FmhaFwdArguments const& args);
 template <int HeadDim> int xe_fmha_fwd_decode_qbf16_kvfp8_mmabf16(FmhaFwdArguments const& args);
 template <int HeadDim> int xe_fmha_fwd_decode_qbf16_kvfp8_mmafp8(FmhaFwdArguments const& args);
 template <int HeadDim> int xe_fmha_fwd_decode_varlen(FmhaFwdArguments const& args);

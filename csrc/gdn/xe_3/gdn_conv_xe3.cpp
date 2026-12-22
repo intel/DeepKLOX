@@ -20,6 +20,7 @@
 
 #include "causal_conv1d/causal_conv1d_instances.h"
 #include "gdn_conv_xe3.h"
+#include "../common/gdn_seq_offsets.h"
 #include "gdn_instances_xe3.h"
 #include "gdn/kernels/gdn_attention/xe35_causal_conv1d_update_kernels.hpp"
 #include "gdn/kernels/gdn_attention/xe35_causal_conv1d_mtp_kernels.hpp"
@@ -126,36 +127,23 @@ bool validate_enabled() {
 /* query_start_loc must span x: start at 0, end at total_tokens and never
  * decrease, or the launcher indexes outside the packed input and output. A
  * single sequence spans x under the op's contract. A packed batch is checked
- * from query_start_loc_cpu when the caller passes it; otherwise the offsets are
+ * from the host copy when the caller passed one; otherwise the offsets are
  * trusted, since reading the device tensor back blocks the host and breaks XPU
  * graph capture, unless DEEPKLOX_GDN_VALIDATE=1 asks for that read. */
 bool packed_bounds_ok(const at::Tensor& query_start_loc,
-                      const std::optional<at::Tensor>& query_start_loc_cpu,
+                      const HostSeqOffsets& host_offsets,
                       int64_t total_tokens) {
   const int64_t num_seqs = query_start_loc.size(0) - 1;
-  if (num_seqs == 1) {
+  if (num_seqs == 1 || host_offsets.from_host) {
+    return host_offsets.bounds_ok;
+  }
+  if (!validate_enabled()) {
     return true;
   }
-  if (query_start_loc_cpu.has_value()) {
-    TORCH_CHECK(query_start_loc_cpu->is_cpu() &&
-                    query_start_loc_cpu->numel() == query_start_loc.numel(),
-                "query_start_loc_cpu must be a host tensor shaped like query_start_loc");
-  } else if (!validate_enabled()) {
-    return true;
-  }
-  const auto host = query_start_loc_cpu.has_value()
-      ? query_start_loc_cpu->to(at::kLong).contiguous()
-      : query_start_loc.to(at::kCPU, at::kLong);
-  const int64_t* bounds = host.data_ptr<int64_t>();
-  if (bounds[0] != 0 || bounds[num_seqs] != total_tokens) {
-    return false;
-  }
-  for (int64_t i = 0; i < num_seqs; ++i) {
-    if (bounds[i + 1] < bounds[i]) {
-      return false;
-    }
-  }
-  return true;
+  const auto host = query_start_loc.to(at::kCPU, at::kLong);
+  return summarize_seq_offsets(host.const_data_ptr<int64_t>(), num_seqs,
+                               total_tokens, /*chunk_size=*/1)
+      .bounds_ok;
 }
 
 } // namespace
@@ -405,7 +393,7 @@ bool can_run_causal_conv1d_fn(
     const std::optional<at::Tensor>& bias,
     const std::optional<at::Tensor>& conv_states,
     const at::Tensor& query_start_loc,
-    const std::optional<at::Tensor>& query_start_loc_cpu,
+    const HostSeqOffsets& host_offsets,
     int64_t num_q_heads,
     int64_t num_k_heads,
     int64_t num_v_heads,
@@ -466,7 +454,7 @@ bool can_run_causal_conv1d_fn(
   grid.num_k_heads = static_cast<int>(num_k_heads);
   grid.fuse_l2norm = apply_l2norm;
   return deepklox::gdn::detail::conv_grid_fits_int(grid) &&
-         packed_bounds_ok(query_start_loc, query_start_loc_cpu, total_tokens);
+         packed_bounds_ok(query_start_loc, host_offsets, total_tokens);
 }
 
 namespace {
@@ -475,7 +463,8 @@ namespace {
  * q, k and v as its three output segments. A missing has_initial_state reads
  * every slot's history, as the GDN kernels do. Returns false when the forward
  * declines the arguments (a weight or bias not 64 B-aligned, or more rows than
- * one block2D surface holds); the caller then runs the GDN kernel. */
+ * one block2D surface holds); the caller then runs the GDN kernel. With
+ * mixed_ba set, the same launch also fills ba (see causal_conv1d_fn). */
 template <class TS>
 bool causal_conv1d_fwd_split(
     sycl::queue& queue,
@@ -490,7 +479,9 @@ bool causal_conv1d_fwd_split(
     const std::optional<at::Tensor>& cache_indices,
     const std::optional<at::Tensor>& has_initial_state,
     const at::Tensor& query_start_loc,
-    bool use_silu) {
+    bool use_silu,
+    const std::optional<at::Tensor>& mixed_ba,
+    const std::optional<at::Tensor>& ba) {
   namespace cc = deepklox::causal_conv1d;
   const int total_tokens = static_cast<int>(x.size(1));
   cc::CausalConv1dFwdArguments<T, TS> a;
@@ -523,15 +514,28 @@ bool causal_conv1d_fwd_split(
   a.has_initial_state_default = true;
   a.pad_slot_id = -1;
   namespace inst = FLASH_NAMESPACE::causal_conv1d_xe3;
-  const cutlass::Status status = cc::detail::y_aligned64(a.y)
-      ? inst::causal_conv1d_fwd_launch<cc::YStore::kAligned64>(queue, a)
-      : inst::causal_conv1d_fwd_launch<cc::YStore::kUnaligned>(queue, a);
+  const bool aligned = cc::detail::y_aligned64(a.y);
+  cutlass::Status status;
+  if (mixed_ba.has_value()) {
+    // Only built for the 64 B-aligned q/k/v workspace with_conv allocates.
+    if (!aligned) return false;
+    cc::GateCopy<T> g;
+    g.src = static_cast<const T*>(mixed_ba->data_ptr());
+    g.dst = ba->data_ptr<float>();
+    g.row_elems = mixed_ba->stride(0);
+    g.heads = static_cast<int>(ba->size(2));
+    status = inst::causal_conv1d_fwd_launch<cc::YStore::kAligned64>(queue, a, g);
+  } else {
+    status = aligned
+        ? inst::causal_conv1d_fwd_launch<cc::YStore::kAligned64>(queue, a)
+        : inst::causal_conv1d_fwd_launch<cc::YStore::kUnaligned>(queue, a);
+  }
   return status == cutlass::Status::kSuccess;
 }
 
 } // namespace
 
-void causal_conv1d_fn(
+bool causal_conv1d_fn(
     sycl::queue& queue,
     at::Tensor& q,
     at::Tensor& k,
@@ -549,7 +553,9 @@ void causal_conv1d_fn(
     int64_t head_k_dim,
     int64_t head_v_dim,
     bool use_silu,
-    bool apply_l2norm) {
+    bool apply_l2norm,
+    const std::optional<at::Tensor>& mixed_ba,
+    const std::optional<at::Tensor>& ba) {
   const int num_seqs = static_cast<int>(query_start_loc.size(0) - 1);
   const int total_tokens = static_cast<int>(x.size(1));
   const at::Tensor weight_tap_major = tap_major_weight(weight, weight_tap_major_in);
@@ -558,12 +564,14 @@ void causal_conv1d_fn(
     const bool done = conv_states.scalar_type() == at::kFloat
         ? causal_conv1d_fwd_split<float>(
               queue, q, k, v, x, weight_tap_major, width, bias, conv_states,
-              cache_indices, has_initial_state, query_start_loc, use_silu)
+              cache_indices, has_initial_state, query_start_loc, use_silu,
+              mixed_ba, ba)
         : causal_conv1d_fwd_split<T>(
               queue, q, k, v, x, weight_tap_major, width, bias, conv_states,
-              cache_indices, has_initial_state, query_start_loc, use_silu);
+              cache_indices, has_initial_state, query_start_loc, use_silu,
+              mixed_ba, ba);
     if (done) {
-      return;
+      return mixed_ba.has_value();
     }
   }
   deepklox::gdn::GDNConvArguments args{};
@@ -624,6 +632,7 @@ void causal_conv1d_fn(
       status == cutlass::Status::kSuccess,
       "Xe3p causal_conv1d_fn rejected a shape can_run_causal_conv1d_fn "
       "accepted; the two predicates have drifted");
+  return false;
 }
 
 } // namespace FLASH_NAMESPACE::gdn_xe3

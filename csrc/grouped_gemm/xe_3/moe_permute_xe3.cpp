@@ -168,6 +168,61 @@ inline void assert_no_overlap_conservative(const at::Tensor& a, const at::Tensor
         "Please clone() the tensor before performing the operation.");
 }
 
+// The padded-surface block of a per-token a_scale [M] or [M, scale_k]: scale_k entries per
+// row; a 1-D E8M0 a_scale is the per-token fp8 scale, kTensorScaleK copies per row.
+inline deepklox::moe::ScaleABlock a_scale_block(const at::Tensor& a_scale) {
+    const bool tensor = a_scale.scalar_type() == at::ScalarType::Float8_e8m0fnu &&
+                        a_scale.dim() == 1;
+    const int64_t sks = tensor ? deepklox::moe::kTensorScaleK
+                               : (a_scale.dim() == 2 ? a_scale.size(1) : 1);
+    TORCH_CHECK(sks < INT32_MAX, "the a_scale's scale_k must fit int32");
+    return {static_cast<int>(sks), static_cast<int>(a_scale.element_size())};
+}
+
+// One kScanWgSize work-group: exclusive scans of counts[0..E), each ending with its total,
+// into expert_start [E + 1] (if not null) and, with kDesc, desc [2, E + 1] (row 0 the expert
+// starts, row 1 each expert's first element of the a_block surface).
+template <bool kDesc>
+inline void scan_expert_starts(sycl::nd_item<1> item, const int32_t* counts, int E,
+                               int32_t* expert_start, int32_t* desc,
+                               deepklox::moe::ScaleABlock a_block) {
+    const auto wg = item.get_group();
+    const int lid = static_cast<int>(item.get_local_id(0));
+    int32_t carry = 0;
+    [[maybe_unused]] int32_t pad_carry = 0;
+    for (int c = 0; c < E; c += kScanWgSize) {
+        const int i = c + lid;
+        const int32_t v = i < E ? counts[i] : 0;
+        if constexpr (kDesc) {
+            // Both sums in one scan: counts low, padded sizes high; each
+            // total fits 32 bits, so the low half never carries.
+            const uint64_t pv = (static_cast<uint64_t>(a_block.elems(v)) << 32) |
+                                static_cast<uint32_t>(v);
+            const uint64_t ex = sycl::exclusive_scan_over_group(wg, pv, sycl::plus<uint64_t>());
+            const uint64_t tot = sycl::group_broadcast(wg, ex + pv, kScanWgSize - 1);
+            if (i < E) {
+                const int32_t start = carry + static_cast<int32_t>(static_cast<uint32_t>(ex));
+                if (expert_start) expert_start[i] = start;
+                desc[i] = start;
+                desc[E + 1 + i] = pad_carry + static_cast<int32_t>(ex >> 32);
+            }
+            carry += static_cast<int32_t>(static_cast<uint32_t>(tot));
+            pad_carry += static_cast<int32_t>(tot >> 32);
+            continue;
+        }
+        const int32_t ex = sycl::exclusive_scan_over_group(wg, v, sycl::plus<int32_t>());
+        if (i < E && expert_start) expert_start[i] = carry + ex;
+        carry += sycl::reduce_over_group(wg, v, sycl::plus<int32_t>());
+    }
+    if (lid == 0) {
+        if (expert_start) expert_start[E] = carry;
+        if constexpr (kDesc) {
+            desc[E] = carry;
+            desc[2 * E + 1] = pad_carry;
+        }
+    }
+}
+
 // Per expert: the block offsets, m_counts and expert starts; with kDesc also the
 // descriptor (row 1: the exclusive scan of a_block.elems(m_counts)).
 template <bool kDesc>
@@ -204,44 +259,7 @@ struct ScanKernel {
             if (lane == 0) counts[e] = carry;
         }
         sycl::group_barrier(item.get_group());
-
-        const auto wg = item.get_group();
-        const int lid = static_cast<int>(item.get_local_id(0));
-        int32_t carry = 0;
-        [[maybe_unused]] int32_t pad_carry = 0;
-        for (int c = 0; c < E; c += kScanWgSize) {
-            const int i = c + lid;
-            const int32_t v = i < E ? counts[i] : 0;
-            if constexpr (kDesc) {
-                // Both sums in one scan: counts low, padded sizes high; each
-                // total fits 32 bits, so the low half never carries.
-                const uint64_t pv = (static_cast<uint64_t>(a_block.elems(v)) << 32) |
-                                    static_cast<uint32_t>(v);
-                const uint64_t ex = sycl::exclusive_scan_over_group(
-                    wg, pv, sycl::plus<uint64_t>());
-                const uint64_t tot = sycl::group_broadcast(wg, ex + pv, kScanWgSize - 1);
-                if (i < E) {
-                    const int32_t start = carry + static_cast<int32_t>(static_cast<uint32_t>(ex));
-                    expert_start[i] = start;
-                    desc[i] = start;
-                    desc[E + 1 + i] = pad_carry + static_cast<int32_t>(ex >> 32);
-                }
-                carry += static_cast<int32_t>(static_cast<uint32_t>(tot));
-                pad_carry += static_cast<int32_t>(tot >> 32);
-                continue;
-            }
-            const int32_t ex = sycl::exclusive_scan_over_group(
-                wg, v, sycl::plus<int32_t>());
-            if (i < E) expert_start[i] = carry + ex;
-            carry += sycl::reduce_over_group(wg, v, sycl::plus<int32_t>());
-        }
-        if (lid == 0) {
-            expert_start[E] = carry;
-            if constexpr (kDesc) {
-                desc[E] = carry;
-                desc[2 * E + 1] = pad_carry;
-            }
-        }
+        scan_expert_starts<kDesc>(item, counts, E, expert_start, desc, a_block);
     }
 };
 
@@ -307,23 +325,12 @@ struct GatherKernel {
                 for (int64_t i = lid; i < scale_k; i += wg_size) sd[i] = ss[i];
                 return;
             }
-            const int32_t row = dest - start;
-            const int32_t rows_e = expert_start[e + 1] - start;
-            const int64_t ld = deepklox::moe::ScaleABlock::rows(rows_e);
-            sd += pad_start[e];
             // scale_k == 1 with scale_k_out > 1: kTensorScaleK copies of one scale.
             const bool dup = scale_k == 1;
-            for (int64_t i = lid; i < scale_k_out; i += wg_size) {
-                sd[i * ld + row] = ss[dup ? 0 : i];
-            }
-            if (row == rows_e - 1) {
-                for (int64_t i = lid; i < scale_k_out; i += wg_size) {
-                    for (int64_t r = rows_e; r < ld; ++r) sd[i * ld + r] = TScale(0);
-                }
-                // The gap up to the next expert's 64-byte aligned block.
-                const int64_t gap = pad_start[e + 1] - pad_start[e];
-                for (int64_t j = ld * scale_k_out + lid; j < gap; j += wg_size) sd[j] = TScale(0);
-            }
+            deepklox::moe::write_scale_a_row(
+                sd + pad_start[e], dest - start, expert_start[e + 1] - start,
+                pad_start[e + 1] - pad_start[e], static_cast<int>(scale_k_out),
+                [&](long long k) { return ss[dup ? 0 : k]; }, lid, wg_size);
         }
     }
 };
@@ -589,10 +596,7 @@ void moe_permute(
         const int64_t scale_k = a_scale->dim() == 2 ? a_scale->size(1) : 1;
         int64_t need = routes * scale_k;
         if (desc_ptr) {
-            const bool tensor = st == at::ScalarType::Float8_e8m0fnu && a_scale->dim() == 1;
-            const int64_t sks = tensor ? deepklox::moe::kTensorScaleK : scale_k;
-            TORCH_CHECK(sks < INT32_MAX, "moe_permute: scale_k must fit int32");
-            a_block = {static_cast<int>(sks), static_cast<int>(a_scale->element_size())};
+            a_block = a_scale_block(*a_scale);
             need = a_block.max_elems<int64_t>(routes, num_local_experts);
             TORCH_CHECK(need < INT32_MAX,
                         "moe_permute: the padded A-scale surface (", need,
@@ -671,6 +675,173 @@ void moe_permute(
         if (ids64) MOE_PERMUTE_CALL(int64_t, uint8_t); else MOE_PERMUTE_CALL(int32_t, uint8_t);
     }
 #undef MOE_PERMUTE_CALL
+}
+
+namespace {
+
+class ScaleDescKernel;
+
+// One work-item per element j < desc[1][E] of the padded surface: finds j's expert block in
+// desc row 1, then writes the row's scale at (k, r) = (off / ld, off % ld), or zero in the padding.
+template <typename TScale>
+struct PackAScalesKernel {
+    const TScale* src;
+    TScale* dst;
+    const int32_t* desc;
+    int64_t scale_k;  // per input row
+    int scale_k_out;  // per surface row: scale_k, or kTensorScaleK for a duplicated scale
+    int E;
+
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return permute_props();
+    }
+
+    [[intel::kernel_args_restrict]] void operator()(sycl::nd_item<1> item) const {
+        const int32_t j = static_cast<int32_t>(item.get_global_id(0));
+        const int32_t* pad_start = desc + E + 1;
+        if (j >= pad_start[E]) return;
+        int lo = 0, hi = E;  // pad_start[lo] <= j < pad_start[hi]
+        while (hi - lo > 1) {
+            const int mid = (lo + hi) / 2;
+            if (pad_start[mid] <= j) lo = mid; else hi = mid;
+        }
+        const int32_t rows_e = desc[lo + 1] - desc[lo];
+        const int32_t ld = deepklox::moe::ScaleABlock::rows(rows_e);
+        const int32_t off = j - pad_start[lo];
+        const int32_t k = off / ld;
+        const int32_t r = off - k * ld;
+        TScale value = TScale(0);
+        if (k < scale_k_out && r < rows_e) {
+            value = src[static_cast<int64_t>(desc[lo] + r) * scale_k + (scale_k == 1 ? 0 : k)];
+        }
+        dst[j] = value;
+    }
+};
+
+void check_scale_desc(const at::Tensor& desc, const at::Tensor& m_counts) {
+    TORCH_CHECK(desc.device() == m_counts.device() && desc.is_contiguous() &&
+                    desc.scalar_type() == at::ScalarType::Int && desc.dim() == 2 &&
+                    desc.size(0) == 2 && desc.size(1) == m_counts.numel() + 1,
+                "expert_scale_desc must be contiguous int32 [2, num_experts + 1] on "
+                "m_counts' device");
+    assert_no_overlap_conservative(desc, m_counts);
+}
+
+void launch_scale_desc(const at::Tensor& m_counts, at::Tensor& desc,
+                       deepklox::moe::ScaleABlock a_block) {
+    struct Kernel {
+        const int32_t* counts;
+        int32_t* desc;
+        deepklox::moe::ScaleABlock a_block;
+        int E;
+
+        auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+            return permute_props();
+        }
+
+        [[intel::kernel_args_restrict]] void operator()(sycl::nd_item<1> item) const {
+            scan_expert_starts<true>(item, counts, E, nullptr, desc, a_block);
+        }
+    };
+    deepklox::nd_launch<ScaleDescKernel>(
+        c10::xpu::getCurrentXPUStream().queue(),
+        sycl::nd_range<1>(sycl::range<1>(kScanWgSize), sycl::range<1>(kScanWgSize)),
+        Kernel{m_counts.const_data_ptr<int32_t>(), desc.data_ptr<int32_t>(), a_block,
+               static_cast<int>(m_counts.numel())});
+}
+
+// Checks m_counts and that the surface of total_rows rows over its experts fits int32.
+void check_scale_counts(const at::Tensor& m_counts, int64_t total_rows,
+                        deepklox::moe::ScaleABlock a_block) {
+    TORCH_CHECK(m_counts.is_xpu() && m_counts.scalar_type() == at::ScalarType::Int &&
+                    m_counts.is_contiguous() && m_counts.dim() == 1 && m_counts.numel() > 0 &&
+                    m_counts.numel() < INT32_MAX,
+                "m_counts must be contiguous int32 [num_experts] on XPU, num_experts > 0");
+    TORCH_CHECK(total_rows >= 0 && total_rows < INT32_MAX,
+                "the scale rows must fit int32, got ", total_rows);
+    const int64_t elems = a_block.max_elems<int64_t>(total_rows, m_counts.numel());
+    TORCH_CHECK(elems < INT32_MAX, "the padded A-scale surface (", elems,
+                " elements) must fit int32");
+}
+
+}  // namespace
+
+void moe_a_scale_desc(
+    const at::Tensor& m_counts,
+    int64_t total_rows,
+    int64_t scale_k,
+    int64_t scale_bytes,
+    at::Tensor& expert_scale_desc) {
+    TORCH_CHECK(m_counts.is_xpu(), "moe_a_scale_desc: m_counts must be on XPU");
+    TORCH_CHECK(is_xe3p_arch(m_counts.device().index()),
+                "moe_a_scale_desc: requires an Xe3P (CRI) device");
+    at::DeviceGuard guard(m_counts.device());
+    TORCH_CHECK(scale_k > 0 && scale_k < INT32_MAX, "scale_k must be in [1, 2^31), got ",
+                scale_k);
+    TORCH_CHECK(scale_bytes == 1 || scale_bytes == 2 || scale_bytes == 4,
+                "scale_bytes must be 1, 2 or 4, got ", scale_bytes);
+    const deepklox::moe::ScaleABlock a_block{static_cast<int>(scale_k),
+                                             static_cast<int>(scale_bytes)};
+    check_scale_counts(m_counts, total_rows, a_block);
+    check_scale_desc(expert_scale_desc, m_counts);
+    launch_scale_desc(m_counts, expert_scale_desc, a_block);
+}
+
+void moe_pack_a_scales(
+    const at::Tensor& a_scale,
+    const at::Tensor& m_counts,
+    at::Tensor& out,
+    at::Tensor& expert_scale_desc) {
+    TORCH_CHECK(a_scale.is_xpu(), "moe_pack_a_scales: a_scale must be on XPU");
+    TORCH_CHECK(is_xe3p_arch(a_scale.device().index()),
+                "moe_pack_a_scales: requires an Xe3P (CRI) device");
+    at::DeviceGuard guard(a_scale.device());
+    const auto st = a_scale.scalar_type();
+    TORCH_CHECK(a_scale.is_contiguous() &&
+                    (st == at::ScalarType::Float || st == at::ScalarType::Half ||
+                     st == at::ScalarType::Float8_e8m0fnu) &&
+                    (a_scale.dim() == 1 || a_scale.dim() == 2),
+                "a_scale must be contiguous fp32, fp16 or float8_e8m0fnu [M] or [M, scale_k]");
+    TORCH_CHECK(m_counts.device() == a_scale.device(),
+                "m_counts must be on a_scale's device");
+    const int64_t rows = a_scale.size(0);
+    const int64_t scale_k = a_scale.dim() == 2 ? a_scale.size(1) : 1;
+    TORCH_CHECK(scale_k > 0, "a_scale's scale_k must be positive");
+    const deepklox::moe::ScaleABlock a_block = a_scale_block(a_scale);
+    const int scale_k_out = a_block.scale_k;
+    check_scale_counts(m_counts, rows, a_block);
+    check_scale_desc(expert_scale_desc, m_counts);
+    const int64_t need = a_block.max_elems<int64_t>(rows, m_counts.numel());
+    TORCH_CHECK(out.device() == a_scale.device() && out.is_contiguous() &&
+                    out.scalar_type() == st && out.numel() >= need,
+                "out must be contiguous, of a_scale's dtype, with at least ", need,
+                " elements (the padded surface of ", rows, " rows of scale_k=", scale_k_out,
+                ")");
+    assert_no_overlap_conservative(out, a_scale);
+    assert_no_overlap_conservative(out, m_counts);
+    assert_no_overlap_conservative(out, expert_scale_desc);
+    assert_no_overlap_conservative(expert_scale_desc, a_scale);
+
+    launch_scale_desc(m_counts, expert_scale_desc, a_block);
+    if (rows == 0) return;
+
+    const int E = static_cast<int>(m_counts.numel());
+    const int64_t items = ceil_div(need, kCopyMaxWgSize) * kCopyMaxWgSize;
+    auto pack = [&](auto* scale_type) {
+        using TScale = std::remove_pointer_t<decltype(scale_type)>;
+        deepklox::nd_launch<PackAScalesKernel<TScale>>(
+            c10::xpu::getCurrentXPUStream().queue(),
+            sycl::nd_range<1>(sycl::range<1>(items), sycl::range<1>(kCopyMaxWgSize)),
+            PackAScalesKernel<TScale>{
+                static_cast<const TScale*>(a_scale.const_data_ptr()),
+                static_cast<TScale*>(out.data_ptr()), expert_scale_desc.const_data_ptr<int32_t>(),
+                scale_k, scale_k_out, E});
+    };
+    switch (a_scale.element_size()) {
+    case 4: pack(static_cast<uint32_t*>(nullptr)); break;
+    case 2: pack(static_cast<uint16_t*>(nullptr)); break;
+    default: pack(static_cast<uint8_t*>(nullptr)); break;
+    }
 }
 
 // 16-byte loads per lane (512 B per sub-group message), the token's routes and

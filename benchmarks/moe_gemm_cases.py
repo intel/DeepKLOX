@@ -1986,6 +1986,9 @@ SANITY = [
 
 # bias_sanity
 # fmt: off
+_DECODE_BIAS_DTYPES = (
+    "bf16", "fp8_tensor", "mxfp8_e4m3", "mxfp4", "fp8_block", "mxfp4_mxfp8", "int4_int8"
+)
 # A dynamic-M scan of 16 experts that the work-stealing rule picks at K = 2048, N = 1536.
 _WORK_STEALING_M = [53, 66, 67, 61, 57, 58, 66, 63, 51, 59, 71, 68, 64, 69, 60, 58]
 BIAS_SANITY = [
@@ -2015,7 +2018,7 @@ BIAS_SANITY = [
         m_per_expert=[200, 512, 0, 683, 1024, 8],
     ),
     # path: flavor=mid384 uniform_m Tiny
-    _check("bf16", "moe_bf16_bias_tiny8", n=1536, k=512, bias=True, m_per_expert=[8, 8, 8, 8]),
+    _check("bf16", "moe_bf16_bias_tiny64", n=1536, k=512, bias=True, m_per_expert=[64, 64, 64, 64]),
     # path: flavor=family uniform_m Mid
     _check(
         "bf16", "moe_bf16_bias_mid256", n=4096, k=2048, bias=True,
@@ -2035,8 +2038,8 @@ BIAS_SANITY = [
     ),
     # path: flavor=mid384 uniform_m Tiny
     _check(
-        "fp8_tensor", "moe_fp8_tensor_bias_tiny8", n=1536, k=512, bias=True,
-        m_per_expert=[8, 8, 8, 8],
+        "fp8_tensor", "moe_fp8_tensor_bias_tiny64", n=1536, k=512, bias=True,
+        m_per_expert=[64, 64, 64, 64],
     ),
     # path: flavor=family uniform_m Mid
     _check(
@@ -2057,8 +2060,8 @@ BIAS_SANITY = [
     ),
     # path: flavor=family uniform_m Tiny
     _check(
-        "fp8_block", "moe_fp8_block_bias_tiny8", n=1536, k=512, weight_block_size=128, bias=True,
-        m_per_expert=[8, 8, 8, 8],
+        "fp8_block", "moe_fp8_block_bias_tiny64", n=1536, k=512, weight_block_size=128, bias=True,
+        m_per_expert=[64, 64, 64, 64],
     ),
     # path: flavor=family uniform_m Mid
     _check(
@@ -2079,7 +2082,7 @@ BIAS_SANITY = [
     ),
     # path: flavor=mid384 uniform_m Tiny
     _check(
-        "mxfp8_e4m3", "moe_mxfp8_bias_tiny8", n=1536, k=512, bias=True, m_per_expert=[8, 8, 8, 8],
+        "mxfp8_e4m3", "moe_mxfp8_bias_tiny64", n=1536, k=512, bias=True, m_per_expert=[64, 64, 64, 64],
     ),
     # path: flavor=family uniform_m Mid (small memory: the small-M ladder Tiny)
     _check(
@@ -2121,7 +2124,7 @@ BIAS_SANITY = [
     ),
     # path: flavor=family uniform_m Tiny
     _check(
-        "mxfp4_mxfp8", "moe_w4a8_bias_tiny8", n=1536, k=512, bias=True, m_per_expert=[8, 8, 8, 8],
+        "mxfp4_mxfp8", "moe_w4a8_bias_tiny64", n=1536, k=512, bias=True, m_per_expert=[64, 64, 64, 64],
     ),
     # path: flavor=family uniform_m Mid
     _check(
@@ -2142,8 +2145,8 @@ BIAS_SANITY = [
     ),
     # path: flavor=family uniform_m Tiny
     _check(
-        "int4_int8", "moe_int4_int8_bias_tiny8", n=1536, k=512, bias=True,
-        m_per_expert=[8, 8, 8, 8],
+        "int4_int8", "moe_int4_int8_bias_tiny64", n=1536, k=512, bias=True,
+        m_per_expert=[64, 64, 64, 64],
     ),
     # path: flavor=family uniform_m Normal
     _check(
@@ -2160,6 +2163,13 @@ BIAS_SANITY = [
     # path: flavor=mid384 dynamic_m All, work stealing (K = 2048 > 1536, 64 < tiles <= 2048)
     _check("bf16", "moe_bf16_bias_work_stealing", n=1536, k=2048, bias=True,
            m_per_expert=_WORK_STEALING_M),
+
+    # ---- the decode kernels (xe_moe_gemm_decode.hpp), one row per decode dtype
+    # path: decode, packed grid, dynamic M (12 rows, an empty expert)
+    *[
+        _check(d, f"moe_{d}_bias_decode", n=512, k=4096, bias=True, m_per_expert=[3, 0, 8, 1])
+        for d in _DECODE_BIAS_DTYPES
+    ],
 ]
 # fmt: on
 
@@ -2262,6 +2272,46 @@ def _regression(dtype, proj, tokens):
     )
 
 
+# decode_bias: the decode-range quick_benchmark shapes (<= 256 rows on the rank, plus
+# _DECODE_BIAS_PLAN_FREE) of
+# the decode dtypes, each without and with the fp32 [E, N] bias, at even M and
+# through the fused_topk router.
+_DECODE_BIAS_SHAPES = [
+    s
+    for s in _QUICK_BENCHMARK_SHAPES
+    if sum(
+        build_counts(
+            s["m"],
+            s.get("topk", 1),
+            s.get("ep_size", 1),
+            s.get("num_experts"),
+            s.get("m_per_expert"),
+        )
+    )
+    <= 256
+]
+# Over 256 rows at even M: the quick_benchmark shapes that plan-free decode takes with a
+# bias, per dtype, as (num_experts, m, n, k).
+_DECODE_BIAS_PLAN_FREE = {
+    "bf16": [(384, 1, 5120, 576), (256, 256, 6144, 512)],
+    "fp8_tensor": [(256, 64, 256, 2048)],
+    "mxfp4": [(512, 1, 320, 2560), (256, 64, 256, 2048)],
+}
+DECODE_BIAS = [
+    _perf(d, "decode_bias", **s) | extra | dict(bias=bias)
+    for d in _DECODE_BIAS_DTYPES
+    for s in _DECODE_BIAS_SHAPES
+    + [
+        s
+        for s in _QUICK_BENCHMARK_SHAPES
+        if (s.get("num_experts"), s["m"], s["n"], s["k"])
+        in _DECODE_BIAS_PLAN_FREE.get(d, [])
+    ]
+    for extra in [{}] + ([] if "m_per_expert" in s else [dict(router="fused_topk")])
+    for bias in (False, True)
+]
+
+
 # decode: the quick_benchmark shapes the decode gate can take (at most 128 rows, or at
 # most 8 rows an expert), every dtype, at even M and through the fused_topk router.
 def _decode_range(shape):
@@ -2308,6 +2358,7 @@ CASE_SETS = {
     "src5": SRC5,
     "sanity": SANITY,
     "bias_sanity": BIAS_SANITY,
+    "decode_bias": DECODE_BIAS,
     "decode": DECODE,
     "gate_up_sanity": GATE_UP_SANITY,
     "gate_up": GATE_UP,

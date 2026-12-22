@@ -136,6 +136,17 @@ template <class T, class TState>
 constexpr bool kStateTypeSupported =
     std::is_same_v<TState, T> || std::is_same_v<TState, float>;
 
+/// Copy run in the forward launch that takes it: gates [rows, 2 * heads], rows
+/// row_elems apart, to float [2, rows, heads], dst[i][t][h] = src[t][i * heads + h],
+/// with rows = total_tokens. Ordered like y: done when the launch completes.
+template <class T>
+struct GateCopy {
+  T const* src       = nullptr;
+  float*   dst       = nullptr;  ///< contiguous, must not alias src
+  int64_t  row_elems = 0;        ///< >= 2 * heads
+  int      heads     = 0;
+};
+
 /// Prefill / varlen forward: `causal_conv1d_fn`. T is the activation type,
 /// TState the conv-state element type.
 template <class T, class TState = T>

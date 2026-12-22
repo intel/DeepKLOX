@@ -209,7 +209,7 @@ struct GreedyTiles {
     }(std::make_index_sequence<sizeof...(MmasInTileIdOrder)>{}, elements);
   }
   // The workgroup's thread count, the same for every bucket.
-  static constexpr int kThreads = int(cute::size(Mma<TileId::NormalExpertLargeBucket>{}));
+  static constexpr int kThreads = int(cute::size(Mma<TileId::NormalExpertLargeBucket>{}.get_thr_layout_vmnk()));
 };
 
 // One expert's tiles, decided once from its M (GreedyGrid::expert_tiles): its kind, its grid
@@ -314,11 +314,19 @@ struct GreedyGrid {
                 Tiles::template kBucketN<TileId::TinyExpertSmallBucket> == Tiles::template kBucketN<TileId::TinyExpertLargeBucket> &&
                 Tiles::template kBucketN<TileId::TinyExpertMediumBucket> == Tiles::template kBucketN<TileId::TinyExpertLargeBucket>,
                 "the tiny buckets share one N grid");
-  static_assert(Tiles::template kBucketN<TileId::NormalExpertLargeBucket> % Tiles::template kBucketN<TileId::TinyExpertSmallBucket> == 0,
+  // A NORMAL expert takes the floor only when it is shorter than its small bucket (bucket_of picks
+  // Small at equal heights), so a Normal N tile narrower than the Tiny one needs a floor no shorter.
+  static constexpr bool kNormalUsesFloor =
+      Tiles::template kBucketM<TileId::TinyExpertSmallBucket> < Tiles::template kBucketM<TileId::NormalExpertSmallBucket>;
+  static_assert(!kNormalUsesFloor ||
+                    Tiles::template kBucketN<TileId::NormalExpertLargeBucket> %
+                            Tiles::template kBucketN<TileId::TinyExpertSmallBucket> == 0,
                 "a normal N tile is a whole number of the floor's tiny-width sub-tiles");
   // A NORMAL expert's floor tile runs its normal-width N tile as this many tiny-width sub-tiles.
   static constexpr int32_t kFloorSubtilesN =
-      Tiles::template kBucketN<TileId::NormalExpertLargeBucket> / Tiles::template kBucketN<TileId::TinyExpertSmallBucket>;
+      kNormalUsesFloor ? Tiles::template kBucketN<TileId::NormalExpertLargeBucket> /
+                             Tiles::template kBucketN<TileId::TinyExpertSmallBucket>
+                       : 1;
   static_assert(!NoMid || (cute::is_same_v<typename Tiles::template Mma<TileId::MidExpertLargeBucket>,
                                            typename Tiles::template Mma<TileId::NormalExpertLargeBucket>> &&
                            cute::is_same_v<typename Tiles::template Mma<TileId::MidExpertMediumBucket>,
@@ -726,6 +734,12 @@ inline constexpr int32_t kGreedyDecodePlanMaxSubgroups = 32;
 CUTE_HOST_DEVICE constexpr int32_t greedy_decode_plan_words(int32_t num_experts) {
   return 4 * num_experts + 3 + 3 * kGreedyDecodePlanMaxSubgroups;
 }
+// The mixed order needs at least 1/kMixMinHotShareInv of the tiles hot.
+inline constexpr uint32_t kMixMinHotShareInv = 3;
+// The mixed tile order's hot-tile prefix, after the plan: E + 1 words plus one chunk total a subgroup.
+CUTE_HOST_DEVICE constexpr int32_t greedy_mix_plan_words(int32_t num_experts) {
+  return num_experts + 1 + kGreedyDecodePlanMaxSubgroups;
+}
 
 // Work stealing: work-item 0 claims the next tile from counter[0] and hands it to the workgroup
 // through two SLM slots used in turn, so a slot is rewritten only after the barrier of the claim
@@ -742,6 +756,10 @@ struct GreedySchedule {
   int32_t *tile_counter = nullptr;
   bool work_stealing = false;
   int32_t store_spins = 0;   // delay after each D store (greedy_store_spins)
+  int32_t a_rows = 0;        // rows of A; > 0 lets tiny tiles read a full tile of A rows
+  // Mixed tile order: experts over this many rows are hot, their tiles spread evenly through the
+  // claim order when they are at least a third of the tiles. 0: expert order. Needs the plan.
+  int32_t mix_hot_rows = 0;
 };
 
 } // namespace deepklox::moe::kernel

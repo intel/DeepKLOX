@@ -51,9 +51,12 @@
 
 #include "gdn/kernels/gdn_decode/xe35_gdn_gate_math.hpp"
 #include "register_policy.h"
+#include "gdn/kernels/xe35_bf16.hpp"
 #include "sycl_launch.h"
 
 namespace deepklox::gdn::verify {
+
+using ::deepklox::gdn::detail::to_float;
 
 constexpr int kSubGroup = 16;
 constexpr int kHeadKDim = 128;
@@ -167,7 +170,7 @@ CUTE_DEVICE void load_state_slice(const StateT *src,
   } else {
     CUTE_UNROLL
     for (int i = 0; i < kColsPerLane; ++i)
-      dst[i] = static_cast<float>(src[i]);
+      dst[i] = to_float(src[i]);
   }
 }
 
@@ -218,7 +221,7 @@ CUTE_DEVICE float sum_sq(bf16 const (&x)[kColsPerLane]) {
   float s = 0.0f;
   CUTE_UNROLL
   for (int i = 0; i < kColsPerLane; ++i) {
-    const float f = static_cast<float>(x[i]);
+    const float f = to_float(x[i]);
     s = sycl::fma(f, f, s);
   }
   return s;
@@ -385,15 +388,15 @@ CUTE_DEVICE void verify_kernel(Params const &p) {
           t_k[t][i] = p.k[qk + i];
         }
       }
-      l_v[t] = static_cast<float>(
+      l_v[t] = to_float(
           p.v[(static_cast<int64_t>(bos + t) * HV + vh) * V + my_row]);
     }
   }
   float l_a = 0.0f, l_b = 0.0f;
   if (lane < len) {
     const int64_t gi = static_cast<int64_t>(bos + lane) * HV + vh;
-    l_a = static_cast<float>(p.a[gi]);
-    l_b = static_cast<float>(p.b[gi]);
+    l_a = to_float(p.a[gi]);
+    l_b = to_float(p.b[gi]);
   }
 
   auto bcast = [&](float x, int src) {
@@ -475,7 +478,7 @@ CUTE_DEVICE void verify_kernel(Params const &p) {
   auto scaled = [&](bf16 const(&x)[KB], float rn, float(&dst)[KB]) {
     CUTE_UNROLL
     for (int i = 0; i < KB; ++i)
-      dst[i] = static_cast<float>(x[i]) * rn;
+      dst[i] = to_float(x[i]) * rn;
   };
 
   // ---- replay the accepted tail of the previous verify ----
@@ -764,15 +767,15 @@ CUTE_DEVICE void verify_rows_kernel(Params const &p) {
       }
       CUTE_UNROLL
       for (int h = 0; h < RPL; ++h)
-        l_v[t][h] = static_cast<float>(
+        l_v[t][h] = to_float(
             p.v[(static_cast<int64_t>(bos + t) * HV + vh) * V + my_row(h)]);
     }
   }
   float l_a = 0.0f, l_b = 0.0f;
   if (lane < len) {
     const int64_t gi = static_cast<int64_t>(bos + lane) * HV + vh;
-    l_a = static_cast<float>(p.a[gi]);
-    l_b = static_cast<float>(p.b[gi]);
+    l_a = to_float(p.a[gi]);
+    l_b = to_float(p.b[gi]);
   }
   auto bcast = [&](float x, int src) {
     return sycl::select_from_group(sg, x, src);
@@ -813,8 +816,8 @@ CUTE_DEVICE void verify_rows_kernel(Params const &p) {
     const float krn = inv_norm(t), qrn = inv_norm(MT + t);
     CUTE_UNROLL
     for (int i = 0; i < KB; ++i) {
-      kd[t][i] = static_cast<float>(t_k[t][i]) * krn;
-      qd[t][i] = static_cast<float>(t_q[t][i]) * qrn;
+      kd[t][i] = to_float(t_k[t][i]) * krn;
+      qd[t][i] = to_float(t_q[t][i]) * qrn;
     }
     alpha[t] = bcast(l_alpha, t);
     beta[t] = bcast(l_beta, t);
@@ -824,7 +827,7 @@ CUTE_DEVICE void verify_rows_kernel(Params const &p) {
     const float rn = inv_norm(2 * MT + e);
     CUTE_UNROLL
     for (int i = 0; i < KB; ++i)
-      kr[e][i] = static_cast<float>(r_k[e][i]) * rn;
+      kr[e][i] = to_float(r_k[e][i]) * rn;
     ralpha[e] = bcast(l_ralpha, e);
   }
   /* Branch-free rows: a token past len decays by 1 and adds nothing (beta 0),

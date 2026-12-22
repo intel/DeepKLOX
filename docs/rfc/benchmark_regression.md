@@ -1,4 +1,4 @@
-# RFC: Benchmark regression harness for CRI
+# RFC: Benchmark regression harness for Intel GPU D-Series (formerly Crescent Island)
 
 Status: draft
 
@@ -11,7 +11,7 @@ different tables and none can be compared automatically.
 
 ## Goals
 
-1. One command A/B-tests a PR against its base on **any CRI card** and reports
+1. One command A/B-tests a PR against its base on **any Intel GPU D-Series card** and reports
    a signed delta per case.
 2. Every kernel group in `setup.py` has at least one benchmark entry.
 3. The same command later runs from GitHub Actions (out of scope here).

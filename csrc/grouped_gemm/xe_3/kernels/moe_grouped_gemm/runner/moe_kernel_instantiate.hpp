@@ -25,8 +25,8 @@ namespace deepklox::moe {
 using namespace cute;
 
 // D store policy for a Config's tiles. Opt in with `using DeferStore = ...`; default is
-// MoeDeferStoreOff. The mxfp8 launches pick a policy by shape on device variant 1 in the large memory
-// configuration (want_mxfp8_store) and keep policy 0 elsewhere.
+// MoeDeferStoreOff. The mxfp8 launches pick a policy by shape on SKU1 in the large memory configuration
+// (mxfp8_store) and keep policy 0 elsewhere.
 //   DeferLarge:  the full-M tile parks its fp32 accumulator for the next tile to store.
 //   InPlace:     non-deferring tiles write bf16 in place on their last K-tile.
 //   ScalesAhead: tiles prefetch their MX block scales one K-tile ahead.
@@ -76,6 +76,12 @@ using SG_4x8 = Layout<Shape<_4, _8, _1>, Stride<_8, _1, _0>>;
 // for a TENSOR-scaled dtype (kScaleAlign, collective/moe_dtype_mma.hpp).
 using SG_8x4 = Layout<Shape<_8, _4, _1>, Stride<_4, _1, _0>>;
 using SG_1x32 = Layout<Shape<_1, cute::Int<32>, _1>, Stride<cute::Int<32>, _1, _0>>;
+// 16 subgroups: the half-width flavors (HalfWidthConfig), two workgroups a core.
+using SG_4x4 = Layout<Shape<_4, _4, _1>, Stride<_4, _1, _0>>;
+// 16 subgroups, 48 columns each on a 384-wide tile: the tensor-scaled whole-N flavor (SG_N <= kScaleAlign).
+using SG_2x8 = Layout<Shape<_2, _8, _1>, Stride<_8, _1, _0>>;
+using SG_2x16 = Layout<Shape<_2, cute::Int<16>, _1>, Stride<cute::Int<16>, _1, _0>>;
+using SG_1x16 = Layout<Shape<_1, cute::Int<16>, _1>, Stride<cute::Int<16>, _1, _0>>;
 
 // Named MoeTile_<M>_<N>_<K> tile shapes. The config below picks all six greedy
 // buckets (large/small + the four tiny_expert buckets) from these.
@@ -84,12 +90,14 @@ using MoeTile_192_512_32  = Shape<cute::Int<192>, _512, _32>;
 using MoeTile_128_512_32  = Shape<cute::Int<128>, _512, _32>;
 using MoeTile_64_512_32   = Shape<cute::Int<64>, _512, _32>;
 using MoeTile_32_512_32   = Shape<cute::Int<32>, _512, _32>;
+using MoeTile_16_512_32   = Shape<cute::Int<16>, _512, _32>;
 using MoeTile_8_512_32    = Shape<cute::Int<8>, _512, _32>;
 using MoeTile_256_512_64  = Shape<_256, _512, _64>;
 using MoeTile_192_512_64  = Shape<cute::Int<192>, _512, _64>;
 using MoeTile_128_512_64  = Shape<cute::Int<128>, _512, _64>;
 using MoeTile_64_512_64   = Shape<cute::Int<64>, _512, _64>;
 using MoeTile_32_512_64   = Shape<cute::Int<32>, _512, _64>;
+using MoeTile_16_512_64   = Shape<cute::Int<16>, _512, _64>;
 using MoeTile_8_512_64    = Shape<cute::Int<8>, _512, _64>;
 using MoeTile_256_512_128 = Shape<_256, _512, _128>;
 using MoeTile_192_512_128 = Shape<cute::Int<192>, _512, _128>;
@@ -171,6 +179,12 @@ using MoeTile_192_256_64  = Shape<cute::Int<192>, cute::Int<256>, _64>;
 using MoeTile_320_256_128 = Shape<cute::Int<320>, cute::Int<256>, _128>;
 using MoeTile_256_256_128 = Shape<_256,            cute::Int<256>, _128>;
 using MoeTile_192_256_128 = Shape<cute::Int<192>, cute::Int<256>, _128>;
+using MoeTile_256_128_128 = Shape<_256,            cute::Int<128>, _128>;
+using MoeTile_192_128_128 = Shape<cute::Int<192>, cute::Int<128>, _128>;
+using MoeTile_128_128_128 = Shape<cute::Int<128>, cute::Int<128>, _128>;
+using MoeTile_64_128_128  = Shape<cute::Int<64>,  cute::Int<128>, _128>;
+using MoeTile_32_128_128  = Shape<cute::Int<32>,  cute::Int<128>, _128>;
+using MoeTile_8_128_128   = Shape<cute::Int<8>,   cute::Int<128>, _128>;
 
 // TINY-expert tiles, M-ladder {128,64,32,8}, SG_4x8. BLK_N is per-dtype: bf16, mxfp8, mxfp4
 // base and fp8-tensor tile tiny at BLK_N=256 (per-SG N = 32); mxfp4 BigK and fp8-block tile
@@ -180,11 +194,15 @@ using MoeTile_128_256_32  = Shape<cute::Int<128>, cute::Int<256>, _32>;
 using MoeTile_64_256_32   = Shape<cute::Int<64>,  cute::Int<256>, _32>;
 using MoeTile_32_256_32   = Shape<cute::Int<32>,  cute::Int<256>, _32>;
 using MoeTile_8_256_32    = Shape<cute::Int<8>,   cute::Int<256>, _32>;
+using MoeTile_16_256_32   = Shape<cute::Int<16>,  cute::Int<256>, _32>;
 using MoeTile_128_256_64  = Shape<cute::Int<128>, cute::Int<256>, _64>;
 using MoeTile_96_256_64   = Shape<cute::Int<96>,  cute::Int<256>, _64>;
+using MoeTile_96_384_32   = Shape<cute::Int<96>,  cute::Int<384>, _32>;
+using MoeTile_96_384_64   = Shape<cute::Int<96>,  cute::Int<384>, _64>;
 using MoeTile_64_256_64   = Shape<cute::Int<64>,  cute::Int<256>, _64>;
 using MoeTile_32_256_64   = Shape<cute::Int<32>,  cute::Int<256>, _64>;
 using MoeTile_8_256_64    = Shape<cute::Int<8>,   cute::Int<256>, _64>;
+using MoeTile_16_256_64   = Shape<cute::Int<16>,  cute::Int<256>, _64>;
 using MoeTile_128_256_128 = Shape<cute::Int<128>, cute::Int<256>, _128>;
 using MoeTile_96_256_128  = Shape<cute::Int<96>,  cute::Int<256>, _128>;
 using MoeTile_64_256_128  = Shape<cute::Int<64>,  cute::Int<256>, _128>;
@@ -269,6 +287,8 @@ struct Bf16GreedyConfig {
   static constexpr ScaleKind scale_kind = ScaleKind::Plain;
   static constexpr bool no_mid = false;                     // NarrowNConfig: no Mid kind at all
   static constexpr bool small_k = false;                    // SmallKConfig: the small-K flavor
+  static constexpr bool half_width = false;                 // HalfWidthConfig: two workgroups a core
+  static constexpr bool whole_n = false;                    // WholeNConfig: one 384-wide N tile
 };
 
 template <class TElement, class TScale, int GroupK, int GroupN,
@@ -309,6 +329,8 @@ struct LowpGreedyConfig {
   static constexpr ScaleKind scale_kind = Kind;
   static constexpr bool no_mid = false;                     // NarrowNConfig: no Mid kind at all
   static constexpr bool small_k = false;                    // SmallKConfig: the small-K flavor
+  static constexpr bool half_width = false;                 // HalfWidthConfig: two workgroups a core
+  static constexpr bool whole_n = false;                    // WholeNConfig: one 384-wide N tile
   using DeferStore = LowpDeferStore<Kind, TScale>;
 };
 
@@ -401,13 +423,23 @@ struct GreedyWithSmallMemoryLadder : Base {
   using SmallMemoryLadder = Ladder<Base>;
 };
 
+// The tiny-expert buckets' subgroup layouts: TinySG on the smallest bucket, TallSG on the others.
+template <class Base, class TinySG, class TallSG>
+struct TinyBucketSG : Base {
+  using TinyExpertHugeSGLayout   = TallSG;
+  using TinyExpertLargeSGLayout  = TallSG;
+  using TinyExpertMediumSGLayout = TallSG;
+  using TinyExpertSmallSGLayout  = TallSG;
+  using TinyExpertTinySGLayout   = TinySG;
+};
+
 // ONE greedy config per dtype (uniform-M vs dynamic-M is a runtime kernel arg). mxfp4
 // keeps two configs differing by tiny-expert TILE (base + BigK), not by M-mode. Tile args
 // in order: large_bucket, medium_bucket, small_bucket, SG, the four tiny_expert buckets
 // (large..tiny), TINY_SG, then the 3 MID buckets (large/medium/small M) at this dtype's K.
-using Bf16Greedy      = Bf16GreedyConfig<MoeTile_256_512_32, MoeTile_192_512_32, MoeTile_192_512_32, SG_4x8, MoeTile_128_256_32, MoeTile_64_256_32, MoeTile_32_256_32, MoeTile_8_256_32, SG_4x8, MoeTile_320_256_32, MoeTile_256_256_32, MoeTile_192_256_32>;
-using MxFp8Greedy = GreedyWithSmallMemoryLadder<LowpGreedyConfig<cutlass::float_e4m3_t, cutlass::float_ue8m0_t, 32, 1, ScaleKind::Block, MoeTile_256_512_64, MoeTile_192_512_64, MoeTile_192_512_64, SG_4x8, MoeTile_128_256_64, MoeTile_64_256_64, MoeTile_32_256_64, MoeTile_8_256_64, SG_4x8, MoeTile_320_256_64, MoeTile_256_256_64, MoeTile_192_256_64>, MxFp8SmallMemoryLadder>;
-using MxFp4Greedy = GreedyWithSmallMemoryLadder<MxFp4GreedyConfig<cutlass::float_e2m1_t, cutlass::float_ue8m0_t, 32, 1, ScaleKind::Block, MoeTile_256_512_128, MoeTile_192_512_128, MoeTile_192_512_128, SG_4x8, MoeTile_128_256_128, MoeTile_64_256_128, MoeTile_32_256_128, MoeTile_8_256_128, SG_4x8, MoeTile_320_256_128, MoeTile_256_256_128, MoeTile_192_256_128>, MxFp4SmallMemoryLadder>;
+using Bf16Greedy      = TinyBucketSG<Bf16GreedyConfig<MoeTile_256_512_32, MoeTile_192_512_32, MoeTile_192_512_32, SG_4x8, MoeTile_128_512_32, MoeTile_64_512_32, MoeTile_32_512_32, MoeTile_16_512_32, SG_4x8, MoeTile_320_256_32, MoeTile_256_256_32, MoeTile_192_256_32>, SG_2x16, SG_4x8>;
+using MxFp8Greedy = GreedyWithSmallMemoryLadder<TinyBucketSG<LowpGreedyConfig<cutlass::float_e4m3_t, cutlass::float_ue8m0_t, 32, 1, ScaleKind::Block, MoeTile_256_512_64, MoeTile_192_512_64, MoeTile_192_512_64, SG_4x8, MoeTile_128_256_64, MoeTile_64_256_64, MoeTile_32_256_64, MoeTile_16_256_64, SG_4x8, MoeTile_320_256_64, MoeTile_256_256_64, MoeTile_192_256_64>, SG_2x16, SG_4x8>, MxFp8SmallMemoryLadder>;
+using MxFp4Greedy = MxFp4GreedyConfig<cutlass::float_e2m1_t, cutlass::float_ue8m0_t, 32, 1, ScaleKind::Block, MoeTile_256_512_128, MoeTile_192_512_128, MoeTile_192_512_128, SG_4x8, MoeTile_128_512_128, MoeTile_64_512_128, MoeTile_32_512_128, MoeTile_8_512_128, SG_1x32, MoeTile_320_256_128, MoeTile_256_256_128, MoeTile_192_256_128>;
 // mxfp4 BigK variant: identical to MxFp4Greedy except the tiny-expert tiles use the
 // wider-K MoeTile_*_512_256 shapes. Host selects this for mxfp4 at large K (K>1536);
 // base above for small K. Mid tiles are the same as base (mid isn't tiny).
@@ -419,11 +451,11 @@ using MxFp4MxFp8Greedy = W4A8GreedyConfig<cutlass::float_e4m3_t, cutlass::float_
 // group_n 1 and one K group (kInt4Int8ScaleGroupK covers every K). Both scales are constant
 // along K, so the kernel applies them once to the finished int32 accumulator (int8 DPAS).
 using Int4Int8Greedy = W4A8GreedyConfig<int8_t, cutlass::int4b_t, float, kInt4Int8ScaleGroupK, 1, ScaleKind::BlockFp8, MoeTile_256_512_64, MoeTile_192_512_64, MoeTile_192_512_64, SG_4x8, MoeTile_128_512_64, MoeTile_64_512_64, MoeTile_32_512_64, MoeTile_8_512_64, SG_4x8, MoeTile_320_256_64, MoeTile_256_256_64, MoeTile_192_256_64>;
-// FP8 with one scale per operand tensor. TScale E8M0: A per row and B per expert through the
-// BDPAS. TScale float: fp32 A scalar times fp32 per-expert B scale, plain DPAS (TensorFp32Mma).
+using Fp8TensorGreedy = TinyBucketSG<LowpGreedyConfig<cutlass::float_e4m3_t, cutlass::float_ue8m0_t, 0, 0, ScaleKind::Tensor, MoeTile_256_512_64, MoeTile_192_512_64, MoeTile_192_512_64, SG_4x8, MoeTile_128_512_64, MoeTile_64_512_64, MoeTile_32_512_64, MoeTile_16_512_64, SG_4x8, MoeTile_320_256_64, MoeTile_256_256_64, MoeTile_192_256_64>, SG_1x32, SG_1x32>;
+// fp32 tensor scales: one fp32 A scalar times an fp32 B scale per expert, plain DPAS
+// (TensorFp32Mma).
 template <class TScale = cutlass::float_ue8m0_t>
 using Fp8TensorGreedyT = LowpGreedyConfig<cutlass::float_e4m3_t, TScale, 0, 0, ScaleKind::Tensor, MoeTile_256_512_64, MoeTile_192_512_64, MoeTile_192_512_64, SG_4x8, MoeTile_128_256_64, MoeTile_64_256_64, MoeTile_32_256_64, MoeTile_8_256_64, SG_4x8, MoeTile_320_256_64, MoeTile_256_256_64, MoeTile_192_256_64>;
-using Fp8TensorGreedy = Fp8TensorGreedyT<>;
 using Fp8TensorFp32Greedy = Fp8TensorGreedyT<float>;
 // FP8 with BLOCK scales on a [kFp8BlockScaleN x kFp8BlockScaleK] grid (DeepSeek-style `weight_block_size: [128, 128]`).
 // ElementScale is FLOAT, the standard CUTLASS blockwise convention; the scale is applied
@@ -437,7 +469,7 @@ using Fp8TensorFp32Greedy = Fp8TensorGreedyT<float>;
 // The halving comes out of BLK_M, not BLK_N; GreedyGrid sizes each kind's own N-tile grid
 // independently (collective/greedy_tile_rules.hpp).
 template <class TScale = float, int GroupK = kFp8BlockScaleK, int GroupN = kFp8BlockScaleN>
-using Fp8BlockGreedyT = LowpGreedyConfig<cutlass::float_e4m3_t, TScale, GroupK, GroupN, ScaleKind::BlockFp8, MoeTile_128_512_64, MoeTile_64_512_64, MoeTile_32_512_64, SG_4x8, MoeTile_128_512_64, MoeTile_64_512_64, MoeTile_32_512_64, MoeTile_8_512_64, SG_4x8, MoeTile_256_256_64, MoeTile_192_256_64, MoeTile_192_256_64>;
+using Fp8BlockGreedyT = TinyBucketSG<LowpGreedyConfig<cutlass::float_e4m3_t, TScale, GroupK, GroupN, ScaleKind::BlockFp8, MoeTile_128_512_64, MoeTile_64_512_64, MoeTile_32_512_64, SG_4x8, MoeTile_128_512_64, MoeTile_64_512_64, MoeTile_32_512_64, MoeTile_8_512_64, SG_4x8, MoeTile_256_256_64, MoeTile_192_256_64, MoeTile_192_256_64>, SG_1x32, SG_2x16>;
 
 // The single compiled fp8_block device config: FP32 scale on the square 128x128 grid
 // (Fp8BlockGreedyT<float, 128, 128>). Its host twin Fp8BlockE4m3Config (moe_setup_inputs.hpp)
@@ -448,18 +480,23 @@ using Fp8BlockGreedy = Fp8BlockGreedyT<float>;
 // Mid-384 variants: identical to the base configs except the mid-expert buckets tile the
 // wider BLK_N=384. The host selects these for GEMM-N that divides evenly by 384
 // (N∈{1536,3072}); the base (mid BLK_N=256) serves every other N.
-using Bf16Greedy384      = Bf16GreedyConfig<MoeTile_256_512_32, MoeTile_192_512_32, MoeTile_192_512_32, SG_4x8, MoeTile_128_256_32, MoeTile_64_256_32, MoeTile_32_256_32, MoeTile_8_256_32, SG_4x8, MoeTile_320_384_32, MoeTile_256_384_32, MoeTile_192_384_32>;
-using MxFp8Greedy384 = GreedyWithSmallMemoryLadder<LowpGreedyConfig<cutlass::float_e4m3_t, cutlass::float_ue8m0_t, 32, 1, ScaleKind::Block, MoeTile_256_512_64, MoeTile_192_512_64, MoeTile_192_512_64, SG_4x8, MoeTile_128_256_64, MoeTile_64_256_64, MoeTile_32_256_64, MoeTile_8_256_64, SG_4x8, MoeTile_320_384_64, MoeTile_256_384_64, MoeTile_192_384_64>, MxFp8SmallMemoryLadder>;
-using MxFp4Greedy384 = GreedyWithSmallMemoryLadder<MxFp4GreedyConfig<cutlass::float_e2m1_t, cutlass::float_ue8m0_t, 32, 1, ScaleKind::Block, MoeTile_256_512_128, MoeTile_192_512_128, MoeTile_192_512_128, SG_4x8, MoeTile_128_256_128, MoeTile_64_256_128, MoeTile_32_256_128, MoeTile_8_256_128, SG_4x8, MoeTile_320_384_128, MoeTile_256_384_128, MoeTile_192_384_128>, MxFp4SmallMemoryLadder>;
+using Bf16Greedy384      = TinyBucketSG<Bf16GreedyConfig<MoeTile_256_512_32, MoeTile_192_512_32, MoeTile_192_512_32, SG_4x8, MoeTile_128_512_32, MoeTile_64_512_32, MoeTile_32_512_32, MoeTile_16_512_32, SG_4x8, MoeTile_320_384_32, MoeTile_256_384_32, MoeTile_192_384_32>, SG_2x16, SG_4x8>;
+using MxFp8Greedy384 = GreedyWithSmallMemoryLadder<TinyBucketSG<LowpGreedyConfig<cutlass::float_e4m3_t, cutlass::float_ue8m0_t, 32, 1, ScaleKind::Block, MoeTile_256_512_64, MoeTile_192_512_64, MoeTile_192_512_64, SG_4x8, MoeTile_128_256_64, MoeTile_64_256_64, MoeTile_32_256_64, MoeTile_16_256_64, SG_4x8, MoeTile_320_384_64, MoeTile_256_384_64, MoeTile_192_384_64>, SG_2x16, SG_4x8>, MxFp8SmallMemoryLadder>;
+using MxFp4Greedy384 = MxFp4GreedyConfig<cutlass::float_e2m1_t, cutlass::float_ue8m0_t, 32, 1, ScaleKind::Block, MoeTile_256_512_128, MoeTile_192_512_128, MoeTile_192_512_128, SG_4x8, MoeTile_128_512_128, MoeTile_64_512_128, MoeTile_32_512_128, MoeTile_8_512_128, SG_1x32, MoeTile_320_384_128, MoeTile_256_384_128, MoeTile_192_384_128>;
 using MxFp4GreedyBigK384 = MxFp4GreedyConfig<cutlass::float_e2m1_t, cutlass::float_ue8m0_t, 32, 1, ScaleKind::Block, MoeTile_256_512_128, MoeTile_192_512_128, MoeTile_192_512_128, SG_4x8, MoeTile_128_512_256, MoeTile_64_512_256, MoeTile_32_512_256, MoeTile_8_512_256, SG_4x8, MoeTile_320_384_128, MoeTile_256_384_128, MoeTile_192_384_128>;
+using Fp8TensorGreedy384 = TinyBucketSG<LowpGreedyConfig<cutlass::float_e4m3_t, cutlass::float_ue8m0_t, 0, 0, ScaleKind::Tensor, MoeTile_256_512_64, MoeTile_192_512_64, MoeTile_192_512_64, SG_4x8, MoeTile_128_512_64, MoeTile_64_512_64, MoeTile_32_512_64, MoeTile_16_512_64, SG_4x8, MoeTile_320_384_64, MoeTile_256_384_64, MoeTile_192_384_64>, SG_2x16, SG_4x8>;
 template <class TScale = cutlass::float_ue8m0_t>
 using Fp8TensorGreedy384T = LowpGreedyConfig<cutlass::float_e4m3_t, TScale, 0, 0, ScaleKind::Tensor, MoeTile_256_512_64, MoeTile_192_512_64, MoeTile_192_512_64, SG_4x8, MoeTile_128_256_64, MoeTile_64_256_64, MoeTile_32_256_64, MoeTile_8_256_64, SG_4x8, MoeTile_320_384_64, MoeTile_256_384_64, MoeTile_192_384_64>;
-using Fp8TensorGreedy384 = Fp8TensorGreedy384T<>;
 
 // Greedy config aliases. Per dtype the base family tiles mid at BLK_N=256; a Mid384
 // sibling tiles mid at BLK_N=384 (host selects it for N∈{1536,3072}). TINY + NORMAL
 // always tile at the family width; only the mid-expert BLK_N differs. fp8_block has no
 // Mid384 sibling and registers Fp8BlockGreedy directly, so there is no _N512 alias.
+// The gate/up kernels keep the 4x8 tiny tiles: gate/up needs SG_N % 32 == 0 in every bucket.
+using Bf16GreedyGateUp_N512 = Bf16GreedyConfig<MoeTile_256_512_32, MoeTile_192_512_32, MoeTile_192_512_32, SG_4x8, MoeTile_128_256_32, MoeTile_64_256_32, MoeTile_32_256_32, MoeTile_8_256_32, SG_4x8, MoeTile_320_256_32, MoeTile_256_256_32, MoeTile_192_256_32>;
+using MxFp8GreedyGateUp_N512 = GreedyWithSmallMemoryLadder<LowpGreedyConfig<cutlass::float_e4m3_t, cutlass::float_ue8m0_t, 32, 1, ScaleKind::Block, MoeTile_256_512_64, MoeTile_192_512_64, MoeTile_192_512_64, SG_4x8, MoeTile_128_256_64, MoeTile_64_256_64, MoeTile_32_256_64, MoeTile_8_256_64, SG_4x8, MoeTile_320_256_64, MoeTile_256_256_64, MoeTile_192_256_64>, MxFp8SmallMemoryLadder>;
+using MxFp4GreedyGateUp_N512 = GreedyWithSmallMemoryLadder<MxFp4GreedyConfig<cutlass::float_e2m1_t, cutlass::float_ue8m0_t, 32, 1, ScaleKind::Block, MoeTile_256_512_128, MoeTile_192_512_128, MoeTile_192_512_128, SG_4x8, MoeTile_128_256_128, MoeTile_64_256_128, MoeTile_32_256_128, MoeTile_8_256_128, SG_4x8, MoeTile_320_256_128, MoeTile_256_256_128, MoeTile_192_256_128>, MxFp4SmallMemoryLadder>;
+using Fp8TensorGreedyGateUp_N512 = LowpGreedyConfig<cutlass::float_e4m3_t, cutlass::float_ue8m0_t, 0, 0, ScaleKind::Tensor, MoeTile_256_512_64, MoeTile_192_512_64, MoeTile_192_512_64, SG_4x8, MoeTile_128_256_64, MoeTile_64_256_64, MoeTile_32_256_64, MoeTile_8_256_64, SG_4x8, MoeTile_320_256_64, MoeTile_256_256_64, MoeTile_192_256_64>;
 using Bf16Greedy_N512       = Bf16Greedy;
 using MxFp8Greedy_N512      = MxFp8Greedy;
 using MxFp4Greedy_N512      = MxFp4Greedy;
@@ -554,11 +591,12 @@ using MxFp4Greedy_Narrow320 = NarrowNConfig<MxFp4GreedyConfig<
     MoeTile_256_320_128, MoeTile_192_320_128, MoeTile_32_320_128>, 320>;
 
 // fp8 block: 256 only. BLK_N=384 / SG_N 8 = 48 does not divide the 128-wide block scale.
-using Fp8BlockGreedy_Narrow256 = NarrowNConfig<LowpGreedyConfig<
+// The 256-wide flavor: Normal tiles 256 wide; Tiny and Mid tiles are the family's.
+using Fp8BlockGreedy_Narrow256 = TinyBucketSG<LowpGreedyConfig<
     cutlass::float_e4m3_t, float, kFp8BlockScaleK, kFp8BlockScaleN, ScaleKind::BlockFp8,
     MoeTile_256_256_64, MoeTile_192_256_64, MoeTile_32_256_64, SG_4x8,
-    MoeTile_128_256_64, MoeTile_64_256_64, MoeTile_32_256_64, MoeTile_8_256_64, SG_4x8,
-    MoeTile_256_256_64, MoeTile_192_256_64, MoeTile_32_256_64>, 256>;
+    MoeTile_128_512_64, MoeTile_64_512_64, MoeTile_32_512_64, MoeTile_8_512_64, SG_4x8,
+    MoeTile_256_256_64, MoeTile_192_256_64, MoeTile_192_256_64>, SG_1x32, SG_2x16>;
 
 // SMALL-K flavors (want_small_k in moe_kernel_flavor_select.hpp): at small K a family's K
 // loop is only a few BLK_K trips, so smaller MxN tiles at twice the family's BLK_K (mxfp8
@@ -581,6 +619,64 @@ using MxFp4Greedy_SmallK = SmallKConfig<MxFp4GreedyConfig<
     MoeTile_128_256_256, MoeTile_64_256_256, MoeTile_32_256_256, SG_4x8,
     MoeTile_128_256_256, MoeTile_64_256_256, MoeTile_32_256_256, MoeTile_8_256_256, SG_4x8,
     MoeTile_128_256_256, MoeTile_64_256_256, MoeTile_32_256_256>>;
+
+// HALF-WIDTH flavors (want_half_width in moe_kernel_flavor_select.hpp): every bucket 256 wide on
+// 16 subgroups (the per-subgroup tile of the 512-wide family), two workgroups a core. No Mid kind;
+// picked like a narrow-N flavor, only when the uniform M runs Normal or under dynamic M.
+template <class Base>
+struct HalfWidthConfig : Base {
+  static constexpr bool no_mid = true;
+  static constexpr bool half_width = true;
+};
+
+using Bf16Greedy_Half = HalfWidthConfig<Bf16GreedyConfig<
+    MoeTile_256_256_32, MoeTile_192_256_32, MoeTile_32_256_32, SG_4x4,
+    MoeTile_128_256_32, MoeTile_64_256_32, MoeTile_32_256_32, MoeTile_8_256_32, SG_4x4,
+    MoeTile_256_256_32, MoeTile_192_256_32, MoeTile_32_256_32>>;
+using MxFp8Greedy_Half = HalfWidthConfig<LowpGreedyConfig<
+    cutlass::float_e4m3_t, cutlass::float_ue8m0_t, 32, 1, ScaleKind::Block,
+    MoeTile_256_256_64, MoeTile_192_256_64, MoeTile_32_256_64, SG_4x4,
+    MoeTile_128_256_64, MoeTile_64_256_64, MoeTile_32_256_64, MoeTile_8_256_64, SG_1x16,
+    MoeTile_256_256_64, MoeTile_192_256_64, MoeTile_32_256_64>>;
+using MxFp4Greedy_Half = HalfWidthConfig<MxFp4GreedyConfig<
+    cutlass::float_e2m1_t, cutlass::float_ue8m0_t, 32, 1, ScaleKind::Block,
+    MoeTile_256_256_128, MoeTile_192_256_128, MoeTile_32_256_128, SG_4x4,
+    MoeTile_128_256_128, MoeTile_64_256_128, MoeTile_32_256_128, MoeTile_8_256_128, SG_1x16,
+    MoeTile_256_256_128, MoeTile_192_256_128, MoeTile_32_256_128>>;
+// mxfp4 half-width at 128 wide, picked by want_half_width_128.
+using MxFp4Greedy_Half128 = HalfWidthConfig<MxFp4GreedyConfig<
+    cutlass::float_e2m1_t, cutlass::float_ue8m0_t, 32, 1, ScaleKind::Block,
+    MoeTile_256_128_128, MoeTile_192_128_128, MoeTile_32_128_128, SG_4x4,
+    MoeTile_128_128_128, MoeTile_64_128_128, MoeTile_32_128_128, MoeTile_8_128_128, SG_4x4,
+    MoeTile_256_128_128, MoeTile_192_128_128, MoeTile_32_128_128>>;
+using Fp8TensorGreedy_Half = HalfWidthConfig<LowpGreedyConfig<
+    cutlass::float_e4m3_t, cutlass::float_ue8m0_t, 0, 0, ScaleKind::Tensor,
+    MoeTile_256_256_64, MoeTile_192_256_64, MoeTile_32_256_64, SG_4x4,
+    MoeTile_128_256_64, MoeTile_64_256_64, MoeTile_32_256_64, MoeTile_8_256_64, SG_4x4,
+    MoeTile_256_256_64, MoeTile_192_256_64, MoeTile_32_256_64>>;
+
+// WHOLE-N flavors (want_whole_n in moe_kernel_flavor_select.hpp): N in (320, 384] as one 384-wide
+// N tile, rows in tiles of at most 128 on 16 subgroups, two workgroups a core. No Mid kind.
+template <class Base>
+struct WholeNConfig : Base {
+  static constexpr bool no_mid = true;
+  static constexpr bool whole_n = true;
+};
+
+using Bf16Greedy_Whole384 = WholeNConfig<Bf16GreedyConfig<
+    MoeTile_128_384_32, MoeTile_96_384_32, MoeTile_32_384_32, SG_4x4,
+    MoeTile_128_384_32, MoeTile_64_384_32, MoeTile_32_384_32, MoeTile_8_384_32, SG_4x4,
+    MoeTile_128_384_32, MoeTile_96_384_32, MoeTile_32_384_32>>;
+using MxFp8Greedy_Whole384 = WholeNConfig<LowpGreedyConfig<
+    cutlass::float_e4m3_t, cutlass::float_ue8m0_t, 32, 1, ScaleKind::Block,
+    MoeTile_128_384_64, MoeTile_96_384_64, MoeTile_32_384_64, SG_4x4,
+    MoeTile_128_384_64, MoeTile_64_384_64, MoeTile_32_384_64, MoeTile_8_384_64, SG_4x4,
+    MoeTile_128_384_64, MoeTile_96_384_64, MoeTile_32_384_64>>;
+using Fp8TensorGreedy_Whole384 = WholeNConfig<LowpGreedyConfig<
+    cutlass::float_e4m3_t, cutlass::float_ue8m0_t, 0, 0, ScaleKind::Tensor,
+    MoeTile_128_384_64, MoeTile_96_384_64, MoeTile_32_384_64, SG_2x8,
+    MoeTile_128_384_64, MoeTile_64_384_64, MoeTile_32_384_64, MoeTile_8_384_64, SG_2x8,
+    MoeTile_128_384_64, MoeTile_96_384_64, MoeTile_32_384_64>>;
 
 // Cross-side agreement: the host packs the scale surface and the device kernel reads it,
 // so a mismatch in scale dtype or group extents is silently wrong. GroupK/GroupN are
@@ -680,9 +776,9 @@ using GreedyGridFor = deepklox::moe::kernel::GreedyGrid<KKind, Config::no_mid,
 // (moe_launch.hpp) instantiates every kernel CONFIG can pick, and the flavor registry
 // (moe_kernel_flavor_select.hpp) records its geometry (normal large bucket blk_m/n/k,
 // small bucket M, mid BLK_N). IS_BIGK flags the mxfp4 BigK flavor (want_mxfp4_bigk picks it).
-// Registers PREPARE (a prepare_kernel instantiation of CONFIG) for DTYPE under NAME; VAR is the
-// TU-unique static it runs from.
-#define CUTLASS_MOE_REGISTER_FLAVOR_PREPARE(DTYPE, NAME, VAR, CONFIG, IS_BIGK, PREPARE)        \
+// Registers PREPARE (a prepare_kernel instantiation of CONFIG) and SELECT (its
+// select_compiled_kernel) for DTYPE under NAME; VAR is the TU-unique static it runs from.
+#define CUTLASS_MOE_REGISTER_FLAVOR_PREPARE(DTYPE, NAME, VAR, CONFIG, IS_BIGK, PREPARE, SELECT) \
   static const bool VAR = (deepklox::moe::moe_register_flavor(                                 \
       #DTYPE,                                                                                  \
       deepklox::moe::FlavorGeom{                                                                \
@@ -693,15 +789,19 @@ using GreedyGridFor = deepklox::moe::kernel::GreedyGrid<KKind, Config::no_mid,
           /*sml_m=*/static_cast<int>(cute::get<0>(CONFIG::SmallBucketTile{})),                 \
           /*mid_n=*/static_cast<int>(cute::get<1>(CONFIG::MidLargeBucketTile{})),              \
           /*runs_normal_expert=*/&deepklox::moe::runs_normal_expert<CONFIG>,                    \
-          /*is_small_k=*/CONFIG::small_k},                                                     \
-      &PREPARE), true);
+          /*is_small_k=*/CONFIG::small_k,                                                      \
+          /*is_half=*/CONFIG::half_width,                                                      \
+          /*is_whole_n=*/CONFIG::whole_n},                                                     \
+      &PREPARE, &SELECT), true);
 
 #define CUTLASS_MOE_REGISTER_FLAVOR_WITH(DTYPE, NAME, CONFIG, IS_BIGK) \
-  CUTLASS_MOE_REGISTER_FLAVOR_PREPARE(DTYPE, #NAME, moe_registered_##NAME, CONFIG, IS_BIGK, deepklox::moe::prepare_kernel<CONFIG>)
+  CUTLASS_MOE_REGISTER_FLAVOR_PREPARE(DTYPE, #NAME, moe_registered_##NAME, CONFIG, IS_BIGK, deepklox::moe::prepare_kernel<CONFIG>, \
+                                      (deepklox::moe::select_compiled_kernel<CONFIG, false>))
 #define CUTLASS_MOE_REGISTER_FLAVOR(DTYPE, NAME, CONFIG) CUTLASS_MOE_REGISTER_FLAVOR_WITH(DTYPE, NAME, CONFIG, false)
 #define CUTLASS_MOE_REGISTER_FLAVOR_BIGK(DTYPE, NAME, CONFIG) CUTLASS_MOE_REGISTER_FLAVOR_WITH(DTYPE, NAME, CONFIG, true)
 // CONFIG's fused gate/up kernel (silu(gate) * up), registered for DTYPE_gate_up. Every tile
 // of CONFIG needs SG_N % 32 == 0 (MoeOutputMmaFor's static_assert).
 #define CUTLASS_MOE_REGISTER_GATE_UP_FLAVOR(DTYPE, NAME, CONFIG)                              \
   CUTLASS_MOE_REGISTER_FLAVOR_PREPARE(DTYPE##_gate_up, #NAME "_gate_up", moe_registered_gate_up_##NAME, CONFIG, false, \
-      (deepklox::moe::prepare_kernel<CONFIG, deepklox::moe::kernel::MoeSiluActivation>))
+      (deepklox::moe::prepare_kernel<CONFIG, deepklox::moe::kernel::MoeSiluActivation>),                     \
+      (deepklox::moe::select_compiled_kernel<CONFIG, true>))

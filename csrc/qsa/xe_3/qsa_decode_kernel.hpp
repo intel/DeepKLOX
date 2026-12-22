@@ -28,6 +28,7 @@
 #pragma once
 
 #include "qsa_attn_common.hpp"
+#include "qsa_mxfp4_bdpas.hpp"
 #include "cutlass/fast_math.h"
 
 namespace FLASH_NAMESPACE {
@@ -46,7 +47,9 @@ template <int HeadGroupNum, int LOCAL, bool FastDiv = false,
 class qsa_decode_kernel_t {
 public:
   static constexpr int HEADS_PER_SG =
-      HeadGroupNum == 3 ? 3 : kDecodeHeadsPerSg;
+      HeadGroupNum == 3
+          ? 3
+          : ((HeadGroupNum == 4 || HeadGroupNum == 8) ? 4 : kDecodeHeadsPerSg);
   static_assert(HeadGroupNum % HEADS_PER_SG == 0);
   using Attn = RowAttn<HEADS_PER_SG, ElementKV>;
   static constexpr int T = kTileTokens;
@@ -379,6 +382,12 @@ void run_qsa_decode(const QsaSparseAttnParams &p) {
 template <class KERNEL_TRAITS>
 void run_qsa_decode_fp8(const QsaSparseAttnParams &p) {
   qsa_attn::run_decode<KERNEL_TRAITS::HEAD_GROUP_NUM, cutlass::float_e4m3_t>(p);
+}
+
+template <class KERNEL_TRAITS>
+void run_qsa_decode_mxfp4(const QsaSparseAttnParams &p) {
+  if (qsa_mxfp4_bdpas::maybe_run_decode<KERNEL_TRAITS::HEAD_GROUP_NUM>(p)) return;
+  qsa_attn::run_decode<KERNEL_TRAITS::HEAD_GROUP_NUM, qsa_attn::Mxfp4Element>(p);
 }
 
 } // namespace FLASH_NAMESPACE

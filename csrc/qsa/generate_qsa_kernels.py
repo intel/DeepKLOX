@@ -21,7 +21,7 @@ HEAD_GROUP_NUM and is instantiated by hand in ../qsa_merge.cpp.
 from pathlib import Path
 
 HEAD_DIMS = [256]
-HEAD_GROUP_NUMS = [3, 6, 12]
+HEAD_GROUP_NUMS = [3, 4, 6, 8, 12]
 FP8_HEAD_DIMS = [64, 128, 256]
 FP8_HEAD_GROUP_NUMS = [3, 6, 12, 16]
 
@@ -49,9 +49,13 @@ template void run_qsa_prefill_bf16<QsaTraits_k{head_dim}_g{head_group}>(
     const QsaSparseAttnParams &params);
 template void run_qsa_prefill_fp8<QsaTraits_k{head_dim}_g{head_group}>(
     const QsaSparseAttnParams &params);
+template void run_qsa_prefill_mxfp4<QsaTraits_k{head_dim}_g{head_group}>(
+    const QsaSparseAttnParams &params);
 template void run_qsa_decode<QsaTraits_k{head_dim}_g{head_group}>(
     const QsaSparseAttnParams &params);
 template void run_qsa_decode_fp8<QsaTraits_k{head_dim}_g{head_group}>(
+    const QsaSparseAttnParams &params);
+template void run_qsa_decode_mxfp4<QsaTraits_k{head_dim}_g{head_group}>(
     const QsaSparseAttnParams &params);
 
 }} // namespace FLASH_NAMESPACE

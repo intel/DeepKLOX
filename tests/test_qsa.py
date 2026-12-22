@@ -830,8 +830,9 @@ def expand_selected_blocks(selected, positions, seq_lens, token_to_req, slots, r
 
 
 def prefill_block_order(selected, positions, seq_lens, token_to_req, ratio):
-    """The order the bf16 prefill kernel walks a block selection in: in a batch
-    of more rows than sequences, a row whose first block_topk entries are all
+    """The order the prefill kernels (bf16 and fp8 K/V) walk a block selection
+    in: in a batch of more rows than sequences, a row whose first block_topk
+    entries are all
     complete blocks, min(visible, seq_len // ratio) >= block_topk <= 512, walks
     them sorted ascending as unsigned (negative ids last); every other row is
     walked as given."""
@@ -912,6 +913,15 @@ def block_selection_case(
         slot_mapping=slots.to(device),
         compress_ratio=ratio,
     )
+
+
+def kv_inputs(data, kv):
+    """(inputs, fp32 reference inputs, scale kwargs) over a bf16 or fp8 cache;
+    set data.logical_indices first."""
+    if kv == "bf16":
+        return data, data, {}
+    fp8, ref, (k_scale, v_scale) = quantize_kv_fp8(data)
+    return fp8, ref, {"k_scale": k_scale, "v_scale": v_scale}
 
 
 def run_blocks_or_skip(data, blocks, **kwargs):
@@ -997,7 +1007,7 @@ def test_block_selection_matches_expanded_indices(
         monkeypatch.setenv("DEEPKLOX_QSA_DECODE", config)
     data, blocks = block_selection_case(device, ratio, block_topk)
     selected = blocks["selected_blocks"]
-    if kv == "bf16" and config == "prefill":
+    if config == "prefill":
         selected = prefill_block_order(
             selected,
             blocks["query_positions"],
@@ -1026,10 +1036,10 @@ def test_block_selection_matches_expanded_indices(
     assert actual[0].any()
 
 
-def check_blocks_match_expanded(data, blocks, ratio, sorted_walk=False):
+def check_blocks_match_expanded(data, blocks, ratio, sorted_walk=False, kv="bf16"):
     """Both entry points, ungated / fp32 gate / rounded gate, bit for bit, and
     the token-id result against the fp32 reference.  sorted_walk: the blocks
-    run on the bf16 prefill kernel, which walks them in prefill_block_order."""
+    run on a prefill kernel, which walks them in prefill_block_order."""
     selected = blocks["selected_blocks"]
     if sorted_walk:
         selected = prefill_block_order(
@@ -1047,6 +1057,7 @@ def check_blocks_match_expanded(data, blocks, ratio, sorted_walk=False):
         blocks["slot_mapping"],
         ratio,
     ).to(data.device)
+    data, ref, scales = kv_inputs(data, kv)
     gen = torch.Generator(device="cpu").manual_seed(1)
     gate = torch.randn(data.q.shape, generator=gen).to(DTYPE).to(data.device)
     for kwargs in (
@@ -1054,13 +1065,13 @@ def check_blocks_match_expanded(data, blocks, ratio, sorted_walk=False):
         {"output_gate": gate},
         {"output_gate": gate, "round_before_gate": True},
     ):
-        expected = run_or_skip(data, **kwargs)
-        actual = run_blocks_or_skip(data, blocks, **kwargs)
+        expected = run_or_skip(data, **scales, **kwargs)
+        actual = run_blocks_or_skip(data, blocks, **scales, **kwargs)
         assert torch.equal(actual.view(torch.int16), expected.view(torch.int16))
         if not kwargs:
             # Rows 9 and 10 have invalid requests; the reference never reads
             # their (empty) selection's request.
-            assert_matches(expected, data)
+            assert_matches(expected, ref)
     masked = [5, 9, 10, 21] + ([32, 33, 34, 35] if data.rows > 32 else [])
     assert (actual[masked] == 0).all()
     assert actual[0].any()
@@ -1111,11 +1122,12 @@ def test_block_selection_40_rows(
     check_blocks_match_expanded(data, blocks, 4, sorted_walk=config == "prefill")
 
 
-# With one row per sequence (decode) the bf16 prefill kernel walks the
-# selection as given: the rows share no KV, so it does not sort them.
+# With one row per sequence (decode) the prefill kernels walk the selection
+# as given: the rows share no KV, so they do not sort them.
+@pytest.mark.parametrize("kv", ["bf16", "fp8"])
 @pytest.mark.parametrize("num_heads,num_kv_heads", [(12, 1), (24, 2)])
 def test_block_selection_prefill_one_row_per_sequence_keeps_order(
-    device, monkeypatch, num_heads, num_kv_heads
+    device, monkeypatch, kv, num_heads, num_kv_heads
 ):
     monkeypatch.setenv("DEEPKLOX_QSA_DECODE", "prefill")
     ratio, block_topk, num_reqs, ctx_len = 4, 512, 24, 3000
@@ -1152,30 +1164,32 @@ def test_block_selection_prefill_one_row_per_sequence_keeps_order(
     data.logical_indices = expand_selected_blocks(
         selected, positions, seq_lens, data.token_to_req, slots, ratio
     ).to(device)
-    expected = run_or_skip(data)
-    actual = run_blocks_or_skip(data, blocks)
+    data, ref, scales = kv_inputs(data, kv)
+    expected = run_or_skip(data, **scales)
+    actual = run_blocks_or_skip(data, blocks, **scales)
     assert torch.equal(actual.view(torch.int16), expected.view(torch.int16))
-    assert_matches(expected, data)
+    assert_matches(expected, ref)
 
 
 # Below 32 (row, KV head) pairs the default dispatch also takes the prefill
 # kernel for a selection whose expanded width, block_topk * ratio + ratio - 1,
 # fits in one 16-token tile, so it walks those rows sorted too; one block more
 # takes the decode kernels, which keep the input order.
+@pytest.mark.parametrize("kv", ["bf16", "fp8"])
 @pytest.mark.parametrize("num_heads,num_kv_heads", [(12, 1), (6, 1)])
 @pytest.mark.parametrize(
     "ratio,block_topk,sorted_walk",
     [(4, 3, True), (2, 7, True), (1, 16, True), (4, 4, False), (2, 8, False), (1, 17, False)],
 )
 def test_block_selection_one_tile_small_batch(
-    device, monkeypatch, num_heads, num_kv_heads, ratio, block_topk, sorted_walk
+    device, monkeypatch, kv, num_heads, num_kv_heads, ratio, block_topk, sorted_walk
 ):
     monkeypatch.delenv("DEEPKLOX_QSA_DECODE", raising=False)
     data, blocks = block_selection_case(
         device, ratio, block_topk, num_heads=num_heads, num_kv_heads=num_kv_heads
     )
     assert data.rows * num_kv_heads < 32
-    check_blocks_match_expanded(data, blocks, ratio, sorted_walk=sorted_walk)
+    check_blocks_match_expanded(data, blocks, ratio, sorted_walk=sorted_walk, kv=kv)
 
 
 # Above 1024 rows the default dispatch takes the prefill kernel, which walks
@@ -1184,10 +1198,11 @@ def test_block_selection_one_tile_small_batch(
 # bit, whatever the input order, and block_topk above kQsaSortMaxBlocks keeps
 # the input order.  Request 0 has fewer complete groups than block_topk in its
 # first rows, which are walked as given.
+@pytest.mark.parametrize("kv", ["bf16", "fp8"])
 @pytest.mark.parametrize("num_heads,num_kv_heads", HEAD_SHAPES)
 @pytest.mark.parametrize("block_topk", [512, 520])
 def test_block_selection_prefill_walks_sorted_blocks(
-    device, num_heads, num_kv_heads, block_topk
+    device, kv, num_heads, num_kv_heads, block_topk
 ):
     query_len, ctx_len, ratio = 544, 6000, 4
     data = QsaAttnInputs(
@@ -1232,17 +1247,21 @@ def test_block_selection_prefill_walks_sorted_blocks(
         blocks["slot_mapping"],
         ratio,
     ).to(device)
+    data, ref, scales = kv_inputs(data, kv)
     gate = torch.randn(data.q.shape, generator=gen).to(DTYPE).to(device)
-    kwargs = {"output_gate": gate, "round_before_gate": True}
+    kwargs = {"output_gate": gate, "round_before_gate": True, **scales}
     expected = run_or_skip(data, **kwargs)
     actual = run_blocks_or_skip(data, blocks, **kwargs)
     assert torch.equal(actual.view(torch.int16), expected.view(torch.int16))
     if block_topk <= 512:
         presorted = run_blocks_or_skip(
-            data, dict(blocks, selected_blocks=walked.to(device)), **kwargs
+            data,
+            dict(blocks, selected_blocks=walked.to(device)),
+            blocks_ascending=True,
+            **kwargs,
         )
         assert torch.equal(actual.view(torch.int16), presorted.view(torch.int16))
-    assert_matches(run_or_skip(data), data)
+    assert_matches(run_or_skip(data, **scales), ref)
 
 
 def sorted_walk_case(
@@ -1294,7 +1313,7 @@ def sorted_walk_case(
 
 
 def walked_blocks(data, blocks):
-    """The token ids of the order the bf16 prefill kernel walks the blocks in."""
+    """The token ids of the order the prefill kernels walk the blocks in."""
     walked = prefill_block_order(
         blocks["selected_blocks"],
         blocks["query_positions"],
@@ -1324,10 +1343,11 @@ def boundary_counts(block_topk):
 # nothing to sort), rows that do not fill the last 16-row work-group, invalid
 # rows and ids of every sign.  The result equals the token-id entry point over
 # the torch-sorted selection, bit for bit, whatever the order of the selection.
+@pytest.mark.parametrize("kv", ["bf16", "fp8"])
 @pytest.mark.parametrize("num_heads,num_kv_heads", HEAD_SHAPES)
 @pytest.mark.parametrize("block_topk", [1, 2, 16, 17, 100, 512, 513])
 def test_block_selection_sorted_walk_boundaries(
-    device, monkeypatch, num_heads, num_kv_heads, block_topk
+    device, monkeypatch, kv, num_heads, num_kv_heads, block_topk
 ):
     monkeypatch.setenv("DEEPKLOX_QSA_DECODE", "prefill")
     data, blocks, invalid = sorted_walk_case(
@@ -1338,8 +1358,9 @@ def test_block_selection_sorted_walk_boundaries(
         num_kv_heads=num_kv_heads,
     )
     data.logical_indices = walked_blocks(data, blocks)
+    data, ref, scales = kv_inputs(data, kv)
     gate = torch.randn(data.q.shape, dtype=torch.float32).to(DTYPE).to(device)
-    kwargs = {"output_gate": gate, "round_before_gate": True}
+    kwargs = {"output_gate": gate, "round_before_gate": True, **scales}
     expected = run_or_skip(data, **kwargs)
     actual = run_blocks_or_skip(data, blocks, **kwargs)
     assert torch.equal(actual.view(torch.int16), expected.view(torch.int16))
@@ -1347,7 +1368,7 @@ def test_block_selection_sorted_walk_boundaries(
     assert torch.equal(actual.view(torch.int16), again.view(torch.int16))
     assert (actual[invalid] == 0).all()
     assert actual[len(blocks["selected_blocks"]) - 5].any()
-    assert_matches(run_or_skip(data), data)
+    assert_matches(run_or_skip(data, **scales), ref)
 
 
 GRAPH_HEAD_SHAPES = get_scope_params(
@@ -1568,7 +1589,7 @@ def test_prefill_causal_selection(
     assert_matches(out, ref)
 
 
-@pytest.mark.parametrize("num_heads,num_kv_heads", [(2, 1), (16, 1), (8, 1)])
+@pytest.mark.parametrize("num_heads,num_kv_heads", [(2, 1), (16, 1), (5, 1)])
 def test_rejects_unsupported_head_ratios(device, num_heads, num_kv_heads):
     require_attention(device)
     data = QsaAttnInputs(

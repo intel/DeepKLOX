@@ -58,6 +58,8 @@ namespace deepklox::gdn::single_launch {
 
 inline constexpr int kHeadKDim = 128;
 inline constexpr int kHeadVDim = 128;
+/* Tokens per chunk: each unit walks its sequence in chunks of this height. */
+inline constexpr int kChunkTokens = 64;
 /* Every global store writes whole lines of this size, so the output and the
  * states must start on one and keep their rows a whole number of them apart;
  * the inputs start on one too. */
@@ -102,16 +104,21 @@ struct PrefillArguments {
    * sequence from zeros; it may be state_out itself. Every slot of state_out
    * is written. */
   const void *state_in = nullptr;
+  /* [N]: false starts sequence s from zeros instead of its state_in slot;
+   * null: every sequence reads state_in. Not with checkpoints. */
+  const bool *has_initial_state = nullptr;
   void *state_out = nullptr;
   bool bf16_state = false;
   int64_t state_stride_0 = 0;
   void *o = nullptr; // [T, Hv, 128] bf16, contiguous
   /* State checkpoints in FlashInfer's layout, [checkpoint_rows, Hv, 128,
-   * 128] fp32 on a 64 B line: the state of sequence s after every
+   * 128] fp32 (bf16_checkpoint: bf16, with a bf16 state at a V/K ratio other
+   * than 3) on a 64 B line: the state of sequence s after every
    * checkpoint_every of its tokens, the j-th at row checkpoint_cu_starts[s] +
    * j, for rows in [0, checkpoint_rows) below checkpoint_cu_starts[s + 1].
    * checkpoint_every is a multiple of 64; 0 stores none. */
-  float *checkpoint_state = nullptr;
+  void *checkpoint_state = nullptr;
+  bool bf16_checkpoint = false;
   const int64_t *checkpoint_cu_starts = nullptr; // [N + 1]
   int64_t checkpoint_rows = 0;
   int64_t checkpoint_every = 0;
@@ -251,8 +258,9 @@ inline bool prefill_fills_device(const PrefillArguments &a) {
  *                           more than the two launches save;
  *   kG1PartWaveMaxTokens,   under G = 1, a partial single wave
  *                           (units < Xe-cores) is capped at
- *                           kG1PartWaveMaxTokens mean tokens, and ratios at or
- *                           above kG1WideRatio at kG1WideRatioMaxTokens,
+ *                           kG1PartWaveMaxTokens mean tokens (a family's
+ *                           g1_part_wave_max_tokens where set), and ratios
+ *                           at or above kG1WideRatio at kG1WideRatioMaxTokens,
  *                           beyond which the two-launch path uses the device
  *                           more efficiently;
  *   kBalanceNum,            batches with very uneven lengths were not
@@ -280,6 +288,9 @@ struct AutoFamily {
   int64_t few_seqs_max_mean_tokens = 0;
   // The fewest sequences routed; 0: no bound.
   int64_t min_seqs = 0;
+  // The longest mean routed in a partial G = 1 wave of one sequence;
+  // 0 and batches of several sequences: kG1PartWaveMaxTokens.
+  int64_t g1_part_wave_max_tokens = 0;
 };
 inline constexpr AutoFamily kAutoFamilies[] = {
     // 16 K heads, fused gating.
@@ -294,7 +305,7 @@ inline constexpr AutoFamily kAutoFamilies[] = {
     {true, 16, 8, true, 0, 0, 0, 768},
     // 8 K heads, ratio 3, either gating.
     {false, 8, 3, true, 0},
-    {false, 8, 3, false, 0},
+    {false, 8, 3, false, 0, 0, 0, 0, 0, 0, 0, 8192},
     {true, 8, 3, true, 64, 3, 8},
     {true, 8, 3, false, 64, 3, 8},
     // 8 K heads, ratio 4, a bf16 state, fused gating: from 2 sequences on, on
@@ -399,12 +410,33 @@ inline bool prefill_pays_off(const PrefillArguments &a) {
       a.batch_size > kBf16WideRatioMaxSeqs && mean > kBf16WideRatioMaxTokens)
     return false;
   if (select_heads_per_group(a) == 1) {
-    if (prefill_units(a) < a.xe_cores && mean > kG1PartWaveMaxTokens)
+    const int64_t part_wave_max =
+        f->g1_part_wave_max_tokens > 0 && a.batch_size == 1
+            ? f->g1_part_wave_max_tokens
+            : kG1PartWaveMaxTokens;
+    if (prefill_units(a) < a.xe_cores && mean > part_wave_max)
       return false;
     if (kv >= kG1WideRatio && mean > kG1WideRatioMaxTokens)
       return false;
   }
   return lengths_balanced(a);
+}
+
+/* Whether a launch takes the G = 3 instance that reads the initial state and v
+ * L1-only (no L2 allocation): no checkpoints, and a mean of at most
+ * kShortSeqTokens tokens per sequence in at most kL1ReadMaxRounds rounds or of
+ * at most kL1ReadOneRoundTokens in one round: where that is faster. */
+inline constexpr int64_t kL1ReadMaxRounds = 4;
+inline constexpr int64_t kL1ReadOneRoundTokens = 1024;
+inline bool prefill_l1_reads(const PrefillArguments &a) {
+  if (a.checkpoint_every != 0 || a.batch_size < 1 ||
+      select_heads_per_group(a) != 3)
+    return false;
+  const int64_t rounds = prefill_rounds(a);
+  const int64_t max_mean =
+      rounds <= 1 ? kL1ReadOneRoundTokens : kShortSeqTokens;
+  return rounds <= kL1ReadMaxRounds &&
+         a.total_seqlen <= max_mean * a.batch_size;
 }
 
 /* Whether the kernel covers the problem on `queue`'s device: the head ratio,

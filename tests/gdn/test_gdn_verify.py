@@ -132,6 +132,47 @@ HV_BOTH_KERNELS_B6 = pytest.mark.parametrize(
     "HV", [8, 24], ids=["per-token", "row-major"]
 )
 
+# The widths the DPAS step kernel (GdnStepDpasKernel) takes at V 128, for a
+# pool on 64-byte slots and q, k, v and the output on 16 bytes; every other
+# call runs GdnVerifyKernel.
+STEP_KERNEL_WIDTHS = (4, 8)
+
+
+def _eight_bytes_in(t: torch.Tensor) -> torch.Tensor:
+    """A copy of bf16 t that starts 8 bytes into its allocation. The DPAS step
+    kernel declines such a v (off 16 bytes), so GdnVerifyKernel, which does
+    not look at the input alignment, runs the call."""
+    buf = torch.empty(t.numel() + 4, dtype=t.dtype, device=t.device)
+    view = buf[4:].view(t.shape)
+    view.copy_(t)
+    return view
+
+
+def _step_kernel_takes(width: int, state: torch.Tensor, *inputs) -> bool:
+    """The gate of try_launch_verify_dpas (gdn_step_dpas.hpp) at V 128, on the
+    pool and on q, k and v (the op allocates the output)."""
+    return (
+        width in STEP_KERNEL_WIDTHS
+        and state.data_ptr() % 64 == 0
+        and (state.stride(0) * state.element_size()) % 64 == 0
+        and all(t.data_ptr() % 16 == 0 for t in inputs)
+    )
+
+
+def _verify_kernels(call) -> list[str]:
+    """The XPU kernels one verify call runs, by profiler name."""
+    from torch.profiler import ProfilerActivity, profile
+
+    with profile(activities=[ProfilerActivity.CPU, ProfilerActivity.XPU]) as prof:
+        call()
+        torch.xpu.synchronize()
+    return [
+        ev.key
+        for ev in prof.key_averages()
+        if ev.device_type.name == "XPU" and ev.self_device_time_total > 0
+    ]
+
+
 _SP = SCOPE_PARAMS["test_prepared_verify_tensor_preserves_accepted_state"]
 
 
@@ -473,6 +514,13 @@ def test_bf16_state_rounds_once_per_store(offset, pad, HV, width):
     )
     state16.copy_(state32)
     q, k, v, a, b = c.inputs(B * width)
+    if width in STEP_KERNEL_WIDTHS:
+        # The bit-exact check needs one kernel on both pools. The step kernel
+        # projects a bf16 state by DPAS and an fp32 one by fma, and declines
+        # the pools off 64 bytes, so v goes in 8 bytes in and GdnVerifyKernel
+        # runs both calls. The chain tests hold the step kernel to the fp64
+        # reference.
+        v = _eight_bytes_in(v)
     args = dict(
         q=q.view(B, width, H, K),
         k=k.view(B, width, H, K),
@@ -522,6 +570,12 @@ def test_fp32_state_layouts_match_contiguous(offset, pad, B, HV, width):
     )
     state.copy_(ref)
     q, k, v, a, b = c.inputs(B * width)
+    if width in STEP_KERNEL_WIDTHS and (offset, pad) != (0, 0):
+        # The bit-exact check needs one kernel on both pools. The step kernel
+        # takes the contiguous pool and declines this one (off 64 bytes), so v
+        # goes in 8 bytes in and GdnVerifyKernel runs both calls. On 64-byte
+        # slots both pools take the same kernel as they are.
+        v = _eight_bytes_in(v)
     args = {
         "q": q.view(B, width, H, K),
         "k": k.view(B, width, H, K),
@@ -583,6 +637,56 @@ def test_verify_many_heads(width, V):
     assert worst_s < 1e-5
 
 
+@pytest.mark.parametrize(
+    "state_dtype", [torch.float32, torch.bfloat16], ids=["fp32", "bf16"]
+)
+@pytest.mark.parametrize("width", [4, 8])
+def test_replay_keeps_key_precision_in_cancelling_update(width, state_dtype):
+    """Replayed entries that change nothing, then a token whose update cancels
+    the state: rows 128 * [1, 3, 0, ...], k = [1, 3, 0, ...] (l2-normalized in
+    the kernel), v = 0, no decay and beta = 1, so S - (S k) k^T = 0. The
+    committed rows stay at zero to fp32 rounding; a key rounded to bf16 in the
+    update would leave about 0.1 there."""
+    B, H, HV, V = 2, 2, 4, 128
+    c = Chain(B, width, H, HV, V, seed=5, state_dtype=state_dtype)
+    c.A_log.fill_(-1e4)  # exp(A_log) = 0: no decay
+    n = B * width
+
+    def call(k_row):
+        k = torch.zeros(n, H, K, device="xpu")
+        k[:, :, : k_row.numel()] = k_row
+        zeros = torch.zeros(n, HV, device="xpu")
+        gated_delta_rule_verify(
+            torch.randn(B, width, H, K, device="xpu").to(torch.bfloat16),
+            k.to(torch.bfloat16).view(B, width, H, K),
+            torch.zeros(B, width, HV, V, dtype=torch.bfloat16, device="xpu"),
+            c.state,
+            c.slots,
+            c.A_log,
+            zeros.to(torch.bfloat16).view(B, width, HV),
+            c.dt_bias,
+            (zeros + 100.0).to(torch.bfloat16).view(B, width, HV),  # beta = 1
+            verify_state=c.log,
+            log_slots=c.log_slots,
+            num_replay=c.replay,
+            use_qk_l2norm=True,
+        )
+
+    base = c.slots[:, 0].long()
+    row = torch.zeros(K, device="xpu")
+    row[:2] = torch.tensor([128.0, 384.0])
+    c.state[base] = row.to(state_dtype)
+    # Every token along e_2, where the state is 0: w = 0, the state is kept.
+    call(torch.tensor([0.0, 0.0, 1.0]))
+    torch.xpu.synchronize()
+    assert torch.equal(c.state[base].float(), row.expand(B, HV, V, K))
+    c.replay.fill_(width - 1)
+    call(torch.tensor([1.0, 3.0]))
+    torch.xpu.synchronize()
+    worst = c.state[base].float().abs().max().item()
+    assert worst < 1e-3, f"the cancelling update left {worst}"
+
+
 _SP = SCOPE_PARAMS["test_replay_is_bitexact_with_checkpoints"]
 
 
@@ -623,23 +727,29 @@ def test_replay_is_bitexact_with_checkpoints(width, B, HV, l2norm):
     q, k, v, a, b = c.inputs(B * width)
     outs = []
     for state, rp in ((c.state, replay), (resume, torch.zeros_like(replay))):
-        outs.append(
-            gated_delta_rule_verify(
-                q.view(*shape, H, K),
-                k.view(*shape, H, K),
-                v.view(*shape, HV, V),
-                state,
-                from_ckpt,
-                c.A_log,
-                a.view(*shape, HV),
-                c.dt_bias,
-                b.view(*shape, HV),
-                verify_state=c.log.clone(),
-                log_slots=c.log_slots,
-                num_replay=rp,
-                use_qk_l2norm=l2norm,
+        def call(state=state, rp=rp):
+            outs.append(
+                gated_delta_rule_verify(
+                    q.view(*shape, H, K),
+                    k.view(*shape, H, K),
+                    v.view(*shape, HV, V),
+                    state,
+                    from_ckpt,
+                    c.A_log,
+                    a.view(*shape, HV),
+                    c.dt_bias,
+                    b.view(*shape, HV),
+                    verify_state=c.log.clone(),
+                    log_slots=c.log_slots,
+                    num_replay=rp,
+                    use_qk_l2norm=l2norm,
+                )
             )
-        )
+
+        names = _verify_kernels(call)
+        # Widths 4 and 8 on these aligned pools replay on the step kernel.
+        if width in STEP_KERNEL_WIDTHS:
+            assert any("GdnStepDpasKernel" in n for n in names), names
     assert torch.equal(outs[0], outs[1])
     base = c.slots[:, 0].long()
     assert torch.equal(c.state[base], resume[base])
@@ -938,7 +1048,12 @@ def test_native_dtypes_launch_one_kernel():
         ]
 
     native = kernels()
-    assert len(native) == 1 and "GdnVerifyKernel" in native[0], native
+    expected = (
+        "GdnStepDpasKernel"
+        if _step_kernel_takes(width, c.state, q, k, v)
+        else "GdnVerifyKernel"
+    )
+    assert len(native) == 1 and expected in native[0], native
     converted = kernels(state_slots=c.slots.long(), A_log=c.A_log.bfloat16())
     assert len(converted) > 1, converted
 
@@ -990,3 +1105,271 @@ def test_log_ends_at_first_negative_slot(HV):
     seq0 = int(c.slots[0, 0])
     assert torch.isfinite(state[seq0]).all()
     assert torch.equal(state, ref_state)
+
+
+def test_verify_varlen_clamps_seq_len_to_width():
+    """A varlen sequence longer than width clamps to width without OOB writes."""
+    B, width, H, HV, V = 2, 4, 8, 24, 128
+    c = Chain(B, width, H, HV, V, seed=11)
+    # Sequence 0 has 6 tokens (> width=4); sequence 1 has 2 tokens.
+    cu = torch.tensor([0, 6, 8], dtype=torch.int32, device="xpu")
+    total = 8
+    q, k, v, a, b = c.inputs(total)
+    out = torch.full(
+        (1, total, HV, V), float("nan"), dtype=torch.bfloat16, device="xpu"
+    )
+    gated_delta_rule_verify(
+        q.view(1, total, H, K),
+        k.view(1, total, H, K),
+        v.view(1, total, HV, V),
+        c.state,
+        c.slots,
+        c.A_log,
+        a.view(1, total, HV),
+        c.dt_bias,
+        b.view(1, total, HV),
+        output=out,
+        cu_seqlens=cu,
+        use_qk_l2norm=True,
+    )
+    torch.xpu.synchronize()
+    # Tokens 4 and 5 (past width=4) of seq 0 must remain untouched (NaN).
+    assert out[0, 4:6].isnan().all()
+    assert out[0, :4].isfinite().all() and out[0, 6:8].isfinite().all()
+
+
+@pytest.mark.parametrize("width", STEP_KERNEL_WIDTHS)
+@pytest.mark.parametrize("state_dtype", [torch.float32, torch.bfloat16])
+def test_step_kernel_takes_aligned_calls_only(width, state_dtype):
+    """A pool from the allocator with q, k and v on 16 bytes runs the DPAS
+    step kernel at widths 4 and 8 (the chain tests rely on it to reach that
+    kernel); with v 8 bytes into its allocation GdnVerifyKernel runs."""
+    B, H, HV, V = 2, 8, 24, 128
+    c = Chain(B, width, H, HV, V, seed=12, state_dtype=state_dtype)
+    q, k, v, a, b = c.inputs(B * width)
+    assert _step_kernel_takes(width, c.state, q, k, v)
+
+    def kernels(v_in):
+        def call():
+            gated_delta_rule_verify(
+                q.view(B, width, H, K),
+                k.view(B, width, H, K),
+                v_in.view(B, width, HV, V),
+                c.state,
+                c.slots,
+                c.A_log,
+                a.view(B, width, HV),
+                c.dt_bias,
+                b.view(B, width, HV),
+                verify_state=c.log,
+                log_slots=c.log_slots,
+                num_replay=c.replay,
+                use_qk_l2norm=True,
+            )
+
+        call()
+        torch.xpu.synchronize()
+        return _verify_kernels(call)
+
+    aligned = kernels(v)
+    assert len(aligned) == 1 and "GdnStepDpasKernel" in aligned[0], aligned
+    offset = kernels(_eight_bytes_in(v))
+    assert len(offset) == 1 and "GdnVerifyKernel" in offset[0], offset
+
+
+@pytest.mark.parametrize("width", STEP_KERNEL_WIDTHS)
+@pytest.mark.parametrize("cancel_in", ["token", "replay"])
+def test_bf16_state_replay_update_keeps_cancellation(width, cancel_in):
+    """A bf16 pool, the q/k L2 norm and a replay, on the step kernel: an
+    update that cancels the state leaves no more than the update's own
+    rounding. Every state row is a multiple of one key, the gates are alpha 1
+    and beta 1 and v is 0, so `S - (S k) k^T` is 0 in exact arithmetic; a
+    normalized key rounded to bf16 in the update leaves about 2^-9 of the row
+    instead. ``replay``: the first replayed entry holds the key and the w that
+    cancels the row, held at 2^-14 of the row. ``token``: the replayed entries
+    are no-ops (w 0) and token 0 holds the key; the result must equal the same
+    call without a replay to 2^-14 of the row, so no-op entries change nothing.
+    The token's own update shares its code with the no-replay call, so a
+    rounded current key is caught by
+    test_replay_keeps_key_precision_in_cancelling_update, not here."""
+    B, H, HV, V = 3, 8, 24, 128
+    entries = width - 1
+    c = Chain(B, width, H, HV, V, seed=13, state_dtype=torch.bfloat16)
+    c.A_log.zero_()
+    c.dt_bias.zero_()
+    # Small integers: the keys and the rows (at most 7 bits) are exact in bf16.
+    key = torch.randint(1, 8, (B, H, K), device="xpu").float()
+    key *= torch.randint(0, 2, (B, H, K), device="xpu").float() * 2 - 1
+    key_v = key.repeat_interleave(HV // H, dim=1)
+    rows = 8.0 * torch.randint(1, 16, (B, HV, V, 1), device="xpu").float()
+    start = (rows * key_v[:, :, None, :]).to(torch.bfloat16)
+    base = c.slots[:, 0].long()
+    c.state[base] = start
+    bound = rows * key_v.norm(dim=-1)[:, :, None, None]
+
+    q, k, v, a, b = c.inputs(B * width)
+    v.zero_()
+    a.fill_(-100.0)  # alpha = exp(-softplus(a)) = 1
+    b.fill_(40.0)  # beta = sigmoid(b) = 1
+    k = k.view(B, width, H, K)
+
+    # The log by hand (gated_delta_rule_verify_state_size): per entry w [HV, V]
+    # fp32, the raw keys [HV, K] bf16, alpha [HV] fp32.
+    w = torch.zeros(B, entries, HV, V, device="xpu")
+    log_keys = torch.randn(B, entries, HV, K, device="xpu").to(torch.bfloat16)
+    if cancel_in == "token":
+        k[:, 0] = key.to(torch.bfloat16)
+    else:
+        log_keys[:, 0] = key_v.to(torch.bfloat16)
+        w[:, 0] = -bound[..., 0]
+    log_rows = c.log_slots.flatten().long()
+    c.log[log_rows, : HV * V] = w.view(B * entries, HV * V)
+    c.log[log_rows, HV * (V + K // 2) : HV * (V + K // 2 + 1)] = 1.0
+    c.log.view(torch.bfloat16)[log_rows, 2 * HV * V : 2 * HV * V + HV * K] = (
+        log_keys.view(B * entries, HV * K)
+    )
+
+    log = c.log.clone()
+
+    def run(state, num_replay):
+        def call():
+            gated_delta_rule_verify(
+                q.view(B, width, H, K),
+                k,
+                v.view(B, width, HV, V),
+                state,
+                c.slots,
+                c.A_log,
+                a.view(B, width, HV),
+                c.dt_bias,
+                b.view(B, width, HV),
+                verify_state=log,
+                log_slots=c.log_slots,
+                num_replay=num_replay,
+                use_qk_l2norm=True,
+            )
+
+        names = _verify_kernels(call)
+        assert any("GdnStepDpasKernel" in n for n in names) and not any(
+            "GdnVerifyKernel" in n for n in names
+        ), names
+        return state[base].float()
+
+    replay = torch.full((B,), entries, dtype=torch.int32, device="xpu")
+    control = c.state.clone()
+    got = run(c.state, replay)
+    assert torch.isfinite(got).all()
+    if cancel_in == "token":
+        # The gates' own error and the token's update are in both calls, so
+        # the difference holds what the no-op entries add: fp32 rank-1 FMAs
+        # with w = 0, nothing past the final bf16 store of a near-zero row.
+        no_replay = run(control, torch.zeros_like(replay))
+        assert ((got - no_replay).abs() <= 2.0**-14 * bound).all()
+        assert (got.abs() <= 2.0**-10 * bound).all()
+    else:
+        assert (got.abs() <= 2.0**-14 * bound).all()
+
+
+@pytest.mark.parametrize(
+    "state_dtype", [torch.float32, torch.bfloat16], ids=["fp32", "bf16"]
+)
+@pytest.mark.parametrize("width", STEP_KERNEL_WIDTHS)
+@pytest.mark.parametrize("row", ["one_coord_2p70", "all_coords_2p125"])
+def test_step_kernel_l2norm_of_rows_past_fp32_squares(row, width, state_dtype):
+    """q / k rows whose squares pass the float32 range under use_qk_l2norm, on
+    the step kernel: on every other token, one coordinate of 2^70 (against
+    2^70 in that state column), or every coordinate 2^125, a norm near the
+    bf16 maximum whose inverse is below the smallest normal float. The row norms stay finite, so the outputs are finite
+    and match the fp64 reference, both for the tokens themselves (call 1) and
+    for a replay of their logged raw keys (call 2, outputs and the state it
+    writes). A norm that overflowed would zero those rows: NaN outputs on a
+    bf16 pool, and a replay that drops the 2^70 entries' updates.
+
+    The gates are fixed (decay near 1, beta 0.5) so a dropped update stays in
+    the state, and errors are relative to the largest state row norm: fp32 and
+    bf16 rounding scale with the 2^70 values the kernel handles, not with an
+    output that cancels to far less."""
+    B, H, HV, V = 2, 2, 4, 128
+    big_coord, big = 3, 2.0**70
+    tol = 1e-2
+    scale = K**-0.5
+    c = Chain(B, width, H, HV, V, seed=17, state_dtype=state_dtype)
+    base = c.slots[:, 0].long()
+    c.state[base, :, :, big_coord] = big
+    truth = [c.state[int(s)].double().clone() for s in base]
+
+    def row_norm(S):
+        return S.norm(dim=-1).max().item()
+
+    bound = [row_norm(t) for t in truth]
+
+    def inputs():
+        q, k, v, a, b = c.inputs(B * width)
+        a.fill_(-8.0)
+        b.zero_()
+        return q, k, v, a, b
+
+    def run(q, k, v, a, b, num_replay):
+        outs = []
+
+        def call():
+            outs.append(
+                gated_delta_rule_verify(
+                    q.view(B, width, H, K),
+                    k.view(B, width, H, K),
+                    v.view(B, width, HV, V),
+                    c.state,
+                    c.slots,
+                    c.A_log,
+                    a.view(B, width, HV),
+                    c.dt_bias,
+                    b.view(B, width, HV),
+                    scale=scale,
+                    verify_state=c.log,
+                    log_slots=c.log_slots,
+                    num_replay=num_replay,
+                    use_qk_l2norm=True,
+                )
+            )
+
+        names = _verify_kernels(call)
+        assert any("GdnStepDpasKernel" in n for n in names), names
+        return outs[0].view(B * width, HV, V)
+
+    def check(out, q, k, v, a, b):
+        """Each sequence's outputs against the reference from truth; returns
+        the reference states after each token."""
+        steps = []
+        for i in range(B):
+            s = slice(i * width, (i + 1) * width)
+            ref_o, ref_s = reference(
+                truth[i], q[s], k[s], v[s], a[s], b[s], c.A_log, c.dt_bias, scale, True
+            )
+            assert torch.isfinite(out[s]).all(), "an output overflowed"
+            bound[i] = max([bound[i]] + [row_norm(t) for t in ref_s])
+            err = (out[s].double() - ref_o).abs().max().item() / (bound[i] * scale)
+            assert err < tol, err
+            steps.append(ref_s)
+        return steps
+
+    q, k, v, a, b = inputs()
+    for x in (q, k):
+        if row == "one_coord_2p70":
+            x[::2] = 0
+            x[::2, :, big_coord] = big
+        else:
+            x[::2] = 2.0**125
+    no_replay = torch.zeros(B, dtype=torch.int32, device="xpu")
+    steps = check(run(q, k, v, a, b, no_replay), q, k, v, a, b)
+
+    # Call 2 replays tokens 1 .. width - 1 of call 1 from the log (the even
+    # ones hold the 2^70 keys), so its tokens start from the state after all
+    # of call 1's.
+    truth = [steps[i][width - 1] for i in range(B)]
+    q, k, v, a, b = inputs()
+    replay = torch.full((B,), width - 1, dtype=torch.int32, device="xpu")
+    steps = check(run(q, k, v, a, b, replay), q, k, v, a, b)
+    # The slot holds the state after call 2's first token, replay included.
+    for i in range(B):
+        err = (c.state[int(base[i])].double() - steps[i][0]).abs().max().item()
+        assert err / bound[i] < tol, err / bound[i]

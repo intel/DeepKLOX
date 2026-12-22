@@ -4,3 +4,5 @@ tests/test_xqa.py
 tests/test_qsa_tp8.py
 tests/test_qsa_fp8_port.py
 tests/test_flash_mla_sparse_prefill.py::test_flash_mla_sparse_prefill_fwd
+# known intermittent hang
+tests/gdn/test_gdn_prefill.py

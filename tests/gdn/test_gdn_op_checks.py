@@ -205,7 +205,7 @@ CPU = object()
 _CPU_CALLS = {
     "chunk_gated_delta_rule": [
         CPU, CPU, CPU, CPU, *[None] * 8, 1.0, False, 0, False, False, None, None,
-        1.0, 20.0, False, None, None, 1e-6, "silu", -1, None],
+        1.0, 20.0, False, None, None, 1e-6, "silu", None, "auto"],
     "gated_delta_rule_decode": [
         CPU, CPU, CPU, None, None, CPU, None, CPU, None, None, None, None, 1.0,
         False, False, None, None, 1e-6, "silu"],
@@ -218,7 +218,7 @@ _CPU_CALLS = {
         1e-6, None, None],
     "chunk_gated_delta_rule_with_conv": [
         CPU, CPU, None, "silu", CPU, None, None, CPU, CPU, CPU, CPU, None, None,
-        None, *[1] * 4, 1.0, 1.0, 20.0, False, False, -1, -1, None, None],
+        None, *[1] * 4, 1.0, 1.0, 20.0, False, False, None, None, "auto"],
     "causal_conv1d_update": [
         CPU, CPU, CPU, None, "silu", None, None, None, False, *[1] * 6, False,
         1e-6, None],

@@ -1,15 +1,17 @@
 # Copyright (C) 2026 Intel Corporation, All rights reserved.
 # SPDX-License-Identifier: BSD-3-Clause
-"""MoE auxiliary ops: softmax top-k routing, scatter + dynamic quant, dynamic quant.
+"""MoE auxiliary ops: softmax top-k routing, scatter + dynamic quant, dynamic quant, A-scale pack.
 
   softmax_topk    moe_softmax_topk            gating [T, E] fp32 -> top-k weights / ids
   scatter_quant   moe_scatter_dynamic_quant   token -> expert-sorted rows, smooth-scaled, quantized
   scale_quant     scale_dynamic_quant_forward smooth-scaled per-token quantization
+  pack_a_scales   moe_pack_a_scales           grouped [T * topk] A scales -> moe_gemm's padded surface
 
 Defaults are the served set: DeepSeek V3 / V4 (256 experts, top-8, hidden 7168)
 and Qwen3 MoE (128 experts, top-8), decode batches 1..256.
 
     python -P -m benchmarks.benchmark_moe_aux --op softmax_topk --tokens 1,64,256
+    python -P -m benchmarks.benchmark_moe_aux --op pack_a_scales --pack-scale mxfp8 --tokens 8,128,1024
 """
 
 from __future__ import annotations
@@ -182,9 +184,60 @@ def scatter_quant_case(args, tokens, hidden, experts, topk, src, dst_name, share
     return name, build, nbytes
 
 
+# ------------------------------------------------------------- pack_a_scales
+
+# A scales gemm2 reads, per row: (dtype, columns per scale or 0 for one per row).
+PACK_SCALES = {"mxfp8": (torch.float8_e8m0fnu, 32), "per_token": (torch.float32, 0)}
+
+
+def pack_a_scales_case(args, tokens, hidden, experts, topk, kind):
+    from deepklox import moe_pack_a_scales
+    from deepklox.moe_scales import pack_moe_scales_xe3, scale_a_max_elems
+
+    def build():
+        need(_C, "moe_pack_a_scales")
+        dev = args.device
+        dtype, group = PACK_SCALES[kind]
+        rows = tokens * topk
+        scale_k = hidden // group if group else 1
+        torch.manual_seed(42)
+        ids = torch.rand(tokens, experts, device=dev).topk(topk, dim=-1).indices.reshape(-1)
+        counts = torch.bincount(ids, minlength=experts).int()
+        shape = (rows, scale_k) if group else (rows,)
+        if dtype == torch.float8_e8m0fnu:
+            scale = torch.randint(120, 135, shape, dtype=torch.uint8, device=dev).view(dtype)
+        else:
+            scale = torch.rand(shape, device=dev)
+        out = torch.empty(scale_a_max_elems(rows, experts, scale_k, dtype.itemsize), dtype=dtype,
+                          device=dev)
+        desc = torch.empty(2, experts + 1, dtype=torch.int32, device=dev)
+
+        def fn():
+            moe_pack_a_scales(scale, counts, out=out, expert_scale_desc=desc)
+
+        def check():
+            fn()
+            b = torch.ones(experts, 1, scale_k, device=dev).to(dtype)
+            # 64-wide groups: float32 128 x 128 is fp8_block, which pack_moe_scales_xe3 leaves unpadded
+            ref, _ = pack_moe_scales_xe3(scale, b, counts, n=64, k=64 * scale_k,
+                                         num_experts=experts, is_tensor=False, group_k=64,
+                                         group_n=64)
+            ref = ref.reshape(-1)
+            got = out[: ref.numel()]
+            assert torch.equal(got.view(torch.uint8), ref.view(torch.uint8)), "padded surface"
+
+        return fn, check
+
+    itemsize = PACK_SCALES[kind][0].itemsize
+    scale_k = hidden // PACK_SCALES[kind][1] if PACK_SCALES[kind][1] else 1
+    nbytes = 2 * tokens * topk * scale_k * itemsize + experts * 4
+    return f"pack_a_scales/T{tokens}_H{hidden}_E{experts}_k{topk}_{kind}", build, nbytes
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--op", choices=("softmax_topk", "scatter_quant", "scale_quant", "all"), default="all")
+    p.add_argument("--op", choices=("softmax_topk", "scatter_quant", "scale_quant", "pack_a_scales", "all"),
+                   default="all")
     p.add_argument("--tokens", type=ints, default=[1, 64, 256], help="decode batch sizes")
     p.add_argument("--experts", type=int, default=256)
     p.add_argument("--topk", type=int, default=8)
@@ -195,10 +248,13 @@ def main():
                    help="renormalize=False (softmax_func 1 only)")
     p.add_argument("--src-dtype", choices=tuple(SRC), default="bfloat16")
     p.add_argument("--dst", choices=("fp8", "int8"), default="fp8")
+    p.add_argument("--pack-scale", choices=tuple(PACK_SCALES), default="mxfp8",
+                   help="A-scale recipe of pack_a_scales")
     add_args(p, warmup=5, iters=20)
     args = p.parse_args()
 
-    ops = ("softmax_topk", "scatter_quant", "scale_quant") if args.op == "all" else (args.op,)
+    ops = (("softmax_topk", "scatter_quant", "scale_quant", "pack_a_scales") if args.op == "all"
+           else (args.op,))
     cases = []
     for op in ops:
         for t in args.tokens:
@@ -211,6 +267,9 @@ def main():
                                                     args.dst, args.shared))
                 elif op == "scale_quant":
                     cases.append(scale_quant_case(args, t, h, args.src_dtype, args.dst))
+                elif op == "pack_a_scales":
+                    cases.append(pack_a_scales_case(args, t, h, args.experts, args.topk,
+                                                    args.pack_scale))
     run_all([Case(name, lambda build=build, n=nbytes: (*build(), n)) for name, build, nbytes in cases], args)
 
 

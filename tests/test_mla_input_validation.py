@@ -215,11 +215,12 @@ def test_sparse_prefill_bf16_rows_off_4_byte_boundary():
     with pytest.raises(RuntimeError, match=msg + "output must start on a 4-byte"):
         flash_mla_sparse_fwd(q, kv, idx, sm_scale, out=_off_boundary(out))
     expected = flash_mla_sparse_fwd(q, kv, idx, sm_scale).clone()
-    # two elements into the storage is a 4-byte boundary again
+    # two elements into the storage is a 4-byte boundary again (off 64 B, so
+    # block-2D paths fall back to the generic fused kernel: allow 1 BF16 ULP)
     got = flash_mla_sparse_fwd(
         _off_boundary(q, 2), kv, idx, sm_scale, out=_off_boundary(out, 2)
     )
-    assert torch.equal(got, expected)
+    torch.testing.assert_close(got.float(), expected.float(), atol=5e-3, rtol=2**-7)
     got = flash_mla_sparse_fwd(q, _off_boundary(kv), idx, sm_scale)
     torch.testing.assert_close(got.float(), expected.float(), atol=1e-2, rtol=1e-2)
 

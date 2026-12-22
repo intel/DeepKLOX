@@ -9,9 +9,7 @@
 // resident sub-groups that gather the selected tokens straight from the paged
 // cache into DPAS operands; building blocks in xe_3/qsa_attn_common.hpp):
 //
-//   prefill bf16 : bf16 KV, one pass per row     (xe_3/qsa_prefill_kernel.hpp);
-//                  rows of block_topk blocks in ascending block order
-//                                                 (xe_3/qsa_sort_blocks.hpp)
+//   prefill bf16 : bf16 KV, one pass per row     (xe_3/qsa_prefill_kernel.hpp)
 //   prefill fp8  : float8_e4m3fn KV, one pass per row, widened in registers
 //   decode       : bf16 or fp8 KV, split-KV across work-groups + merge, for
 //                  batches too small to fill the machine row by row
@@ -31,7 +29,8 @@
 //
 // qsa_sparse_paged_attention_blocks takes the indexer's top-k compression
 // blocks instead of token ids; the kernels expand them in their index read
-// (BlockSelection in xe_3/qsa_attn_common.hpp).
+// (BlockSelection in xe_3/qsa_attn_common.hpp).  Both prefill kernels walk a
+// row of block_topk blocks in ascending block order (xe_3/qsa_sort_blocks.hpp).
 
 #include <algorithm>
 #include <cmath>
@@ -62,13 +61,14 @@ constexpr int64_t kHeadDim = 256;
 constexpr int kTileTokens = kQsaTileTokens;
 constexpr int kMaxSplits = kQsaMaxSplits;
 
-enum class QsaKernel { kPrefillBf16, kPrefillFp8, kDecode, kDecodeFp8 };
+enum class QsaKernel { kPrefillBf16, kPrefillFp8, kPrefillMxfp4, kDecode, kDecodeFp8, kDecodeMxfp4 };
 
 struct QsaLaunch {
   QsaKernel kernel;
   int n_splits;     // global partitions (work-groups) per row and KV head
   int local_splits; // partitions inside each work-group (decode)
   bool short_k = false;
+  bool forced_override = false;
 };
 
 // DEEPKLOX_QSA_DECODE overrides the choice: "prefill", or "<global>x<local>"
@@ -228,12 +228,18 @@ QsaLaunch choose_fp8_kernel(int64_t rows, int64_t num_kv_heads, int num_tiles,
 
 // block_rows: a block selection (qsa_sparse_paged_attention_blocks) with one
 // row per request.
-QsaLaunch select_qsa_kernel(bool kv_fp8, int64_t rows, int64_t num_kv_heads,
-                            int64_t head_group, int64_t topk,
-                            int64_t max_context, bool block_rows) {
+QsaLaunch select_qsa_kernel(bool kv_fp8, bool kv_mxfp4, int64_t rows,
+                            int64_t num_kv_heads, int64_t head_group,
+                            int64_t topk, int64_t max_context,
+                            bool block_rows) {
   QsaLaunch launch;
   if (decode_override(launch)) {
-    if (kv_fp8)
+    launch.forced_override = true;
+    if (kv_mxfp4)
+      launch.kernel = launch.kernel == QsaKernel::kDecode
+                          ? QsaKernel::kDecodeMxfp4
+                          : QsaKernel::kPrefillMxfp4;
+    else if (kv_fp8)
       launch.kernel = launch.kernel == QsaKernel::kDecode
                           ? QsaKernel::kDecodeFp8
                           : QsaKernel::kPrefillFp8;
@@ -244,6 +250,20 @@ QsaLaunch select_qsa_kernel(bool kv_fp8, int64_t rows, int64_t num_kv_heads,
   // See choose_bf16_kernel: a selection that can cover at least half of the
   // context is not a sparse random gather.
   const bool sparse_context = 2 * topk < max_context;
+  if (kv_mxfp4) {
+    // MXFP4 BDPAS kernel targets one full wave (every sub-group slot of every
+    // Xe-core in 512-GRF mode).
+    const int64_t base = rows * num_kv_heads;
+    if (base < 32)
+      return split_partitions(base, num_tiles, head_group,
+                              QsaKernel::kDecodeMxfp4,
+                              QsaKernel::kPrefillMxfp4);
+    if (rows > 1024 || base >= 1024)
+      return {QsaKernel::kPrefillMxfp4, 1, 1};
+    const int local =
+        local_partitions(int(kOneWaveSubgroups / base), num_tiles);
+    return {QsaKernel::kDecodeMxfp4, 1, local};
+  }
   if (kv_fp8)
     return choose_fp8_kernel(rows, num_kv_heads, num_tiles, head_group,
                              sparse_context);
@@ -270,7 +290,8 @@ bool stride_aligned16(const at::Tensor &t, int dim) {
 void check_inputs(const at::Tensor &q, const at::Tensor &k_cache,
                   const at::Tensor &v_cache, const at::Tensor &logical_indices,
                   const at::Tensor &block_table, const at::Tensor &token_to_req,
-                  bool kv_fp8, const std::optional<double> &k_scale,
+                  bool kv_fp8, bool kv_mxfp4,
+                  const std::optional<double> &k_scale,
                   const std::optional<double> &v_scale,
                   const std::optional<at::Tensor> &output_gate = std::nullopt) {
   CHECK_DEVICE(q);
@@ -291,8 +312,8 @@ void check_inputs(const at::Tensor &q, const at::Tensor &k_cache,
   TORCH_CHECK(token_to_req.dim() == 1, "token_to_req must be [num_rows]");
 
   TORCH_CHECK(q.scalar_type() == at::kBFloat16, "q must be bfloat16");
-  TORCH_CHECK(kv_fp8 || k_cache.scalar_type() == at::kBFloat16,
-              "k_cache must be bfloat16 or float8_e4m3fn");
+  TORCH_CHECK(kv_fp8 || kv_mxfp4 || k_cache.scalar_type() == at::kBFloat16,
+              "k_cache must be bfloat16, float8_e4m3fn, or uint8 (MXFP4)");
   TORCH_CHECK(v_cache.scalar_type() == k_cache.scalar_type(),
               "v_cache must have k_cache's dtype");
   const bool has_scales = k_scale.has_value() || v_scale.has_value();
@@ -316,12 +337,14 @@ void check_inputs(const at::Tensor &q, const at::Tensor &k_cache,
   TORCH_CHECK(q.size(2) == kHeadDim, "QSA supports head_dim == 256 only, got ",
               q.size(2));
   TORCH_CHECK(num_kv_heads > 0 && (num_heads == 12 * num_kv_heads ||
+                                   num_heads == 8 * num_kv_heads ||
                                    num_heads == 6 * num_kv_heads ||
+                                   num_heads == 4 * num_kv_heads ||
                                    num_heads == 3 * num_kv_heads),
-              "QSA supports 12, 6 or 3 query heads per KV head "
-              "(Qwen3.8-Flash-Next TP2/TP4/TP8), got ",
+              "QSA supports 12, 8, 6, 4 or 3 query heads per KV head, got ",
               num_heads, " / ", num_kv_heads);
-  TORCH_CHECK(k_cache.size(3) == kHeadDim, "k_cache head_dim mismatch");
+  TORCH_CHECK(k_cache.size(3) == (kv_mxfp4 ? 144 : kHeadDim),
+              "k_cache head_dim mismatch");
   TORCH_CHECK(num_kv_heads > 0 && num_heads % num_kv_heads == 0, "num_heads (",
               num_heads, ") must be a multiple of num_kv_heads (", num_kv_heads,
               ")");
@@ -456,6 +479,7 @@ struct BlockExpansion {
   const at::Tensor &seq_lens;
   const at::Tensor &slot_mapping;
   int64_t compress_ratio;
+  bool blocks_ascending;
 };
 
 void check_expansion(const BlockExpansion &e, const at::Tensor &q,
@@ -497,8 +521,9 @@ at::Tensor run_sparse_attention(
                   (output_gate.has_value() && output_gate.value().defined()),
               "round_before_gate needs an output_gate");
   const bool kv_fp8 = k_cache.scalar_type() == at::kFloat8_e4m3fn;
+  const bool kv_mxfp4 = k_cache.scalar_type() == at::kByte;
   check_inputs(q, k_cache, v_cache, logical_indices, block_table, token_to_req,
-               kv_fp8, k_scale, v_scale, output_gate);
+               kv_fp8, kv_mxfp4, k_scale, v_scale, output_gate);
   if (expansion != nullptr)
     check_expansion(*expansion, q, logical_indices);
 
@@ -544,18 +569,20 @@ at::Tensor run_sparse_attention(
   }
 
   QsaLaunch launch = select_qsa_kernel(
-      kv_fp8, params.rows, params.num_kv_heads,
+      kv_fp8, kv_mxfp4, params.rows, params.num_kv_heads,
       params.num_heads / params.num_kv_heads, params.topk,
       int64_t(params.page_table_width) * params.page_size,
       expansion != nullptr && params.rows == params.num_requests);
   at::Tensor partial_o, partial_lse;
   params.local_splits = launch.local_splits;
+  params.forced_override = launch.forced_override;
   params.short_k = launch.short_k;
   // Above 320 rows the grid runs in several waves, where each sub-group
   // keeps all of a tile's K loads in flight.
   params.wide_k = launch.kernel == QsaKernel::kDecode && params.rows > 320;
   const bool decode = launch.kernel == QsaKernel::kDecode ||
-                      launch.kernel == QsaKernel::kDecodeFp8;
+                      launch.kernel == QsaKernel::kDecodeFp8 ||
+                      launch.kernel == QsaKernel::kDecodeMxfp4;
   if (decode && launch.n_splits > 1) {
     // Per call: the caching allocator keeps reuse ordered on the current
     // stream.
@@ -569,16 +596,28 @@ at::Tensor run_sparse_attention(
     params.n_splits = launch.n_splits;
   }
 
-  // The bf16 prefill kernel walks a row of block_topk complete blocks in
-  // ascending block order (xe_3/qsa_sort_blocks.hpp), from a sorted copy in
-  // this scratch: one slice per (KV head, row), since the work-groups of a
-  // row's KV heads each sort it and none reads another's slice.  The caching
-  // allocator orders the scratch's reuse on the current stream.  Only when
-  // there are more rows than sequences: with one row per sequence (decode) the
-  // rows share no KV, and the sort costs more than the walk gains.
+  // The prefill kernels (bf16 and fp8 KV) walk a row of block_topk complete
+  // blocks in ascending block order (xe_3/qsa_sort_blocks.hpp), from a sorted
+  // copy in this scratch: one slice per (KV head, row), since the work-groups
+  // of a row's KV heads each sort it and none reads another's slice.  The
+  // caching allocator orders the scratch's reuse on the current stream.  Only
+  // when there are more rows than sequences: with one row per sequence
+  // (decode) the rows share no KV, and the sort costs more than the walk gains.
+  const int64_t head_group_num = params.num_heads / params.num_kv_heads;
+  const bool bdpas_prefill_active = [&] {
+    if (launch.kernel != QsaKernel::kPrefillMxfp4 ||
+        (head_group_num != 4 && head_group_num != 8))
+      return false;
+    static const bool bdpas_en = [] {
+      const char *e = std::getenv("DEEPKLOX_QSA_MXFP4_BDPAS");
+      return !(e != nullptr && e[0] == '0' && e[1] == '\0');
+    }();
+    return bdpas_en;
+  }();
+
   at::Tensor sorted_blocks;
-  if (params.blocks && launch.kernel == QsaKernel::kPrefillBf16 &&
-      block_params.block_topk > 1 &&
+  if (expansion != nullptr && !expansion->blocks_ascending && !decode &&
+      !bdpas_prefill_active && block_params.block_topk > 1 &&
       block_params.block_topk <= kQsaSortMaxBlocks &&
       params.rows > block_params.num_seqs) {
     sorted_blocks =
@@ -586,10 +625,9 @@ at::Tensor run_sparse_attention(
                   logical_indices.options());
     block_params.sorted_ptr = sorted_blocks.data_ptr<int32_t>();
   }
-
-  const int64_t head_group_num = params.num_heads / params.num_kv_heads;
   DISPATCH_QSA_HEAD_GROUP_NUM(head_group_num, HEAD_GROUP_NUM, [&] {
-    if constexpr (HEAD_GROUP_NUM == 3 || HEAD_GROUP_NUM == 6 ||
+    if constexpr (HEAD_GROUP_NUM == 3 || HEAD_GROUP_NUM == 4 ||
+                  HEAD_GROUP_NUM == 6 || HEAD_GROUP_NUM == 8 ||
                   HEAD_GROUP_NUM == 12) {
       using Traits = QsaSparseAttnTraits<kHeadDim, HEAD_GROUP_NUM>;
       switch (launch.kernel) {
@@ -599,11 +637,17 @@ at::Tensor run_sparse_attention(
       case QsaKernel::kPrefillFp8:
         run_qsa_prefill_fp8<Traits>(params);
         break;
+      case QsaKernel::kPrefillMxfp4:
+        run_qsa_prefill_mxfp4<Traits>(params);
+        break;
       case QsaKernel::kDecode:
         run_qsa_decode<Traits>(params);
         break;
       case QsaKernel::kDecodeFp8:
         run_qsa_decode_fp8<Traits>(params);
+        break;
+      case QsaKernel::kDecodeMxfp4:
+        run_qsa_decode_mxfp4<Traits>(params);
         break;
       }
     }
@@ -648,13 +692,13 @@ at::Tensor qsa_sparse_paged_attention_blocks(
     const at::Tensor &token_to_req, std::optional<double> sm_scale,
     std::optional<at::Tensor> out, std::optional<double> k_scale,
     std::optional<double> v_scale, const std::optional<at::Tensor> &output_gate,
-    bool round_before_gate) {
+    bool round_before_gate, bool blocks_ascending) {
   CHECK_DEVICE(q);
   const at::DeviceGuard guard(q.device());
   qsa_check_device_arch("qsa_sparse_paged_attention_blocks");
   TORCH_CHECK(q.scalar_type() == at::kBFloat16, "q must be bfloat16");
   const BlockExpansion expansion{query_positions, seq_lens, slot_mapping,
-                                 compress_ratio};
+                                 compress_ratio, blocks_ascending};
   return run_sparse_attention(q, k_cache, v_cache, selected_blocks, block_table,
                               token_to_req, sm_scale, out, k_scale, v_scale,
                               output_gate, round_before_gate, &expansion);

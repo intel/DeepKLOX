@@ -9,6 +9,7 @@
 
 #include "flash.h"
 #include "flash_common_xpu.hpp"
+#include "mla/xe_3/flash_mla_v4e_dispatch.hpp"
 #include "mla/xe_3/sparse_mla_prefill_v4.h"
 #include "namespace_config.h"
 #include "utils.h"
@@ -30,9 +31,15 @@ namespace {
 
 inline int query_sm_count(const sycl::queue& queue) {
   const sycl::device dev = queue.get_device();
-  return static_cast<int>(
+  static thread_local std::optional<sycl::device> cached_dev;
+  static thread_local int cached_sm = 0;
+  if (cached_sm > 0 && cached_dev.has_value() && *cached_dev == dev)
+    return cached_sm;
+  cached_dev = dev;
+  cached_sm = static_cast<int>(
       dev.get_info<sycl::ext::intel::info::device::gpu_slices>() *
       dev.get_info<sycl::ext::intel::info::device::gpu_subslices_per_slice>());
+  return cached_sm;
 }
 
 inline int sparse_mla_decode_select_b_h(
@@ -776,12 +783,42 @@ std::vector<at::Tensor> flash_mla_sparse_attn_prefill_interface(
     params.extra_kv_mxfp4 = extra_kv_mxfp4;
   }
 
-  // V4.1 MXFP8 cache, 64 heads: single-launch V4-role SYCL kernel without
-  // workspace. DEEPKLOX_SPARSE_PREFILL_V4=0 keeps the generic kernels.
-  if (sparse_mla_prefill_v4_enabled() &&
-      sparse_mla_prefill_v4_supports(params)) {
-    sparse_mla_prefill_v4_launch(params);
-    return std::vector<at::Tensor>{out, max_logits, lse};
+  // V4.1 MXFP8 cache, 64 heads: single-launch V4-role SYCL kernel (or
+  // persistent Split-K + lean reduce for small s_q).
+  // DEEPKLOX_SPARSE_PREFILL_V4=0 keeps the generic kernels.
+  if (sparse_mla_prefill_v4_enabled()) {
+    if (mla_v4e::sparse_mla_v4e_supports(params, /*is_prefill=*/true,
+                                         !disable_fused_prefill)) {
+      mla_v4e::sparse_mla_v4e_launch(params, opts, /*is_prefill=*/true);
+      return std::vector<at::Tensor>{out, max_logits, lse};
+    }
+    if (sparse_mla_prefill_v4_supports(params)) {
+      const int v4_splits = sparse_mla_prefill_v4_num_splits(params);
+      if (v4_splits > 1) {
+        o_accum = torch::empty({v4_splits, s_q, h_q, d_v}, opts);
+        lse_accum =
+            torch::empty({v4_splits, s_q, h_q}, opts.dtype(torch::kFloat));
+        max_logits_accum =
+            torch::empty({v4_splits, s_q, h_q}, opts.dtype(torch::kFloat));
+        params.num_kv_splits = v4_splits;
+        params.o_accum = static_cast<cutlass::bfloat16_t *>(o_accum.data_ptr());
+        params.lse_accum = static_cast<float *>(lse_accum.data_ptr());
+        params.max_logits_accum =
+            static_cast<float *>(max_logits_accum.data_ptr());
+        params.stride_o_accum_split = int64_stride_to_int(o_accum.stride(0));
+        params.stride_o_accum_s_q = int64_stride_to_int(o_accum.stride(1));
+        params.stride_o_accum_h_q = int64_stride_to_int(o_accum.stride(2));
+        params.stride_lse_accum_split =
+            int64_stride_to_int(lse_accum.stride(0));
+        params.stride_lse_accum_s_q = int64_stride_to_int(lse_accum.stride(1));
+        params.stride_max_logits_accum_split =
+            int64_stride_to_int(max_logits_accum.stride(0));
+        params.stride_max_logits_accum_s_q =
+            int64_stride_to_int(max_logits_accum.stride(1));
+      }
+      sparse_mla_prefill_v4_launch(params);
+      return std::vector<at::Tensor>{out, max_logits, lse};
+    }
   }
 
   gathered_k =
@@ -1104,6 +1141,141 @@ flash_mla_sparse_attn_decode_interface(
               "V4.1 MXFP4 extra_kv requires 16-byte aligned cache and "
               "block starts");
 
+  static const bool disable_fused_decode = [] {
+    const char *env =
+        std::getenv("DEEPKLOX_SPARSE_DECODE_DISABLE_FUSED");
+    return env != nullptr && env[0] == '1';
+  }();
+
+  static const bool decode_v4_enabled = [] {
+    const char *env = std::getenv("DEEPKLOX_SPARSE_DECODE_V4");
+    return env == nullptr || env[0] != '0';
+  }();
+  const int64_t total_q_rows = static_cast<int64_t>(b) * s_q;
+  const bool decode_v4_hq_ok =
+      h_q == 16 || h_q == 32 || (h_q >= 64 && h_q % 64 == 0);
+  const int expected_extra_head_bytes =
+      extra_kv_mxfp4 ? SparseMxfp4Layout::kHeadBytes : expected_head_bytes;
+  if (!disable_fused_decode && decode_v4_enabled && sparse_mla_v4_enabled() &&
+      !num_splits.has_value() &&
+      (is_v41_layout || is_raw_layout || is_v32_layout) && decode_v4_hq_ok &&
+      (d_qk == 512 || d_qk == 576) && d_v == 512 &&
+      page_block_shift_or_negative(page_block_size) >= 0 && total_q_rows > 0 &&
+      total_q_rows <= std::numeric_limits<int>::max() && q.is_contiguous() &&
+      out_tensor.is_contiguous() && kv.stride(1) == expected_head_bytes &&
+      kv.stride(3) == 1 && indices.stride(2) == 1 &&
+      (s_q == 1 || b == 1 || indices.stride(0) == s_q * indices.stride(1)) &&
+      (!lse.defined() || lse.is_contiguous()) &&
+      (!topk_length.has_value() || topk_length->is_contiguous()) &&
+      (!extra_topk_length.has_value() || extra_topk_length->is_contiguous()) &&
+      (!extra_kv.has_value() ||
+       (extra_kv->stride(1) == expected_extra_head_bytes &&
+        extra_kv->stride(3) == 1 && extra_indices->stride(2) == 1 &&
+        (s_q == 1 || b == 1 ||
+         extra_indices->stride(0) == s_q * extra_indices->stride(1))))) {
+    const int64_t idx_row_stride =
+        s_q == 1 ? indices.stride(0) : indices.stride(1);
+    const int64_t extra_idx_row_stride =
+        extra_indices.has_value()
+            ? (s_q == 1 ? extra_indices->stride(0) : extra_indices->stride(1))
+            : 0;
+    const int s_q_flat = static_cast<int>(total_q_rows);
+    XPUSparseAttnFwdParams v4p{
+        SparseAttnFwdParams{
+            s_q_flat,
+            static_cast<int>(static_cast<int64_t>(num_blocks) * page_block_size),
+            h_q,
+            h_kv,
+            d_qk,
+            d_v,
+            topk,
+            sm_scale,
+            sm_scale * LOG_2_E,
+            (cutlass::bfloat16_t *)q.data_ptr(),
+            (cutlass::bfloat16_t *)kv.data_ptr(),
+            (int *)indices.data_ptr(),
+            get_optional_tensor_ptr<float>(attn_sink),
+            get_optional_tensor_ptr<int>(topk_length),
+            h_q * d_qk,
+            d_qk,
+            expected_head_bytes,
+            expected_head_bytes,
+            int64_stride_to_int(idx_row_stride),
+            topk,
+            nullptr,
+            nullptr,
+            0,
+            0,
+            0,
+            (cutlass::bfloat16_t *)out_tensor.data_ptr(),
+            nullptr,
+            lse.defined() ? reinterpret_cast<float *>(lse.data_ptr()) : nullptr,
+            true,
+            hw_info.sm_count,
+            0,
+            0},
+        queue};
+    v4p.length_rows = s_q;
+    v4p.fused_prefill = true;
+    v4p.fused_persistent = false;
+    v4p.kv_fp8 = is_raw_layout || is_v32_layout;
+    v4p.kv_v41 = is_v41_layout;
+    v4p.page_block_size = page_block_size;
+    v4p.page_block_shift = page_block_shift_or_negative(page_block_size);
+    v4p.stride_kv_block = kv.stride(0);
+    if (extra_kv.has_value()) {
+      v4p.extra_kv = reinterpret_cast<const uint8_t *>(extra_kv->data_ptr());
+      v4p.extra_indices = static_cast<const int *>(extra_indices->data_ptr());
+      v4p.extra_topk_length = get_optional_tensor_ptr<int>(extra_topk_length);
+      v4p.extra_topk = extra_topk;
+      v4p.extra_s_kv = static_cast<int>(
+          static_cast<int64_t>(extra_num_blocks) * extra_page_block_size);
+      v4p.extra_page_block_size = extra_page_block_size;
+      v4p.extra_page_block_shift =
+          page_block_shift_or_negative(extra_page_block_size);
+      v4p.stride_extra_kv_block = extra_kv->stride(0);
+      v4p.stride_extra_indices_s_q = extra_idx_row_stride;
+      v4p.extra_kv_mxfp4 = extra_kv_mxfp4;
+    }
+    if (mla_v4e::sparse_mla_v4e_supports(v4p, /*is_prefill=*/false)) {
+      mla_v4e::sparse_mla_v4e_launch(v4p, out_opts, /*is_prefill=*/false);
+      if (return_softmax_lse || lse_in.has_value()) {
+        return {out_tensor, std::optional<at::Tensor>(lse)};
+      }
+      return {out_tensor, std::nullopt};
+    }
+#if defined(DEEPKLOX_ENABLED_KERNELS_SPARSE_MLA_PREFILL)
+    const int64_t decode_v4_min_rows = h_q == 16 ? 128 : (h_q < 64 ? 32 : 4);
+    if (gathered_topk >= 32 && total_q_rows >= decode_v4_min_rows &&
+        (!extra_kv.has_value() || is_v41_layout) &&
+        sparse_mla_prefill_v4_supports(v4p)) {
+      at::Tensor v4_o_accum, v4_lse_accum;
+      const int v4_splits = sparse_mla_prefill_v4_num_splits(v4p);
+      if (v4_splits > 1) {
+        v4_o_accum = torch::empty({v4_splits, s_q_flat, h_q, d_v}, out_opts);
+        v4_lse_accum = torch::empty(
+            {v4_splits, s_q_flat, h_q}, q.options().dtype(torch::kFloat));
+        v4p.num_kv_splits = v4_splits;
+        v4p.o_accum =
+            static_cast<cutlass::bfloat16_t *>(v4_o_accum.data_ptr());
+        v4p.lse_accum = static_cast<float *>(v4_lse_accum.data_ptr());
+        v4p.max_logits_accum = nullptr;
+        v4p.stride_o_accum_split = int64_stride_to_int(v4_o_accum.stride(0));
+        v4p.stride_o_accum_s_q = int64_stride_to_int(v4_o_accum.stride(1));
+        v4p.stride_o_accum_h_q = int64_stride_to_int(v4_o_accum.stride(2));
+        v4p.stride_lse_accum_split =
+            int64_stride_to_int(v4_lse_accum.stride(0));
+        v4p.stride_lse_accum_s_q = int64_stride_to_int(v4_lse_accum.stride(1));
+      }
+      sparse_mla_prefill_v4_launch(v4p);
+      if (return_softmax_lse || lse_in.has_value()) {
+        return {out_tensor, std::optional<at::Tensor>(lse)};
+      }
+      return {out_tensor, std::nullopt};
+    }
+#endif
+  }
+
   const int decode_topk_tiles = sparse_mla_decode_topk_tiles(topk, extra_topk);
   const int fused_decode_b_h = sparse_mla_fused_decode_select_b_h(
       h_q, static_cast<int64_t>(b) * s_q, decode_topk_tiles,
@@ -1120,11 +1292,6 @@ flash_mla_sparse_attn_decode_interface(
   // safely fall back to the non-fused path.
   const bool splitkv_selected = effective_num_splits > 1;
 
-  static const bool disable_fused_decode = [] {
-    const char *env =
-        std::getenv("DEEPKLOX_SPARSE_DECODE_DISABLE_FUSED");
-    return env != nullptr && env[0] == '1';
-  }();
   // Treat the env override as a master kill switch for XE3 fused decode
   // routes. That includes both the direct fused kernel and the SplitKV path,
   // both of which depend on the compact fused scratch layout.

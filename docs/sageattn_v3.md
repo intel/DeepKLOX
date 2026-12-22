@@ -1,4 +1,4 @@
-# SageAttention V3 (CRI / Xe3P) — Hybrid & pure-MXFP4
+# SageAttention V3 (Intel GPU D-Series (formerly Crescent Island) / Xe3P) — Hybrid & pure-MXFP4
 
 Two standalone prefill variants, both BF16 in / BF16 out, both Xe3P only,
 both never selected by `sageattn()`, and both coexisting
@@ -14,7 +14,7 @@ in the single `_C*.so` (an ODR-coexistence smoke test by construction):
 ## Build
 
 ```shell
-# both V3 variants are ON BY DEFAULT on CRI builds
+# both V3 variants are ON BY DEFAULT on Intel GPU D-Series builds
 DEEPKLOX_ENABLED_KERNELS=sageattn pip install --no-build-isolation -e .
 # opt out of either: DEEPKLOX_SAGEATTN_V3=0 / DEEPKLOX_SAGEATTN_V3_HYBRID=0
 ```
@@ -62,12 +62,73 @@ out = sageattn_v3(q, k, v, tensor_layout="HND", return_lse=False, hmt=False)
   exceeds 64 log2 units, rises more than 96 above that max, or a numerator
   overflows (it then costs the pass on top of the general steps), and skips
   the pass when its first panel is already outside ±64.
-  On CRI, from 1024 keys, the pass runs two KV panels per
+  On Intel GPU D-Series, from 1024 keys, the pass runs two KV panels per
   loop trip: one row max block, the scalar chains and the eight-wide exp
   chains of both panels, then both panels' PV per output atom. The values
   are those of the one-panel steps (bit-equal output);
   `DEEPKLOX_SAGE_V3_PAIR=1` / `=0`, read on every call, forces the two-panel
   trips on / off on any device.
+
+  With BF16 scores and a K / V length of at least 1024 the fused `sageattn_v3`
+  call runs a transposed-QK kernel instead (`sage_v3_tqk_*.hpp`; the fused call
+  needs `hmt=False`, no head map and 16-byte aligned operand rows): S^T = K Q^T
+  with one query row per lane, a lazily rescaled running max with a BF16
+  centre, and O^T = V^T P^T. Its operands are stored in its own panel order:
+  K and V^T in 64-key panels of 4 KB (the register image of the MMA operand, in
+  VNNI order, one block load per panel), the K and V group scales in the
+  matching per-panel order; Q and its scales keep the plain layout. The public
+  split API uses the same format: `sageattn_v3_quantize`, the attend entry
+  and `sageattn_v3_prequant_accumulate` (and so ring attention) run this
+  kernel for every call whose `bf16_scores` is true and whose K / V length (the
+  shard's, `kv_seq_len` on the accumulate side) is at least 1024, with or
+  without `hmt` (rotated K is repacked into the panels). Every other call
+  keeps the formats above. The six buffers have the same sizes in all formats,
+  so nothing in them tells the formats apart: producer and consumer must be the
+  same deepklox build, and quantize and accumulate must see the same
+  `bf16_scores` and K / V length (as they already must for the long-KV format).
+  `sageattn_quantize` / `sageattn_attention` with `fmt="mxfp4"` use FP32 scores
+  and keep their format.
+  Output and LSE semantics are those of the other kernels.
+
+  Folded passes (fused call only, K / V longer than 16384 keys, the range
+  where the kernel uses 256-row Q tiles): the Q quantizer multiplies Q by the
+  score scale (sign and mantissa; the power of two goes into the Q scales) and
+  the QK accumulator starts at a per-row window base, so the BDPAS output is
+  already the producer's operand u = da - CA s and P comes from one integer
+  mad per GRF. The window is W = 32 log2 units wide, placed above the running
+  max and moved only between two-panel trips. Pass 1 runs this loop and hands
+  a sub-group (16 query rows) to pass 2 instead of storing it when a panel's
+  row minimum of u left the window, when the row's softmax mass sits on fewer
+  than 32 keys, or when its sum is not finite. A wrap guard then adds every
+  sub-group whose Cauchy-Schwarz bound on |s| (squared row-norm bounds taken
+  from the E2M1 codes in the quantizer) reaches 240 log2 units. A pre-pass
+  before pass 1 samples 64 query rows x 256 keys per head and sends whole
+  heads with a wide score distribution to pass 2 directly (pass 1 skips them;
+  a speed decision only). It also scores the sampled rows exactly against the
+  few 16-key blocks whose K norm bound is far above the head's mean
+  (attention-sink-like keys that even sampling misses) and sends the head to
+  pass 2 when at least half the rows would hold their softmax mass on a few
+  keys. Pass 2 quantizes the listed rows of Q without the fold and recomputes
+  them with the unfolded kernel, one sub-group per listed entry, overwriting
+  what pass 1 wrote for them. Every row is therefore computed either by the
+  folded loop inside its window or by the unfolded kernel, so the supported
+  score range below is unchanged; the output is deterministic (it does not
+  depend on the order in which the passes list sub-groups) and NHD / HND agree
+  bitwise; the rows pass 1 keeps differ in rounding from the split API, which
+  never folds. Extra per-call workspace (torch allocations, released after the
+  call): the list (H x ceil(Sq / 256) x 16 ints), a second Q buffer and its
+  scales for the listed rows, and the row-norm bounds (one float per 16 rows
+  of Q and of K).
+
+  Supported score range: rows whose largest scaled score
+  M (the logit times 1/sqrt(128) in log2 units; the row LSE is M plus at most
+  log2 of the key count) is below about 4000 give finite output and LSE as
+  accurate against an FP32 reference as the other kernels'. Rows with M of
+  about 6000 and more can come out NaN: when the running max jumps far above
+  the BF16 centre inside a trip, the producer's BF16 operand DA' is too coarse
+  and the P of the row's largest key underflows (row sum 0). The other
+  kernels return finite but equally wrong values there (the softmax is
+  one-hot and the E2M1 operands flip the argmax).
 
 - BF16 XPU tensors, `B=1`, MHA (`Hq == Hkv`), non-causal. Both fused variants accept rectangular prefill with positive
   independent `Sq` and `Skv` (K and V must share `Skv`).
@@ -256,7 +317,12 @@ re-quantized per hop. `..._prequant_accumulate(q_quant, q_scale, kv_buffers,
 acc, acc_lse, first=, out=)` attends one shard against prequantized Q and
 folds the block into a caller-held FP32 running output + log2 LSE with the
 online-softmax rescale (`first=True` initializes; passing a BF16 `out` on the
-last block writes the merged row there directly). Merge weights use the same
+last block writes the merged row there directly). For the V3 pure variant with
+`bf16_scores=True` and shards of at least 1024 keys the buffers are in the
+transposed-QK format (see above): a ring built from shards of at least 1024 keys
+uses that kernel for every block, shards below 1024 keys use the long-KV format,
+and a ring must not mix classes between quantize and accumulate or between
+deepklox builds. Merge weights use the same
 denominator that normalized the block output, so weights and O stay a matched
 pair; blocks merge in FP32 and round once at the end.
 For either variant, pass `kv_seq_len=Skv` to its `*_prequant_accumulate`
@@ -381,7 +447,7 @@ output scatter is needed. The mapped route uses V2's generic Q/K and V
 quantizers to handle arbitrary head indices; ordinary unmapped V2 calls
 retain their optimized quantizer dispatch and public API.
 
-Requires CRI, packed BF16 HND/NHD Q/K/V with identical shape (`Sq == Skv`),
+Requires Intel GPU D-Series, packed BF16 HND/NHD Q/K/V with identical shape (`Sq == Skv`),
 B=1, D=128, non-causal MHA and `0 <= outlier_heads < H`.
 MXFP8 rectangular input is explicitly rejected, not routed to BF16.
 Non-aligned S is accepted like ordinary V2. Other unsupported configurations
@@ -558,7 +624,7 @@ NHD layouts.
   multi-payload `copy`/`prefetch`), `cute/algorithm/subgroup_algorithms.hpp`,
   `cute/arch/reorder_xe35.hpp`, and the `cute/util/compat/launch_policy.hpp`
   private-tag launch-range init (oneAPI 2026.3+ removed the `nd_range`
-  default constructor). The CRI guard is the global `-DSYCL_INTEL_TARGET=35`
+  default constructor). The Intel GPU D-Series guard is the global `-DSYCL_INTEL_TARGET=35`
   (v0.9.3-cri switched it from `SYCL_TARGET_INTEL_GPU_CRI`; since the same
   bump, no-accumulate MMAs select `mma.without_acc()` — the
   `cute::gemm<true>` form and `explode_mma`'s bool parameter are gone, the
@@ -590,6 +656,10 @@ NHD layouts.
   the O the kernel produced, not a full-precision logsumexp).
 - Ring results merge in FP32 and round once — slightly *more* accurate than
   the per-hop BF16 path, not bitwise-equal to it.
+- Folded passes: a head the pre-pass sends to pass 2 quantizes Q twice
+  (folded, then plain), so inputs with wide score distributions run slightly
+  slower than the unfolded kernel would; a head it misses is computed by both
+  passes.
 
 
 ### Hybrid rectangular example

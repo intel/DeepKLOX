@@ -2,8 +2,8 @@
  * Copyright (C) 2026 Intel Corporation, All rights reserved.
  * SPDX-License-Identifier: BSD-3-Clause
  *
- * Qwen sparse attention (QSA) -- ascending block order for the bf16 prefill
- * kernel (Xe3P).
+ * Qwen sparse attention (QSA) -- ascending block order for the prefill kernel
+ * (Xe3P).
  *
  * sort_blocks sorts a row's selected block ids ascending as unsigned (negative
  * ids, which BlockSelection masks, go last).  One sub-group sorts its own row

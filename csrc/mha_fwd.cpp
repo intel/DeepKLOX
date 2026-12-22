@@ -77,7 +77,8 @@ void mha_xe3_decode_interface(
   bool is_causal,
   bool is_local,
   bool is_sink,
-  int num_kv_splits);
+  int num_kv_splits,
+  bool pd_mixed = false);
 #endif
 
 // Defined in csrc/mha/xe_3/mha_prefill_interface.cpp
@@ -109,6 +110,35 @@ void mha_xe3_prefill_interface(
   bool is_local,
   bool is_sink,
   int num_kv_splits,
+  bool fast_exp,
+  bool pd_mixed = false);
+#endif
+
+// Defined in csrc/mha/xe_3/mha_pd_mixed_interface.cpp
+#if defined(DEEPKLOX_ENABLED_KERNELS_MHA_DECODE) && defined(DEEPKLOX_ENABLED_KERNELS_MHA_PREFILL)
+void mha_xe3_pd_mixed_interface(
+  sycl::queue& queue,
+  const at::Tensor& q,
+  const at::Tensor& k_cache,
+  const at::Tensor& v_cache,
+  at::Tensor& out,
+  at::Tensor& softmax_lse,
+  const at::Tensor& block_table,
+  const at::Tensor& cu_seqlens_q,
+  std::optional<at::Tensor> cu_seqlens_k,
+  std::optional<at::Tensor> seqlens_k,
+  int max_seqlen_q,
+  int max_seqlen_k,
+  std::optional<at::Tensor> q_scale,
+  std::optional<at::Tensor> k_scale,
+  std::optional<at::Tensor> v_scale,
+  std::optional<double> sm_scale,
+  std::optional<at::Tensor> sm_sink_,
+  int window_size_left,
+  int window_size_right,
+  bool is_causal,
+  bool is_local,
+  bool is_sink,
   bool fast_exp);
 #endif
 
@@ -396,6 +426,14 @@ fwd_fa3(at::Tensor q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seql
     // Varlen decode reads paged KV only; packed contiguous varlen K/V runs prefill.
     bool const runs_prefill = max_seqlen_q > 1 || prefill_only ||
         (!is_paged && (is_varlen_q || is_varlen_k));
+    // Paged varlen Q with query lengths above 1 may mix prefill and decode requests. Without both
+    // kernel groups such calls keep the plain prefill route.
+#if defined(DEEPKLOX_ENABLED_KERNELS_MHA_DECODE) && defined(DEEPKLOX_ENABLED_KERNELS_MHA_PREFILL)
+    bool const pd_mixed = max_seqlen_q > 1 && !prefill_only && is_paged &&
+        cu_seqlens_q_.has_value();
+#else
+    bool const pd_mixed = false;
+#endif
     int num_kv_splits = 1;
     if (runs_prefill) {
       TORCH_CHECK(num_splits <= 1,
@@ -465,6 +503,37 @@ fwd_fa3(at::Tensor q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seql
             num_kv_splits);
 #else
             TORCH_CHECK(false, "MLA decode kernel was not built. Rebuild with DEEPKLOX_ENABLED_KERNELS=mla_decode or all.");
+#endif
+#if defined(DEEPKLOX_ENABLED_KERNELS_MHA_DECODE) && defined(DEEPKLOX_ENABLED_KERNELS_MHA_PREFILL)
+    } else if (pd_mixed) {
+      if (is_xe3p_arch()) {
+        mha_xe3_pd_mixed_interface(
+            queue,
+            q,
+            k,
+            v,
+            out,
+            softmax_lse,
+            page_table,
+            *cu_seqlens_q_,
+            cu_seqlens_k_,
+            seqused_k_,
+            max_seqlen_q,
+            max_seqlen_k,
+            q_descale_,
+            k_descale_,
+            v_descale_,
+            softmax_scale_,
+            softmax_sink_,
+            window_size_left,
+            window_size_right,
+            is_causal,
+            is_local,
+            is_sink,
+            fast_exp);
+      } else {
+        TORCH_CHECK(false, "Mixed MHA prefill/decode batches need an XE3P (CRI) device.");
+      }
 #endif
     } else if (runs_prefill) {
 #ifdef DEEPKLOX_ENABLED_KERNELS_MHA_PREFILL

@@ -67,7 +67,6 @@ enum class Kind {
   MxFp8,
   MxFp4,
   Qfp16KvFp8MmaFp16,
-  Qbf16KvFp8MmaFp16,
   Qbf16KvFp8MmaBf16,
   Qbf16KvFp8MmaFp8
 };
@@ -81,6 +80,10 @@ struct Format {
   using ElementScale = Scale;
   using ElementMma = Mma;
   static constexpr bool BlockScale = Block;
+  static constexpr bool KvPreconverted = false;
+  static constexpr bool KvScaleFolded = false;
+  static constexpr bool kv_storage_16bit =
+      cute::sizeof_bits_v<KV> == 16 && cute::sizeof_bits_v<V> == 16;
 };
 
 // `name` is the data format selected by (dtype_q, dtype_kv, mma_dtype), see fmha_dtype_name().
@@ -125,10 +128,22 @@ struct Qfp16KvFp8E4M3MmaFp16 : Format<Kind::Qfp16KvFp8MmaFp16, cutlass::half_t, 
 struct Qfp16KvMxFp8E4M3MmaFp16 : Format<Kind::Qfp16KvFp8MmaFp16, cutlass::half_t, cutlass::float_e4m3_t, cutlass::float_e4m3_t, cutlass::float_ue8m0_t, true> {
   static constexpr char const* name = "qfp16_kvmxfp8_e4m3_mmafp16";
 };
-// BF16 Q with FP8 E4M3 K/V on the FP16 MMA, one scalar scale per tensor: Q is converted to FP16 in
-// the kernel and K/V use the hardware FP8->FP16 conversion.
-struct Qbf16KvFp8E4M3MmaFp16 : Format<Kind::Qbf16KvFp8MmaFp16, cutlass::bfloat16_t, cutlass::float_e4m3_t, cutlass::float_e4m3_t, float, false, cutlass::half_t> {
-  static constexpr char const* name = "qbf16_kvfp8_e4m3_mmafp16";
+// Internal storage formats produced by the KV dequantization pre-pass:
+// - FP8 K/V converts to 16-bit and retains per-tensor descale_k / descale_v semantics.
+// - MXFP8 K/V folds E8M0 block scales into FP16 during the pre-pass, so attention runs plain
+//   FP16 DPAS without block scales or per-tensor descales.
+struct Qfp16KvFp8E4M3Preconverted : Format<Kind::Qfp16KvFp8MmaFp16,
+    cutlass::half_t, cutlass::half_t, cutlass::half_t, float, false> {
+  static constexpr bool KvPreconverted = true;
+};
+struct Qfp16KvMxFp8E4M3Preconverted : Format<Kind::Qfp16KvFp8MmaFp16,
+    cutlass::half_t, cutlass::half_t, cutlass::half_t, float, false> {
+  static constexpr bool KvPreconverted = true;
+  static constexpr bool KvScaleFolded = true;
+};
+struct Qbf16KvFp8E4M3Preconverted : Format<Kind::Qbf16KvFp8MmaBf16,
+    cutlass::bfloat16_t, cutlass::bfloat16_t, cutlass::bfloat16_t, float, false, cutlass::bfloat16_t> {
+  static constexpr bool KvPreconverted = true;
 };
 // BF16 Q with FP8 E4M3 K/V on the BF16 MMA, one scalar scale per tensor.
 struct Qbf16KvFp8E4M3MmaBf16 : Format<Kind::Qbf16KvFp8MmaBf16, cutlass::bfloat16_t, cutlass::float_e4m3_t, cutlass::float_e4m3_t, float, false, cutlass::bfloat16_t> {
@@ -154,19 +169,24 @@ template <class F> inline constexpr bool is_fp8 = F::kind == Kind::Fp8;
 template <class F> inline constexpr bool is_mxfp8 = F::kind == Kind::MxFp8;
 template <class F> inline constexpr bool is_mx = F::kind == Kind::MxFp8 || F::kind == Kind::MxFp4;
 template <class F> inline constexpr bool is_qfp16_kvfp8_mmafp16 = F::kind == Kind::Qfp16KvFp8MmaFp16;
-template <class F> inline constexpr bool is_qbf16_kvfp8_mmafp16 = F::kind == Kind::Qbf16KvFp8MmaFp16;
 template <class F> inline constexpr bool is_qbf16_kvfp8_mmabf16 = F::kind == Kind::Qbf16KvFp8MmaBf16;
 template <class F> inline constexpr bool is_qbf16_kvfp8_mmafp8 = F::kind == Kind::Qbf16KvFp8MmaFp8;
+template <class F> inline constexpr bool supports_kv_dequant =
+    (is_qfp16_kvfp8_mmafp16<F> || is_qbf16_kvfp8_mmabf16<F>) && !F::KvPreconverted;
+
+template <class D>
+using PreconvertedFormat = cute::conditional_t<
+    is_qbf16_kvfp8_mmabf16<D>,
+    Qbf16KvFp8E4M3Preconverted,
+    cute::conditional_t<D::BlockScale, Qfp16KvMxFp8E4M3Preconverted, Qfp16KvFp8E4M3Preconverted>>;
 
 // FP4 (e2m1) DPAS atom has K=64, so the "NoE2M1" lists serve hdim96.
 using Bf16Dtypes = List<Bf16>;   // hdim72
 using MxDtypes = List<MxFp8E5M2, MxFp8E4M3, MxFp4E2M1>;
 using MxDtypesNoE2M1 = List<MxFp8E5M2, MxFp8E4M3>;
 using MixedPrecisionDtypes = List<Qfp16KvFp8E4M3MmaFp16, Qfp16KvMxFp8E4M3MmaFp16,
-                                  Qbf16KvFp8E4M3MmaFp16, Qbf16KvFp8E4M3MmaBf16,
-                                  Qbf16KvFp8E4M3MmaFp8>;
+                                  Qbf16KvFp8E4M3MmaBf16, Qbf16KvFp8E4M3MmaFp8>;
 using Qfp16KvFp8MmaFp16Dtypes = List<Qfp16KvFp8E4M3MmaFp16, Qfp16KvMxFp8E4M3MmaFp16>;
-using Qbf16KvFp8MmaFp16Dtypes = List<Qbf16KvFp8E4M3MmaFp16>;
 using Qbf16KvFp8MmaBf16Dtypes = List<Qbf16KvFp8E4M3MmaBf16>;
 using Qbf16KvFp8MmaFp8Dtypes = List<Qbf16KvFp8E4M3MmaFp8>;
 using BaseDtypes = List<Bf16, Fp8E5M2, Fp8E4M3, Fp4E2M1>;
@@ -197,13 +217,10 @@ inline std::string fmha_dtype_name(std::string const& dtype_q, std::string const
   }
   if (dtype_kv == "fp8_e4m3") {
     if (dtype_q == "bf16") {
-      if (mma_dtype == "fp16") {
-        return "qbf16_kvfp8_e4m3_mmafp16";
-      }
-      if (mma_dtype == "bf16") {
+      if (mma_dtype.empty() || mma_dtype == "bf16") {
         return "qbf16_kvfp8_e4m3_mmabf16";
       }
-      if (mma_dtype.empty() || mma_dtype == "fp8" || mma_dtype == "fp8_e4m3") {
+      if (mma_dtype == "fp8" || mma_dtype == "fp8_e4m3") {
         return "qbf16_kvfp8_e4m3_mmafp8";
       }
       return "qbf16_kvfp8_e4m3_mma" + mma_dtype;
@@ -301,19 +318,12 @@ int fmha_fwd_dispatch_parts(FmhaFwdArguments const& args,
                              args.error_message);
 }
 
-// NHD ([tokens, heads, dim]) when the sequence stride spans all heads; zero (unset) strides
-// and every other layout count as HND ([heads, tokens, dim]).
-inline bool fmha_is_nhd(FmhaFwdStride const& stride, int num_heads) {
-  // 64-bit: a head-major KV pool's head stride times the heads exceeds int32.
-  return stride.seq > 0 && int64_t(stride.seq) >= int64_t(num_heads) * stride.head;
-}
-
 // Decode packs single-token Q/O head-major, so recover its logical layout from K. A one-head,
 // one-row Q is also layout-ambiguous regardless of how its unused sequence stride is written.
 inline bool fmha_blhd_layout(FmhaFwdArguments const& args) {
   if ((args.num_heads_q == 1 && args.seq_len_qo == 1)
       || (args.stride_q.seq == args.stride_q.head
-          && args.stride_q.batch == args.num_heads_q * args.stride_q.head)) {
+          && int64_t(args.stride_q.batch) == int64_t(args.num_heads_q) * args.stride_q.head)) {
     return fmha_is_nhd(args.stride_k, args.num_heads_kv);
   }
   return fmha_is_nhd(args.stride_q, args.num_heads_q);

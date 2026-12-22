@@ -26,12 +26,41 @@ struct MhcPrePolicy {
     static constexpr int gemm_default_n_splits = 16;
 
     // A single M tile cannot fill Xe3P, so give it more K splits (64 splits
-    // make the Stage2 reduction dominate). Tuned on Xe3P with hidden_size
-    // 4096.
+    // make the Stage2 reduction dominate).
     static int gemm_n_splits(int num_wg_m, int total_k_tiles) {
         const int n_splits = num_wg_m <= 1 ? 32 : gemm_default_n_splits;
         return std::max(1, std::min(n_splits, total_k_tiles));
     }
+
+    // Xe3P decode dispatch. Decode token counts underfill the GPU, so these
+    // choices trade threads/workgroups in flight against per-workgroup work.
+
+    // Fused RMSNorm reduce+Stage2 runs one workgroup per token; widen it
+    // (128 -> 256 -> 512 threads, outputs bitwise identical) while the launch
+    // stays within kStage2NormThreads: 512 threads for T <= 128, 256 for
+    // T <= 256, 128 above.
+    static constexpr int kStage2NormThreads = 64 * 1024;
+    static int stage2_norm_wg_threads(int num_tokens) {
+        int wg = 512;
+        while (wg > 128 && num_tokens * wg > kStage2NormThreads)
+            wg /= 2;
+        return wg;
+    }
+
+    // Small-path (vector) vs split-K DPAS cutoffs for the non-fused ops: the
+    // small path runs for T < the returned token count.
+    //  - mhc_pre: a precomputed fn_split (mhc_prepare_fn) removes the
+    //    per-call BF16 hi/lo split from the DPAS (split-K GEMM) path, so the
+    //    crossover comes much earlier with it. Both paths read the same BF16
+    //    residual.
+    //  - mhc_pre_delayed (6 workgroups per token): T = 22 is the first launch
+    //    past one wave.
+    // The fused post+pre ops keep their own dispatch threshold.
+    // SKUs with a different Xe core count need retuning.
+    static int pre_small_max_tokens(bool has_fn_split) {
+        return has_fn_split ? 5 : 24;
+    }
+    static int delayed_small_max_tokens() { return 22; }
 
     // Large-M token chunking (Xe3P). Stage2
     // re-reads the residual (8*H bytes per token) right after the split-K
@@ -46,15 +75,14 @@ struct MhcPrePolicy {
             (tokens + kTokenAlign - 1) / kTokenAlign * kTokenAlign);
     }
 
-    // mhc_pre: unchunked up to 26 MiB of residual (just past it, unchunked
-    // is 1.26-1.39x slower), else equal chunks of <= 16 MiB (smaller ones
-    // underfill the GEMM, larger ones miss the LLC again).
-    static constexpr int64_t kPreUnchunkedMaxBytes = 26ll << 20;
+    // mhc_pre: unchunked up to one 16 MiB chunk of residual, else equal
+    // chunks of <= 16 MiB (smaller ones underfill the GEMM, larger ones miss
+    // the LLC again).
     static constexpr int64_t kPreChunkBytes = 16ll << 20;
     static int pre_chunk_size(int M, int64_t hidden_size) {
         const int64_t residual_bytes =
             static_cast<int64_t>(M) * 4 * hidden_size * 2;
-        if (residual_bytes <= kPreUnchunkedMaxBytes)
+        if (residual_bytes <= kPreChunkBytes)
             return M;
         const int64_t n_chunks =
             (residual_bytes + kPreChunkBytes - 1) / kPreChunkBytes;
@@ -64,8 +92,7 @@ struct MhcPrePolicy {
     // Fused post+pre: 16 MiB chunks aligned down to 64 tokens; unchunked up
     // to 1.75 chunks (28 MiB at H=4096), two halves below 2 chunks, then
     // fixed chunks. The fused path tolerates a larger unchunked working set
-    // than mhc_pre (only 1.05x slower just past the limit), and byte-based
-    // variants of this rule regressed large-M H=4096 by up to 12%.
+    // than mhc_pre.
     static constexpr int64_t kFusedChunkBytes = 16ll << 20;
     static constexpr int kFusedUnchunkedMaxNum = 7;  // 7/4 = 1.75 chunks
     static constexpr int kFusedUnchunkedMaxDen = 4;

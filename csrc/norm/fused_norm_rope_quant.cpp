@@ -11,14 +11,18 @@
 #include "../sycl_launch.h"
 
 #include <c10/xpu/XPUStream.h>
+#include <ATen/CPUGeneratorImpl.h>
 #include <torch/all.h>
 
 #include "namespace_config.h"
 
 #include <cstdint>
+#include <array>
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <map>
+#include <mutex>
 #include <string>
 #include <type_traits>
 #include <vector>
@@ -251,7 +255,7 @@ template <int Heads, int Threads> class WanNormRopeWidthKernel;
 template <int Heads, int Threads, bool BF16Scores> class WanNormRopeQuantMxfp4WidthKernel;
 template <int Heads, int Threads> class WanNormRopeQuantMxfp8WidthKernel;
 
-enum class RingPrecision : uint8_t { kBf16, kFp8Mixed, kMxFp4 };
+enum class RingPrecision : uint8_t { kBf16, kFp8Mixed, kMxFp4, kMxFp8 };
 
 inline uint8_t encode_e8m0(float scale) {
   return static_cast<uint8_t>(sycl::bit_cast<uint32_t>(scale) >> 23);
@@ -867,10 +871,18 @@ void launch_wan_norm_rope_quant_mxfp4(
 // DeepSymm hybrid V: [H, padded_S, D], scales [H, padded_S/32, D].
 // Unlike the pure-MXFP4 V path, the native mixed quantizer writes this grid
 // directly; no FP4 BDPAS nibble permutation applies to FP8 bytes.
+inline uint8_t wan_mxfp8_bf16_scale(float amax, float& inverse) {
+  const float scale = mxfp4::pow2_ceil_scale(
+      sycl::fmax(amax / 448.0f, 1e-30f), inverse);
+  return encode_e8m0(scale);
+}
+
+template <typename value_t = float, bool NativeMxfp8 = false>
 inline void wan_v_quant_mxfp8(
     sycl::nd_item<1> item, uint32_t* slm,
     int64_t group, const bf16_t* qkv,
-    uint8_t* output, uint8_t* scales, int64_t tokens, int64_t heads) {
+    uint8_t* output, uint8_t* scales, int64_t tokens, int64_t heads,
+    int64_t valid_tokens = -1) {
   const int thread = item.get_local_id(0);
   const int64_t tiles = (tokens + 63) / 64;
   const int64_t head = group / tiles;
@@ -885,7 +897,7 @@ inline void wan_v_quant_mxfp8(
         const int column = word % kPairsPerHead;
         const int64_t token = tile * kVTileRows + row;
         input_vec packed{};
-        if (token < tokens) {
+        if (token < (NativeMxfp8 ? valid_tokens : tokens)) {
           packed = *reinterpret_cast<const input_vec*>(
               qkv + ((token * 3 + 2) * heads + head) * kHeadDim + column * 2);
         }
@@ -899,14 +911,14 @@ inline void wan_v_quant_mxfp8(
 #pragma unroll
   for (int block = 0; block < 2; ++block) {
     if (thread < kHeadDim) {
-      float values[4][8];
+      value_t values[4][8];
       float amax = 0.0f;
 #pragma unroll
       for (int row = 0; row < 32; ++row) {
         const uint32_t word = slm[(block * kVBlockRows + row) * stride + thread / 2];
         const float value = float(sycl::bit_cast<bf16_t>(
             static_cast<uint16_t>(word >> (16 * (thread & 1)))));
-        values[row / 8][row % 8] = value;
+        values[row / 8][row % 8] = value_t(value);
         amax = sycl::fmax(amax, sycl::fabs(value));
       }
       const float value = amax > 0.0f ? amax / 448.0f : 1.0f;
@@ -917,16 +929,28 @@ inline void wan_v_quant_mxfp8(
           !(exponent == 0 && mantissa <= 0x400000)) {
         ++exponent;
       }
-      const float inverse = sycl::ldexp(1.0f, 127 - int(exponent));
+      float inverse;
+      if constexpr (NativeMxfp8) {
+        exponent = wan_mxfp8_bf16_scale(amax, inverse);
+        if (tile * 64 + block * 32 >= valid_tokens) {
+          exponent = 127;
+          inverse = 1.0f;
+        }
+      } else {
+        inverse = sycl::ldexp(1.0f, 127 - int(exponent));
+      }
       scales[((head * tiles + tile) * 2 + block) * kHeadDim + thread] = exponent;
 #pragma unroll
       for (int index = 0; index < 4; ++index) {
 #pragma unroll
         for (int row = 0; row < 8; ++row) {
-          const bf16_t scaled(values[index][row] * inverse);
           output[((head * tiles + tile) * 64 + block * 32 + index * 8 + row) *
                  kHeadDim + thread] =
-              mx::fcvt_half_e4m3(static_cast<sycl::half>(scaled));
+              NativeMxfp8
+                  ? mx::fcvt_half_e4m3(static_cast<sycl::half>(
+                    float(values[index][row]) * inverse))
+                : mx::fcvt_half_e4m3(static_cast<sycl::half>(
+                  bf16_t(float(values[index][row]) * inverse)));
         }
       }
     }
@@ -1247,6 +1271,396 @@ void launch_wan_norm_rope_quant_mxfp8(
       Kernel{qkv, q_weight, k_weight, cos_sin, positions, q_quant, k_quant, v_quant,
              q_scales, k_scales, v_scales, tokens, heads, kSlmWords, epsilon});
 }
+inline std::array<uint32_t, 4> wan_rotation_mask(int64_t seed) {
+  static std::mutex mutex;
+  static std::map<int64_t, std::array<uint32_t, 4>> masks;
+  std::lock_guard<std::mutex> guard(mutex);
+  auto found = masks.find(seed);
+  if (found != masks.end()) return found->second;
+  const auto signs = at::randint(
+      0, 2, {128}, at::detail::createCPUGenerator(uint64_t(seed)),
+      at::TensorOptions().dtype(at::kLong).device(at::kCPU));
+  std::array<uint32_t, 4> mask{};
+  for (int index = 0; index < 128; ++index) {
+    if (signs.data_ptr<int64_t>()[index] == 0) {
+      mask[index / 32] |= uint32_t(1) << (index % 32);
+    }
+  }
+  masks.emplace(seed, mask);
+  return mask;
+}
+
+inline void wan_v_smooth_mxfp8(
+    sycl::nd_item<1> item, const bf16_t* qkv,
+    uint8_t* output, uint8_t* scales, const float* value_mean,
+    int64_t tokens, int64_t heads, int64_t valid_tokens) {
+  auto* local = deepklox::scratch_ptr<uint32_t>();
+  const int thread = item.get_local_id(0);
+  const int64_t head = item.get_group(0) % heads;
+  const int64_t tile = item.get_group(0) / heads;
+  const int64_t padded = (tokens + 63) / 64 * 64;
+#pragma unroll
+  for (int step = 0; step < 2; ++step) {
+    const int row = step * 16 + thread / 8;
+    const int column = thread % 8 * 8;
+    const int64_t token = tile * 32 + row;
+    vec_n_t<uint32_t, 8> packed{};
+    if (token < valid_tokens) {
+      packed = *reinterpret_cast<const vec_n_t<uint32_t, 8>*>(
+          qkv + ((token * 3 + 2) * heads + head) * 128 + column * 2);
+    }
+#pragma unroll
+    for (int index = 0; index < 8; ++index) {
+      local[row * 65 + column + index] = packed.val[index];
+    }
+  }
+  sycl::group_barrier(item.get_group());
+  const float center = value_mean[head * 128 + thread];
+  float values[32];
+  float maximum = 0.0f;
+#pragma unroll
+  for (int row = 0; row < 32; ++row) {
+    const int64_t token = tile * 32 + row;
+    const uint16_t bits =
+        local[row * 65 + thread / 2] >> (16 * (thread % 2));
+    values[row] = token < valid_tokens
+        ? float(sycl::bit_cast<bf16_t>(bits)) - center : 0.0f;
+    maximum = sycl::fmax(maximum, sycl::fabs(values[row]));
+  }
+  float inverse;
+  uint8_t scale = wan_mxfp8_bf16_scale(maximum, inverse);
+  if (tile * 32 >= valid_tokens) {
+    scale = 127;
+    inverse = 1.0f;
+  }
+  scales[(head * (padded / 32) + tile) * 128 + thread] = scale;
+#pragma unroll
+  for (int row = 0; row < 32; ++row) {
+    output[(head * padded + tile * 32 + row) * 128 + thread] =
+        mx::fcvt_half_e4m3(
+            mx::fp32_to_fp16_round_to_odd(values[row] * inverse));
+  }
+}
+
+template <int Heads, int Threads, bool SmoothV, bool RotateQk, int MeanChunk>
+class WanNormRopeQuantAllMxfp8Kernel;
+
+template <int Heads, int Threads, bool SmoothV, bool RotateQk, int MeanChunk>
+void launch_wan_norm_rope_quant_all_mxfp8(
+    sycl::queue& queue, const bf16_t* qkv,
+    const bf16_t* q_weight, const bf16_t* k_weight,
+    const float* cos_sin, const int64_t* positions,
+    uint8_t* q_quant, uint8_t* k_quant, uint8_t* v_quant,
+    uint8_t* q_scales, uint8_t* k_scales, uint8_t* v_scales,
+    int64_t tokens, int64_t heads, int64_t scale_width, float epsilon,
+    std::array<uint32_t, 4> rotation_mask,
+    int64_t valid_kv_len, float* value_mean,
+    const torch::TensorOptions& mean_options) {
+  constexpr int kQkSlotsPerTile = 2 * kVTileRows;
+  constexpr int kSubGroupSize = 32;
+  constexpr int kVec = 16;
+  constexpr int kLoadWords = 8;
+  constexpr int kValuesPerSubGroup = kSubGroupSize * kVec;
+  if (tokens == 0) return;
+  const int64_t width = heads * kHeadDim;
+  constexpr int mean_chunk = MeanChunk;
+  const int64_t mean_splits_wide = SmoothV
+      ? sycl::max<int64_t>(
+            valid_kv_len / mean_chunk + (valid_kv_len % mean_chunk != 0),
+            int64_t(1))
+      : 1;
+  if constexpr (SmoothV) {
+    TORCH_CHECK(
+        mean_splits_wide <= int64_t(std::numeric_limits<int>::max()) - 7,
+        "fused_norm_rope_quant: valid_kv_len exceeds the supported split count");
+  }
+  const int mean_splits = static_cast<int>(mean_splits_wide);
+  constexpr int slm_words = SmoothV ? 1024 : kVMxfp8SlmWords;
+  TORCH_CHECK(
+      scale_width == width / 32,
+      "invalid scale_width: got ", scale_width,
+      ", expected ", (width / 32),
+      " (width=", width, ", heads=", heads, ")");
+  TORCH_CHECK(slm_words * sizeof(uint32_t) <= queue.get_device().get_info<
+                  sycl::info::device::local_mem_size>(),
+              "head count exceeds device local-memory capacity");
+  auto mean_storage = SmoothV
+      ? torch::empty({mean_splits, heads, kHeadDim}, mean_options)
+      : torch::Tensor();
+  float* mean_partials = SmoothV ? mean_storage.data_ptr<float>() : nullptr;
+
+  struct Kernel {
+    const bf16_t *qkv, *q_weight, *k_weight;
+    const float* cos_sin;
+    const int64_t* positions;
+    uint8_t *q_quant, *k_quant, *v_quant, *q_scales, *k_scales, *v_scales;
+    int64_t tokens, heads;
+    int slm_words;
+    float epsilon;
+    std::array<uint32_t, 4> rotation_mask;
+    int64_t valid_kv_len;
+    int mean_splits;
+    float* mean_partials;
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+      return grf128_properties<kSubGroupSize>(slm_words * sizeof(uint32_t));
+    }
+    void operator()(sycl::nd_item<1> item) const {
+      uint32_t* slm = deepklox::scratch_ptr<uint32_t>();
+      const int64_t head_count = Heads == 0 ? heads : Heads;
+      const int64_t width = head_count * kHeadDim;
+      const int64_t padded = (tokens + kVTileRows - 1) / kVTileRows * kVTileRows;
+      const int64_t tiles = padded / kVTileRows;
+      const int64_t group = item.get_group(0);
+      const int64_t head_groups = (head_count + 7) / 8;
+      const int64_t qk_slots = SmoothV ? 2 * mean_chunk : kQkSlotsPerTile;
+      const int64_t slots = SmoothV ? qk_slots + head_groups
+                   : qk_slots + head_count;
+      const int64_t tile = group / slots;
+      int64_t slot = group % slots;
+      if constexpr (SmoothV) {
+        if (slot < head_groups) {
+          if (tile >= mean_splits) return;
+          const int thread = item.get_local_id(0);
+          const int vector = thread % 8;
+          const int token_lane = thread / 64;
+          const int64_t head = slot * 8 + (thread % 64) / 8;
+          const int64_t begin = tile * mean_chunk;
+          const int64_t end = sycl::min(begin + mean_chunk, valid_kv_len);
+          float values[16] = {};
+          if (thread < 128 && head < head_count) {
+            for (int64_t token = begin + token_lane; token < end; token += 2) {
+              const auto packed = *reinterpret_cast<const vec_n_t<uint32_t, 8>*>(
+                  qkv + ((token * 3 + 2) * heads + head) * 128 + vector * 16);
+#pragma unroll
+              for (int index = 0; index < 16; ++index) {
+                const uint16_t bits = packed.val[index / 2] >> (16 * (index % 2));
+                values[index] += float(sycl::bit_cast<bf16_t>(bits));
+              }
+            }
+          }
+          float* local = reinterpret_cast<float*>(slm);
+          if (thread >= 64 && thread < 128) {
+#pragma unroll
+            for (int index = 0; index < 16; ++index) {
+              local[(thread % 64) * 16 + index] = values[index];
+            }
+          }
+          sycl::group_barrier(item.get_group());
+          if (thread < 64 && head < head_count) {
+#pragma unroll
+            for (int index = 0; index < 16; ++index) {
+              mean_partials[(tile * heads + head) * 128 + vector * 16 + index] =
+                  values[index] + local[thread * 16 + index];
+            }
+          }
+          return;
+        }
+        slot -= head_groups;
+      }
+      if (slot >= qk_slots) {
+        wan_v_quant_mxfp8<bf16_t, true>(
+            item, slm, (slot - qk_slots) * tiles + tile,
+            qkv, v_quant, v_scales, tokens, head_count, valid_kv_len);
+        return;
+      }
+      const int thread = item.get_local_id(0);
+      const int64_t token = tile * (SmoothV ? mean_chunk : kVTileRows) +
+                slot / 2;
+      if (token >= padded) return;
+      const int qk = slot % 2;
+      uint8_t* output = qk == 0 ? q_quant : k_quant;
+      uint8_t* scales = qk == 0 ? q_scales : k_scales;
+      if (token >= (qk == 0 ? tokens : valid_kv_len)) {
+        for (int64_t column = thread; column < width / 4; column += Threads) {
+          reinterpret_cast<uint32_t*>(output)[
+              (column / 32 * padded + token) * 32 + column % 32] = 0;
+        }
+        for (int64_t group = thread; group < width / 32; group += Threads) {
+          scales[group * padded + token] = 127;
+        }
+        return;
+      }
+      const bf16_t* weight = qk == 0 ? q_weight : k_weight;
+      const bf16_t* input = qkv + (token * 3 + qk) * width;
+      const int64_t position = positions == nullptr ? token : positions[token];
+      if (thread < kHeadDim) {
+        slm[thread] = sycl::bit_cast<uint32_t>(
+            cos_sin[position * kHeadDim + thread]);
+      }
+      using input_vec_t = vec_n_t<uint32_t, kLoadWords>;
+      float sum = 0.0f;
+      for (int64_t column = thread; column < width / (2 * kLoadWords); column += Threads) {
+        const auto packed = reinterpret_cast<const input_vec_t*>(input)[column];
+#pragma unroll
+        for (int word = 0; word < kLoadWords; ++word) {
+          const float first = sycl::bit_cast<float>(packed.val[word] << 16);
+          const float second = sycl::bit_cast<float>(packed.val[word] & 0xffff0000u);
+          sum = sycl::fma(first, first, sum);
+          sum = sycl::fma(second, second, sum);
+        }
+      }
+      const auto sub_group = item.get_sub_group();
+      for (int offset = 1; offset < kSubGroupSize; offset *= 2) {
+        sum += sycl::permute_group_by_xor(sub_group, sum, offset);
+      }
+      if (thread % kSubGroupSize == 0) {
+        slm[kHeadDim + thread / kSubGroupSize] = sycl::bit_cast<uint32_t>(sum);
+      }
+      sycl::group_barrier(item.get_group());
+      sum = 0;
+      for (int subgroup = 0; subgroup < Threads / kSubGroupSize; ++subgroup) {
+        sum += sycl::bit_cast<float>(slm[kHeadDim + subgroup]);
+      }
+      const float inverse_rms = sycl::rsqrt(sum / float(width) + epsilon);
+      sycl::group_barrier(item.get_group());
+      const int64_t subgroup_width =
+          (width + kValuesPerSubGroup - 1) / kValuesPerSubGroup * kValuesPerSubGroup;
+      for (int64_t column = thread * kVec; column < subgroup_width; column += Threads * kVec) {
+        float values[kVec] = {};
+        if (column < width) {
+          const auto weights =
+              *reinterpret_cast<const vec_n_t<uint32_t, kVec / 2>*>(weight + column);
+#pragma unroll
+          for (int pair = 0; pair < kVec / 2; ++pair) {
+            const uint32_t packed = reinterpret_cast<const uint32_t*>(input)[column / 2 + pair];
+            const float first_weight = sycl::bit_cast<float>(weights.val[pair] << 16);
+            const float second_weight = sycl::bit_cast<float>(weights.val[pair] & 0xffff0000u);
+            const float first = round_to_bf16(round_to_bf16(
+                sycl::bit_cast<float>(packed << 16) * inverse_rms) *
+                first_weight);
+            const float second = round_to_bf16(round_to_bf16(
+                sycl::bit_cast<float>(packed & 0xffff0000u) * inverse_rms) *
+                second_weight);
+            const int rope = (column % kHeadDim) / 2 + pair;
+            const float cosine = sycl::bit_cast<float>(slm[rope]);
+            const float sine = sycl::bit_cast<float>(slm[kPairsPerHead + rope]);
+            values[pair * 2] = round_to_bf16(first * cosine - second * sine);
+            values[pair * 2 + 1] = round_to_bf16(first * sine + second * cosine);
+          }
+        }
+        if constexpr (RotateQk) {
+#pragma unroll
+          for (int index = 0; index < kVec; ++index) {
+            const int dim = (column + index) % kHeadDim;
+            if ((rotation_mask[dim / 32] >> (dim % 32)) & 1u) {
+              values[index] = -values[index];
+            }
+          }
+#pragma unroll
+          for (int stride = 1; stride < kVec; stride *= 2) {
+#pragma unroll
+            for (int base = 0; base < kVec; base += 2 * stride) {
+#pragma unroll
+              for (int offset = 0; offset < stride; ++offset) {
+                const float lower = values[base + offset];
+                const float upper = values[base + offset + stride];
+                values[base + offset] = lower + upper;
+                values[base + offset + stride] = lower - upper;
+              }
+            }
+          }
+#pragma unroll
+          for (int mask = 1; mask < 128 / kVec; mask *= 2) {
+#pragma unroll
+            for (int index = 0; index < kVec; ++index) {
+              const float other = sycl::permute_group_by_xor(
+                  sub_group, values[index], uint32_t(mask));
+              values[index] = (thread & mask) ? other - values[index]
+                                             : values[index] + other;
+            }
+          }
+#pragma unroll
+          for (int index = 0; index < kVec; ++index) {
+            values[index] = round_to_bf16(values[index] * 0.08838834764831845f);
+          }
+        }
+        float absmax = 0.0f;
+#pragma unroll
+        for (int index = 0; index < kVec; ++index) {
+          absmax = sycl::fmax(absmax, sycl::fabs(values[index]));
+        }
+        absmax = mx::quant_group_absmax(sub_group, absmax, 32 / kVec);
+        if (column >= width) continue;
+        float inverse_scale;
+        const uint8_t scale = wan_mxfp8_bf16_scale(absmax, inverse_scale);
+        vec_n_t<uint8_t, kVec> packed;
+#pragma unroll
+        for (int index = 0; index < kVec; ++index) {
+          packed.val[index] = mx::fcvt_half_e4m3(
+              static_cast<sycl::half>(values[index] * inverse_scale));
+        }
+        *reinterpret_cast<vec_n_t<uint8_t, kVec>*>(output +
+            (column / kHeadDim * padded + token) * kHeadDim +
+            column % kHeadDim) = packed;
+        if (column % 32 == 0) {
+          scales[column / 32 * padded + token] = scale;
+        }
+      }
+    }
+  };
+  deepklox::nd_launch<WanNormRopeQuantAllMxfp8Kernel<Heads, Threads, SmoothV, RotateQk, MeanChunk>>(
+      queue, sycl::nd_range<1>(
+        sycl::range<1>((SmoothV
+          ? (tokens + mean_chunk - 1) / mean_chunk *
+                (2 * mean_chunk + (heads + 7) / 8)
+              : (tokens + kVTileRows - 1) / kVTileRows * (kQkSlotsPerTile + heads)) * Threads),
+          sycl::range<1>(Threads)),
+      Kernel{qkv, q_weight, k_weight, cos_sin, positions,
+             q_quant, k_quant, v_quant, q_scales, k_scales, v_scales,
+             tokens, heads, slm_words, epsilon, rotation_mask,
+             valid_kv_len, mean_splits, mean_partials});
+  if constexpr (SmoothV) {
+    struct MeanReduceKernel {
+      const float* partials;
+      float* value_mean;
+      int64_t heads;
+      int mean_splits;
+      float inverse_mean_length;
+      auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return grf128_properties<32>(0);
+      }
+      void operator()(sycl::nd_item<1> item) const {
+        const int64_t column = item.get_global_id(0);
+        if (column >= heads * 128) return;
+        float sums[8] = {};
+        for (int slice = 0; slice < 8; ++slice) {
+          for (int split = slice; split < mean_splits; split += 8) {
+            sums[slice] += partials[split * heads * 128 + column];
+          }
+        }
+        value_mean[column] = (((sums[0] + sums[1]) + (sums[2] + sums[3])) +
+                             ((sums[4] + sums[5]) + (sums[6] + sums[7]))) * inverse_mean_length;
+      }
+    };
+    deepklox::nd_launch(queue,
+        sycl::nd_range<1>(sycl::range<1>((heads * 128 + 127) / 128 * 128),
+                          sycl::range<1>(128)),
+        MeanReduceKernel{mean_partials, value_mean, heads, mean_splits,
+                         valid_kv_len > 0 ? 1.0f / float(valid_kv_len) : 0.0f});
+    struct QuantKernel {
+      const bf16_t* qkv;
+      uint8_t *output, *scales;
+      const float* value_mean;
+      int64_t tokens, heads, valid_tokens;
+      auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{
+            sycl::ext::oneapi::experimental::sub_group_size<32>,
+            DEEPKLOX_GRF_PROP(128),
+            sycl::ext::oneapi::experimental::work_group_scratch_size(size_t(32 * 65 * 4))};
+      }
+      void operator()(sycl::nd_item<1> item) const {
+        wan_v_smooth_mxfp8(item, qkv, output, scales, value_mean,
+                           tokens, heads, valid_tokens);
+      }
+    };
+    constexpr int kQuantWorkGroupSize = 128;
+    deepklox::nd_launch(queue,
+        sycl::nd_range<1>(sycl::range<1>(heads * ((tokens + 63) / 64) * 2 * 128),
+                          sycl::range<1>(kQuantWorkGroupSize)),
+        QuantKernel{qkv, v_quant, v_scales, value_mean, tokens, heads, valid_kv_len});
+  }
+}
+
 // The 40-head BF16 path uses 512 threads for short inputs, otherwise 256.
 // Other widths come from qkv.size(2); uncommon heads use streaming launchers.
 template <typename Launch>
@@ -1270,7 +1684,11 @@ std::vector<torch::Tensor> fused_norm_rope_quant(
     const torch::Tensor& cos_sin,
     double epsilon,
     const c10::optional<torch::Tensor>& positions,
-    const std::string& ring_precision) {
+    const std::string& ring_precision,
+    bool smooth_v,
+    const c10::optional<std::string>& qk_rotation,
+    int64_t rotation_seed,
+    const c10::optional<int64_t>& valid_kv_len) {
   using namespace deepklox::wan;
   RingPrecision precision;
   if (ring_precision == "bf16") {
@@ -1279,11 +1697,13 @@ std::vector<torch::Tensor> fused_norm_rope_quant(
     precision = RingPrecision::kFp8Mixed;
   } else if (ring_precision == "mxfp4") {
     precision = RingPrecision::kMxFp4;
+  } else if (ring_precision == "mxfp8") {
+    precision = RingPrecision::kMxFp8;
   } else {
     TORCH_CHECK(
         false,
         "Unsupported ring_precision '", ring_precision,
-        "'; expected 'bf16', 'fp8_mixed', or 'mxfp4'");
+        "'; expected 'bf16', 'fp8_mixed', 'mxfp4', or 'mxfp8'");
   }
   TORCH_CHECK(qkv.device().is_xpu(), "qkv must be an XPU tensor");
   TORCH_CHECK(
@@ -1302,6 +1722,14 @@ std::vector<torch::Tensor> fused_norm_rope_quant(
   TORCH_CHECK(qkv.size(2) > 0 &&
                   qkv.size(2) <= (std::numeric_limits<int>::max() - 256) / kHeadDim,
               "heads must be positive and flattened width must fit int range");
+  TORCH_CHECK(precision != RingPrecision::kMxFp8 || qkv.size(2) % 2 == 0,
+              "heads must be even; got ", qkv.size(2));
+  TORCH_CHECK(
+      precision != RingPrecision::kMxFp8 ||
+          (reinterpret_cast<std::uintptr_t>(qkv.data_ptr()) % 32 == 0 &&
+           reinterpret_cast<std::uintptr_t>(q_weight.data_ptr()) % 32 == 0 &&
+           reinterpret_cast<std::uintptr_t>(k_weight.data_ptr()) % 32 == 0),
+      "MXFP8 qkv, q_weight and k_weight must be 32-byte aligned");
   TORCH_CHECK(q_weight.numel() == qkv.size(2) * kHeadDim);
   TORCH_CHECK(k_weight.numel() == qkv.size(2) * kHeadDim);
   TORCH_CHECK(cos_sin.dim() >= 2 && cos_sin.size(-1) == kHeadDim);
@@ -1319,6 +1747,17 @@ std::vector<torch::Tensor> fused_norm_rope_quant(
   const int64_t tokens = qkv.size(0);
   const int64_t heads = qkv.size(2);
   const int64_t width = heads * kHeadDim;
+  const bool rotate = qk_rotation.has_value() && *qk_rotation != "none";
+  TORCH_CHECK(!rotate || *qk_rotation == "auto" || *qk_rotation == "rh128",
+              "qk_rotation must be 'none', 'auto', 'rh128', or None");
+  const int64_t valid_tokens = valid_kv_len.value_or(tokens);
+  TORCH_CHECK(valid_tokens >= 0 && valid_tokens <= tokens,
+              "valid_kv_len must be in [0, tokens]");
+  TORCH_CHECK(precision == RingPrecision::kMxFp8 ||
+                  (!smooth_v && !rotate && !valid_kv_len.has_value()),
+              "smoothing, rotation, valid_kv_len and V mean require mxfp8");
+  TORCH_CHECK(tokens > 0 || !smooth_v,
+              "returning V mean requires a nonempty sequence");
   const int64_t* positions_ptr =
       has_positions ? positions->data_ptr<int64_t>() : nullptr;
 
@@ -1382,7 +1821,8 @@ std::vector<torch::Tensor> fused_norm_rope_quant(
 
   // MX quant-group size; the quant launcher verifies it matches this value.
   constexpr int64_t kMxBlockSize = 32;
-  const bool v_mxfp8 = precision == RingPrecision::kFp8Mixed;
+  const bool qk_mxfp8 = precision == RingPrecision::kMxFp8;
+  const bool v_mxfp8 = precision == RingPrecision::kFp8Mixed || qk_mxfp8;
   const char* score_mode = std::getenv("DEEPKLOX_SAGE_V3_BF16_SCORES");
   const bool bf16_scores = score_mode != nullptr &&
       std::strcmp(score_mode, "1") == 0;
@@ -1390,7 +1830,8 @@ std::vector<torch::Tensor> fused_norm_rope_quant(
   const int64_t padded_tokens = ((tokens + 63) / 64) * 64;
     // Shapes describe physical storage. Kernels keep their original linear
     // pointer addressing; no extra kernel, copy, transpose or view is needed.
-    const std::vector<int64_t> qk_shape = {heads, padded_tokens, kHeadDim / 2};
+    const std::vector<int64_t> qk_shape = {
+      heads, padded_tokens, qk_mxfp8 ? kHeadDim : kHeadDim / 2};
     const std::vector<int64_t> qk_scale_shape = {
       heads, kHeadDim / kMxBlockSize, padded_tokens};
     auto q_quant = torch::empty(qk_shape, byte_options);
@@ -1405,10 +1846,54 @@ std::vector<torch::Tensor> fused_norm_rope_quant(
     auto k_scales = torch::empty(qk_scale_shape, byte_options);
     auto v_scales = torch::empty(
       {heads, padded_tokens / kMxBlockSize, kHeadDim}, byte_options);
+  auto value_mean = smooth_v
+      ? torch::empty({1, heads, kHeadDim}, qkv.options().dtype(torch::kFloat32))
+      : torch::Tensor();
+  const auto rotation_mask = rotate ? wan_rotation_mask(rotation_seed)
+                                    : std::array<uint32_t, 4>{};
 
   dispatch_heads(heads, [&](auto head_config) {
     constexpr int Heads = decltype(head_config)::value;
     constexpr int Threads = Heads != 0 && Heads <= 40 ? 128 : 256;
+    if (qk_mxfp8) {
+      auto launch = [&](auto smoothing, auto rotation) {
+        auto launch_chunk = [&](auto chunk) {
+          launch_wan_norm_rope_quant_all_mxfp8<
+              Heads, Threads, decltype(smoothing)::value,
+              decltype(rotation)::value, decltype(chunk)::value>(
+            queue, reinterpret_cast<const bf16_t*>(qkv.data_ptr()),
+            reinterpret_cast<const bf16_t*>(q_weight.data_ptr()),
+            reinterpret_cast<const bf16_t*>(k_weight.data_ptr()),
+            cos_sin.data_ptr<float>(), positions_ptr,
+            q_quant.data_ptr<uint8_t>(), k_quant.data_ptr<uint8_t>(),
+            v_quant.data_ptr<uint8_t>(), q_scales.data_ptr<uint8_t>(),
+            k_scales.data_ptr<uint8_t>(), v_scales.data_ptr<uint8_t>(),
+            tokens, heads, scale_width, static_cast<float>(epsilon),
+            rotation_mask, valid_tokens,
+            smooth_v ? value_mean.data_ptr<float>() : nullptr,
+            qkv.options().dtype(torch::kFloat32));
+        };
+        if constexpr (decltype(smoothing)::value) {
+          if (tokens <= 512) {
+            launch_chunk(std::integral_constant<int, 64>{});
+            return;
+          }
+          if (tokens <= 14352) {
+            launch_chunk(std::integral_constant<int, 192>{});
+            return;
+          }
+        }
+        launch_chunk(std::integral_constant<int, 384>{});
+      };
+      if (smooth_v) {
+        if (rotate) launch(std::true_type{}, std::true_type{});
+        else launch(std::true_type{}, std::false_type{});
+      } else {
+        if (rotate) launch(std::false_type{}, std::true_type{});
+        else launch(std::false_type{}, std::false_type{});
+      }
+      return;
+    }
     auto launch = v_mxfp8 ? launch_wan_norm_rope_quant_mxfp8<Heads, Threads>
                : bf16_scores ? launch_wan_norm_rope_quant_mxfp4<Heads, Threads, true>
                : launch_wan_norm_rope_quant_mxfp4<Heads, Threads, false>;
@@ -1431,7 +1916,10 @@ std::vector<torch::Tensor> fused_norm_rope_quant(
       static_cast<float>(epsilon));
   });
 
-  return {q_quant, k_quant, v_quant, q_scales, k_scales, v_scales};
+  std::vector<torch::Tensor> outputs = {
+      q_quant, k_quant, v_quant, q_scales, k_scales, v_scales};
+  if (smooth_v) outputs.push_back(value_mean);
+  return outputs;
 }
 }  // namespace FLASH_NAMESPACE
 

@@ -277,8 +277,8 @@ template <typename InT, typename OutT, int GrfSize, int WorkgroupSize,
 class KdaDecodeFused128Kernel;
 
 template <typename InT, typename OutT, int GrfSize, int RowsPerSg,
-          int SgPerWg, bool ActStreamL1, bool HasLowerBound, typename IndexT,
-          typename StateT, typename BetaT>
+          int SgPerWg, bool ActStreamL1, bool HasLowerBound, bool StateStoreUc,
+          typename IndexT, typename StateT, typename BetaT>
 class KdaDecodeLaneK128Kernel;
 
 template <typename IndexT, int GrfSize>
@@ -3739,7 +3739,7 @@ inline void kda_decode_load_state_row(const StateT* row, uint32_t byte_off,
 #endif
 }
 
-template <bool A32, typename StateT>
+template <bool A32, bool StoreUc, typename StateT>
 inline void kda_decode_store_state_row(StateT* row, uint32_t byte_off,
                                        const float (&src)[8]) {
 #if defined(__SYCL_DEVICE_ONLY__)
@@ -3763,11 +3763,19 @@ inline void kda_decode_store_state_row(StateT* row, uint32_t byte_off,
   }
   if constexpr (A32) {
     const uintptr_t base = reinterpret_cast<uintptr_t>(row);
-    asm volatile("{\nlsc_store.ugm.uc.wb (M1, 16) flat(%1)[%2]:a32u %0:d32x%3 \n}\n"
-                 ::"rw"(data), "rw.u"(base), "rw"(byte_off), "P"(kWords)
-                 : "memory");
+    if constexpr (StoreUc) {
+      asm volatile("{\nlsc_store.ugm.uc.uc (M1, 16) flat(%1)[%2]:a32u %0:d32x%3 \n}\n"
+                   ::"rw"(data), "rw.u"(base), "rw"(byte_off), "P"(kWords)
+                   : "memory");
+    } else {
+      asm volatile("{\nlsc_store.ugm.uc.wb (M1, 16) flat(%1)[%2]:a32u %0:d32x%3 \n}\n"
+                   ::"rw"(data), "rw.u"(base), "rw"(byte_off), "P"(kWords)
+                   : "memory");
+    }
   } else {
-    kda_store_state_words<KdaStateStore::kUcWb, kWords>(
+    constexpr KdaStateStore kPolicy =
+        StoreUc ? KdaStateStore::kUcUc : KdaStateStore::kUcWb;
+    kda_store_state_words<kPolicy, kWords>(
         reinterpret_cast<uintptr_t>(row) + byte_off, data);
   }
 #else
@@ -3785,8 +3793,8 @@ inline void kda_decode_store_state_row(StateT* row, uint32_t byte_off,
 // q/k/v/g/beta/out are read per token at a batch stride (e.g. views into a
 // fused projection output); within a token, heads and features are dense.
 template <typename InT, typename OutT, int GrfSize, int RowsPerSg,
-          int SgPerWg, bool ActStreamL1, bool HasLowerBound, typename IndexT,
-          typename StateT, typename BetaT>
+          int SgPerWg, bool ActStreamL1, bool HasLowerBound, bool StateStoreUc,
+          typename IndexT, typename StateT, typename BetaT>
 void launch_kda_decode_lane_k_128_kernel(
     sycl::queue& queue, const InT* q_ptr, const InT* k_ptr, const OutT* v_ptr,
     const InT* g_ptr, const BetaT* beta_ptr, const IndexT* idx_ptr,
@@ -3813,11 +3821,9 @@ void launch_kda_decode_lane_k_128_kernel(
   // The transposed sum trades more ALU instructions for a dependency chain
   // roughly a third as long.  That wins for the 2-row instance, which runs
   // latency-bound with at most one sub-group per EU (B*H <= 32), and loses
-  // for the issue-bound 4-row instances.
+  // for the issue-bound larger-row instances.
   static constexpr bool kSegRed = RowsPerSg <= 2;
-  // a32u state addressing pays off in exactly the band that wants L1
-  // streaming for the activations (single-wave 4x8, see the row I/O notes).
-  static constexpr bool kStateA32 = ActStreamL1;
+  static constexpr bool kStateA32 = true;
 
     struct Kernel {
       const IndexT* idx_ptr;
@@ -3984,23 +3990,23 @@ void launch_kda_decode_lane_k_128_kernel(
             }
           }
 
-          float v_hat[RowsPerSg];
-          float y[RowsPerSg];
-          #pragma unroll
-          for (int i = 0; i < RowsPerSg; ++i) {
-            v_hat[i] = 0.0f;
-            y[i] = 0.0f;
-            #pragma unroll
-            for (int e = 0; e < kLaneElems; ++e) {
-              s[i][e] *= gamma[e];
-              v_hat[i] = sycl::fma(s[i][e], k[e], v_hat[i]);
-              y[i] = sycl::fma(s[i][e], q[e], y[i]);
-            }
-          }
           const float beta_value = need_sigmoid
               ? 1.0f / (1.0f + sycl::native::exp(-beta_raw)) : beta_raw;
           float out_lane = 0.0f;
           if constexpr (kSegRed) {
+            float v_hat[RowsPerSg];
+            float y[RowsPerSg];
+            #pragma unroll
+            for (int i = 0; i < RowsPerSg; ++i) {
+              v_hat[i] = 0.0f;
+              y[i] = 0.0f;
+              #pragma unroll
+              for (int e = 0; e < kLaneElems; ++e) {
+                s[i][e] *= gamma[e];
+                v_hat[i] = sycl::fma(s[i][e], k[e], v_hat[i]);
+                y[i] = sycl::fma(s[i][e], q[e], y[i]);
+              }
+            }
             // Reduce kq, v_hat[0..R), y[0..R) together: value j ends up in
             // lane(s) j * kLanesPerVal.  Then broadcast kq and the R deltas
             // (needed by every lane for the state update) and gather the R
@@ -4047,11 +4053,24 @@ void launch_kda_decode_lane_k_128_kernel(
               for (int e = 0; e < kLaneElems; ++e) {
                 s[i][e] = sycl::fma(k[e], delta[i], s[i][e]);
               }
-              kda_decode_store_state_row<kStateA32>(
+              kda_decode_store_state_row<kStateA32, StateStoreUc>(
                   rows, st_off + i * kStateRowBytes, s[i]);
             }
           } else {
             kq = sycl::reduce_over_group(sg, kq, sycl::plus<float>{});
+            float v_hat[RowsPerSg];
+            float y[RowsPerSg];
+            #pragma unroll
+            for (int i = 0; i < RowsPerSg; ++i) {
+              v_hat[i] = 0.0f;
+              y[i] = 0.0f;
+              #pragma unroll
+              for (int e = 0; e < kLaneElems; ++e) {
+                s[i][e] *= gamma[e];
+                v_hat[i] = sycl::fma(s[i][e], k[e], v_hat[i]);
+                y[i] = sycl::fma(s[i][e], q[e], y[i]);
+              }
+            }
             #pragma unroll
             for (int i = 0; i < RowsPerSg; ++i) {
               v_hat[i] =
@@ -4067,7 +4086,7 @@ void launch_kda_decode_lane_k_128_kernel(
               for (int e = 0; e < kLaneElems; ++e) {
                 s[i][e] = sycl::fma(k[e], delta, s[i][e]);
               }
-              kda_decode_store_state_row<kStateA32>(
+              kda_decode_store_state_row<kStateA32, StateStoreUc>(
                   rows, st_off + i * kStateRowBytes, s[i]);
             }
           }
@@ -4078,7 +4097,7 @@ void launch_kda_decode_lane_k_128_kernel(
     };
     deepklox::nd_launch<KdaDecodeLaneK128Kernel<
         InT, OutT, GrfSize, RowsPerSg, SgPerWg, ActStreamL1, HasLowerBound,
-        IndexT, StateT, BetaT>>(
+        StateStoreUc, IndexT, StateT, BetaT>>(
         queue,
         sycl::nd_range<2>(
             sycl::range<2>(static_cast<size_t>(batch),
@@ -7902,12 +7921,18 @@ at::Tensor kda_decode_fwd(
       scale_.value_or(1.0 / std::sqrt(static_cast<double>(D))));
   const auto launch_lane_k = [&](const auto* indices, auto* state_ptr,
                                  const auto* beta_ptr) {
-    const auto launch_lb = [&](auto rows_c, auto sgs_c, auto act_c,
-                               auto lb_c) {
+    using StateT = std::remove_pointer_t<decltype(state_ptr)>;
+    const bool store_uc =
+        static_cast<int64_t>(sequence_heads) * D * Dv *
+            static_cast<int64_t>(sizeof(StateT)) >
+        (32LL << 20);
+    const auto launch_lb = [&](auto grf_c, auto rows_c, auto sgs_c, auto act_c,
+                               auto lb_c, auto uc_c) {
       launch_kda_decode_lane_k_128_kernel<
-          bfloat16_t, bfloat16_t, /*GrfSize=*/128,
+          bfloat16_t, bfloat16_t, decltype(grf_c)::value,
           decltype(rows_c)::value, decltype(sgs_c)::value,
-          decltype(act_c)::value, decltype(lb_c)::value>(
+          decltype(act_c)::value, decltype(lb_c)::value,
+          decltype(uc_c)::value>(
           queue, ptr<bfloat16_t>(q), ptr<bfloat16_t>(k), ptr<bfloat16_t>(v),
           ptr<bfloat16_t>(g), beta_ptr, indices,
           ptr<float>(A_log), ptr<float>(dt_bias), state_ptr, state.stride(0),
@@ -7917,32 +7942,35 @@ at::Tensor kda_decode_fwd(
           static_cast<int>(state.size(0)), scale,
           lower_bound_.value_or(0.0), need_sigmoid, use_qk_l2norm);
     };
-    const auto launch = [&](auto rows_c, auto sgs_c, auto act_c) {
+    const auto launch = [&](auto grf_c, auto rows_c, auto sgs_c, auto act_c) {
+      const auto dispatch_uc = [&](auto lb_c) {
+        if (store_uc) {
+          launch_lb(grf_c, rows_c, sgs_c, act_c, lb_c, std::true_type{});
+        } else {
+          launch_lb(grf_c, rows_c, sgs_c, act_c, lb_c, std::false_type{});
+        }
+      };
       if (lower_bound_.has_value()) {
-        launch_lb(rows_c, sgs_c, act_c, std::true_type{});
+        dispatch_uc(std::true_type{});
       } else {
-        launch_lb(rows_c, sgs_c, act_c, std::false_type{});
+        dispatch_uc(std::false_type{});
       }
     };
-    // RowsPerSg x SgPerWg. The band limits assume a full CRI part, where one
-    // wave holds 2048 sub-groups at GRF128; SG count = B*H*128/RowsPerSg, so
-    // 2 rows/SG is a single wave only up to B*H = 32 and 4 rows/SG keeps
-    // B*H <= 64 in one wave; 8-SG work-groups schedule finer than 32-SG ones.
-    // A part with fewer Xe cores runs the 33..64 band in several waves with
-    // the policy below (still correct, not tuned). The activation rows are
-    // read with L1 streaming only in the single-wave 4x8 band: there every
-    // SG of a head loads them at once, so L1 reuse is nil and .st keeps them
-    // from displacing state lines; with more waves the later SGs hit them in
-    // L1.
+    using Grf128 = std::integral_constant<int, 128>;
+    using Grf256 = std::integral_constant<int, 256>;
+    using Grf512 = std::integral_constant<int, 512>;
     using Rows2 = std::integral_constant<int, 2>;
-    using Rows4 = std::integral_constant<int, 4>;
+    using Rows8 = std::integral_constant<int, 8>;
+    using Rows16 = std::integral_constant<int, 16>;
     using Sgs8 = std::integral_constant<int, 8>;
     if (sequence_heads <= 32) {
-      launch(Rows2{}, Sgs8{}, std::false_type{});
+      launch(Grf128{}, Rows2{}, Sgs8{}, std::false_type{});
     } else if (sequence_heads <= 64) {
-      launch(Rows4{}, Sgs8{}, std::true_type{});
+      launch(Grf256{}, Rows8{}, Sgs8{}, std::true_type{});
+    } else if (sequence_heads <= 128) {
+      launch(Grf512{}, Rows16{}, Sgs8{}, std::true_type{});
     } else {
-      launch(Rows4{}, Sgs8{}, std::false_type{});
+      launch(Grf256{}, Rows8{}, Sgs8{}, std::true_type{});
     }
   };
   at::Tensor fused_out;

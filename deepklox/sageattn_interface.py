@@ -730,6 +730,17 @@ def sageattn_v3_quantize(
     ``DEEPKLOX_SAGE_V3_BF16_SCORES`` (with a ``DeprecationWarning``), and
     because that variable is process-wide it keeps the two calls in agreement
     automatically; pass the same explicit value to both if you opt in.
+
+    The byte layout of K, V and their scales depends on ``bf16_scores`` and on
+    the K/V length of this call: with BF16 scores and at least 1024 keys
+    (``hmt`` or not) they are stored for the transposed-QK kernel (64-key
+    panels in the register order of its MMA operands), with BF16 scores and
+    512 to 1023 keys for the long-KV kernels, otherwise in the plain
+    prepacked order. The six buffers have the same sizes in every layout, so
+    producer and consumer must be the same deepklox build, and
+    :func:`sageattn_v3_prequant_accumulate` must be given the same
+    ``bf16_scores`` and a ``kv_seq_len`` (or Q length) in the same length class
+    as the K/V length used here.
     """
     _check_v3_pure_available(q.device)
     layout = _normalize_layout(tensor_layout)
@@ -783,7 +794,10 @@ def sageattn_v3_prequant_accumulate(
     ``acc``'s device, as returned by :func:`sageattn_v3_quantize`;
     ``acc_lse`` must be ``[1,H,Sq]`` float32 and ``out`` BF16 with ``acc``'s
     shape. The packed byte lengths are checked against ``kv_seq_len`` by the
-    kernel entry.
+    kernel entry. The buffers' byte layout depends on ``bf16_scores`` and the
+    K/V length (see :func:`sageattn_v3_quantize`); the sizes do not tell the
+    layouts apart, so ``bf16_scores`` and ``kv_seq_len`` must describe the
+    K/V the buffers were quantized from.
     """
     _check_v3_pure_available(acc.device)
     layout = _normalize_layout(tensor_layout)
@@ -999,6 +1013,7 @@ class sageattn_quantized(NamedTuple):
     # mean, so it travels with the operands instead of being recomputed.
     v_mean: Optional[torch.Tensor] = None
     dtype: Optional[torch.dtype] = None  # output dtype; V2 mirrors the input
+    bf16_scores: bool = False  # MXFP8 split: BF16 QK scores (opt-in)
 
     def buffers(self) -> tuple:
         """The tensors to hand back to C++, in that format's wire order.
@@ -1101,6 +1116,7 @@ def sageattn_quantize(
     qk_rotation: Optional[str] = "auto",
     rotation_seed: int = 42,
     smooth_k: Optional[bool] = None,
+    bf16_scores: bool = False,
 ) -> sageattn_quantized:
     """Quantize BF16 Q/K/V without running attention.
 
@@ -1118,12 +1134,16 @@ def sageattn_quantize(
         hmt: rotate Q/K through a fused Hadamard transform before quantizing
             (where the engine supports it). Every shard of a ring must use the
             same setting.
+        bf16_scores: MXFP8 only. Opt in to BF16 QK scores (default False,
+            FP32 scores). The quantize and attend calls must use the same value.
 
     Returns:
         A :class:`sageattn_quantized` holding the six quantized buffers plus the
         metadata needed to attend them.
     """
     entry = _check_fmt_splittable(fmt)
+    if bf16_scores and fmt != "mxfp8":
+        raise ValueError("bf16_scores is only supported by the mxfp8 split format")
     layout = _normalize_layout(tensor_layout)
 
     has_flag = globals()[entry["has"]]
@@ -1151,6 +1171,8 @@ def sageattn_quantize(
 
     B, Hq, Sq, D = _attention_shape(q, layout)
     _, Hkv, Skv, _ = _attention_shape(k, layout)
+    if bf16_scores and D != 128:
+        raise ValueError(f"bf16_scores requires head_dim=128, got {D}")
     alignment = entry["alignment"]
     padded_sq = -(-Sq // alignment) * alignment
     padded_skv = -(-Skv // alignment) * alignment
@@ -1208,12 +1230,14 @@ def sageattn_quantize(
         )
         # Only V produces the mean, and it must be quantized with that mean
         # already subtracted, so V's call is self-contained.
-        # interleave_keys=True: the V2 PV path consumes the interleaved V order
-        # (step 6). The shared MXFP8 entry defaults to the plain order so the
-        # Hybrid engine can reuse it byte-for-byte.
+        # interleave_keys=bf16_scores: the BF16-score PV path consumes the
+        # interleaved V order (step 6); the FP32-score path uses the plain
+        # order. The shared MXFP8 entry defaults to plain so the Hybrid engine
+        # can reuse it byte-for-byte.
         v_data, v_scale, v_mean = quant_fn(
             v, 2, nhd, B, Hkv, Skv, D, False,
-            rot_signs, rot_mask, smooth_v_on, 1, interleave_keys=True,
+            rot_signs, rot_mask, smooth_v_on, 1,
+            interleave_keys=bool(bf16_scores),
         )
         return sageattn_quantized(
             q_data, q_scale, k_data, k_scale, v_data, v_scale,
@@ -1223,6 +1247,7 @@ def sageattn_quantize(
             smooth_v=smooth_v_on,
             v_mean=v_mean,
             dtype=q.dtype,
+            bf16_scores=bool(bf16_scores),
         )
 
     if fmt in ("mxfp4_mxfp8", "mxfp4"):
@@ -1400,6 +1425,7 @@ def sageattn_attention(
             # Fall back to what the quantize step recorded, so a caller that
             # only passes the operands still gets a matching epilogue.
             operands.smooth_v if smooth_v is None else bool(smooth_v),
+            operands.bf16_scores,
             lse,
         )
         return (out, lse) if return_lse else out
@@ -1430,6 +1456,7 @@ def sageattn(
     smooth_v: Optional[bool] = None,
     qk_rotation: Optional[str] = "auto",
     rotation_seed: int = 42,
+    bf16_scores: bool = False,
 ) -> torch.Tensor:
     """SageAttention with automatic backend selection.
 
@@ -1468,6 +1495,10 @@ def sageattn(
         return_lse: If True, also return the softmax log-sum-exp (LSE) as a
             ``[B, Hq, Sq]`` float32 tensor, i.e. returns ``(out, lse)``. V1 does
             not implement LSE and raises; use V2/V3.
+        bf16_scores: V2 MXFP8 only. Opt in to BF16 QK scores (default False,
+            FP32 scores). Requires ``head_dim=128`` and non-causal attention.
+            The BF16 path is faster but can produce NaN when QK logits are
+            large; keep it off for outlier-heavy inputs.
 
     Returns:
         Output tensor with same layout/dtype as input. If ``return_lse`` is
@@ -1586,6 +1617,14 @@ def sageattn(
         else torch.empty(0, dtype=torch.int32, device=q.device)
     )
 
+    if bf16_scores:
+        if not is_v2_mxfp8:
+            raise ValueError("bf16_scores is only supported by SageAttention V2 MXFP8")
+        if is_causal:
+            raise ValueError("bf16_scores is not supported for causal attention")
+        if D != 128:
+            raise ValueError(f"bf16_scores requires head_dim=128, got {D}")
+
     if use_v2:
         if prec in ("auto", "mxfp8"):
             precision_code = _PRECISION_AUTO
@@ -1604,6 +1643,7 @@ def sageattn(
             lse if lse is not None else torch.empty(0, dtype=torch.float32, device=q.device),
             rotation_signs,
             rotation_mask,
+            bool(bf16_scores),
         )
     else:
         if not _HAS_V1:
@@ -1623,7 +1663,7 @@ def sageattn(
             is_causal,
             softmax_scale,
             smooth_k_on,
-            lse if lse is not None else torch.empty(0, dtype=torch.float32, device=q.device),
+            torch.empty(0, dtype=torch.float32, device=q.device),
         )
 
     if return_lse:

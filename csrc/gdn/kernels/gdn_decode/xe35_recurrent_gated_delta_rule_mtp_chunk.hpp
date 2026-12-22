@@ -28,6 +28,7 @@
 #include <cute/util/sycl_vec.hpp>
 
 #include "cutlass/bfloat16.h"
+#include "gdn/kernels/xe35_bf16.hpp"
 #include "gdn/kernels/gdn_decode/xe35_gdn_gate_math.hpp"
 
 namespace deepklox::gdn::detail::recurrent {
@@ -42,6 +43,8 @@ using MtpChunkDpasBf16 =
 // K values per DPAS step; a lane holds them as dword pairs (the B operand layout).
 static constexpr int kMtpChunkDepth = MtpChunkDpas<8>::K;
 static constexpr int kMtpChunkKSteps = kMtpChunkHeadDim / kMtpChunkDepth;
+// Whole-line state stores pair K steps (s - 1, s).
+static_assert(kMtpChunkKSteps % 2 == 0, "K steps come in 64 B line pairs");
 // State rows per DPAS N block: one per lane.
 static constexpr int kMtpChunkRowBlock = cute::intel::sg_size;
 // k and q rows of a chunk share one B operand of the Gram, one per lane.
@@ -106,7 +109,11 @@ CUTE_DEVICE float mtp_chunk_row_scale(uint32_t max_abs) {
   return sycl::bit_cast<float>(static_cast<uint32_t>(biased) << kFloatMantissaBits);
 }
 
+/* kStateStorePolicy: kDefault stores each lane's row one K step (half a 64 B line) per message;
+ * any other policy stores whole 64 B lines per message (lane pairs swap the halves of a K step
+ * pair), so it needs 64 B aligned state slots. */
 template <typename GatePolicy, int kChunk, class Tile, bool kIdentitySlots, bool kZeroInit,
+          cute::XeStoreCachePolicy kStateStorePolicy = cute::XeStoreCachePolicy::kDefault,
           class Params>
 CUTE_DEVICE void mtp_chunk_kernel(Params const p, const int batch_size,
                                   const int block_batches_log2) {
@@ -225,7 +232,7 @@ CUTE_DEVICE void mtp_chunk_kernel(Params const p, const int batch_size,
   float dt_bias_h = 0.0f;
   if constexpr (!GatePolicy::kPrecomputed) {
     A_neg_h = gate_math::decay_rate(p.A_log[vh]);
-    dt_bias_h = static_cast<float>(p.dt_bias[vh]);
+    dt_bias_h = to_float(p.dt_bias[vh]);
   }
   auto gate_index = [&](int token) -> int64_t {
     if constexpr (GatePolicy::kTokenMajorGates) {
@@ -349,9 +356,9 @@ CUTE_DEVICE void mtp_chunk_kernel(Params const p, const int batch_size,
         const int64_t gi = gate_index(tok0 + lane % kChunk);
         // Still one load per lane; a branch per array measured faster than gather_gate here.
         if (lane < kChunk) {
-          gate = sycl::fmax(static_cast<float>(p.a[gi]), 1e-30f);
+          gate = sycl::fmax(to_float(p.a[gi]), 1e-30f);
         } else {
-          gate = static_cast<float>(p.b[gi]);
+          gate = to_float(p.b[gi]);
         }
       }
       gate_math::broadcast_gates<kChunk>(sg, gate, len, alpha, beta);
@@ -431,7 +438,7 @@ CUTE_DEVICE void mtp_chunk_kernel(Params const p, const int batch_size,
     }
     // a_T S0 as two exact DPAS: a_T = hi + lo, both bf16.
     const bf16 a_hi(a_cum[kChunk - 1]);
-    const bf16 a_lo(a_cum[kChunk - 1] - static_cast<float>(a_hi));
+    const bf16 a_lo(a_cum[kChunk - 1] - to_float(a_hi));
     const UpdateA decay_select[2][2] = {
         {select_rows(0, a_hi.raw()), select_rows(0, a_lo.raw())},
         {select_rows(1, a_hi.raw()), select_rows(1, a_lo.raw())}};
@@ -444,7 +451,7 @@ CUTE_DEVICE void mtp_chunk_kernel(Params const p, const int batch_size,
       float v[kChunk];
       CUTE_UNROLL
       for (int t = 0; t < kChunk; ++t) {
-        const float v_t = static_cast<float>(p.v[out_index(tok0 + sycl::min(t, len - 1), row)]);
+        const float v_t = to_float(p.v[out_index(tok0 + sycl::min(t, len - 1), row)]);
         v[t] = t < len ? v_t : 0.0f;
       }
       float w[kChunk];
@@ -463,7 +470,7 @@ CUTE_DEVICE void mtp_chunk_kernel(Params const p, const int batch_size,
 
         const float u = commit_coef[t] * w[t];
         const uint32_t hi = bf16(u).raw();
-        const uint32_t lo = bf16(u - static_cast<float>(bf16::bitcast(uint16_t(hi)))).raw();
+        const uint32_t lo = bf16(u - to_float(bf16::bitcast(uint16_t(hi)))).raw();
         w_hi[rb][t / 2] |= hi << (16 * (t % 2));
         w_lo[rb][t / 2] |= lo << (16 * (t % 2));
       }
@@ -492,12 +499,36 @@ CUTE_DEVICE void mtp_chunk_kernel(Params const p, const int batch_size,
           // Per lane, the two blocks' 16 K values in order are the B operand's dword pairs.
           S[rb][s] = sycl::bit_cast<MtpChunkPairs>(__builtin_shufflevector(
               rows[0], rows[1], 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15));
-          if (last) {
-            const size_t row_off =
-                static_cast<size_t>(row_base + rb * kMtpChunkRowBlock + lane) * kHeadDim;
-            MtpChunkPairsStore::copy(
-                S[rb][s],
-                *reinterpret_cast<MtpChunkPairs*>(write_base + row_off + static_cast<int64_t>(s * kMtpChunkDepth)));
+          if constexpr (kStateStorePolicy == cute::XeStoreCachePolicy::kDefault) {
+            if (last) {
+              const size_t row_off =
+                  static_cast<size_t>(row_base + rb * kMtpChunkRowBlock + lane) * kHeadDim;
+              MtpChunkPairsStore::copy(
+                  S[rb][s],
+                  *reinterpret_cast<MtpChunkPairs*>(write_base + row_off + static_cast<int64_t>(s * kMtpChunkDepth)));
+            }
+          } else if (last && s % 2 == 1) {
+            // Line = K steps s - 1 (lo) and s of one row. Even lanes send hi, odd lanes lo.
+            using LineStore = cute::XE_STORE<MtpChunkPairs, MtpChunkPairs, kStateStorePolicy>;
+            const bool odd = (lane & 1) != 0;
+            const MtpChunkPairs lo = S[rb][s - 1];
+            const MtpChunkPairs hi = S[rb][s];
+            const MtpChunkPairs send = odd ? lo : hi;
+            MtpChunkPairs recv;
+            CUTE_UNROLL
+            for (int d = 0; d < kMtpChunkDepth / 2; ++d) {
+              recv[d] = sycl::permute_group_by_xor(sg, static_cast<uint32_t>(send[d]), 1);
+            }
+            const int even_row = row_base + rb * kMtpChunkRowBlock + (lane & ~1);
+            const int64_t k_off = (odd ? s : s - 1) * kMtpChunkDepth;
+            // The even row's line (even lane: its lo, odd lane: the even lane's hi), then the
+            // odd row's (even lane: the odd lane's lo, odd lane: its hi).
+            LineStore::copy(odd ? recv : lo,
+                            *reinterpret_cast<MtpChunkPairs*>(
+                                write_base + static_cast<size_t>(even_row) * kHeadDim + k_off));
+            LineStore::copy(odd ? hi : recv,
+                            *reinterpret_cast<MtpChunkPairs*>(
+                                write_base + static_cast<size_t>(even_row + 1) * kHeadDim + k_off));
           }
         }
       }

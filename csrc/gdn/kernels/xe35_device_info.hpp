@@ -35,6 +35,7 @@
 /*! \file
  *  \brief Device queries the GDN kernels size their launches by. */
 
+#include <cstdint>
 #include <optional>
 
 #include <sycl/sycl.hpp>
@@ -58,6 +59,19 @@ inline int xe_core_count_of(const sycl::device& device) {
     cached_device = device;
   }
   return cached_count;
+}
+
+/* The last-level (L2) cache size of `device` in bytes
+ * (sycl::info::device::global_mem_cache_size), cached for the last device. */
+inline int64_t l2_bytes_of(const sycl::device &device) {
+  static thread_local std::optional<sycl::device> cached_device;
+  static thread_local int64_t cached_bytes = 0;
+  if (!cached_device || *cached_device != device) {
+    cached_bytes = static_cast<int64_t>(
+        device.get_info<sycl::info::device::global_mem_cache_size>());
+    cached_device = device;
+  }
+  return cached_bytes;
 }
 
 }  // namespace deepklox::gdn::detail

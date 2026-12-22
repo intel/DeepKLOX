@@ -18,44 +18,51 @@
 
 namespace FLASH_NAMESPACE {
 
-void megamoe_decode(const torch::Tensor &x, const torch::Tensor &logits,
-                    const torch::Tensor &w13, const torch::Tensor &w13_scale,
-                    const torch::Tensor &w2, const torch::Tensor &w2_scale,
-                    torch::Tensor &out, torch::Tensor &act, torch::Tensor &y,
-                    torch::Tensor &sync, bool renormalize,
-                    double routed_scaling_factor, int64_t workers,
-                    const std::optional<at::Tensor> &router_w,
-                    const std::optional<at::Tensor> &shared_w13,
-                    const std::optional<at::Tensor> &shared_w2,
-                    const std::optional<at::Tensor> &shared_gate,
-                    const std::optional<at::Tensor> &topk_ids,
-                    const std::optional<at::Tensor> &topk_weights,
-                    const std::optional<at::Tensor> &x_scale,
-                    const std::optional<double> &swiglu_limit,
-                    const std::optional<at::Tensor> &shared_w13_scale,
-                    const std::optional<at::Tensor> &shared_w2_scale,
-                    const std::optional<at::Tensor> &router_bias,
-                    int64_t expert_start,
-                    const std::optional<at::Tensor> &router_x,
-                    int64_t shared_mod, int64_t shared_rem,
-                    const std::optional<at::Tensor> &shared_expert,
-                    int64_t router_scoring, bool clamp_shared) {
+void megamoe_decode(
+    const torch::Tensor &x, const torch::Tensor &logits,
+    const torch::Tensor &w13, const torch::Tensor &w13_scale,
+    const torch::Tensor &w2, const torch::Tensor &w2_scale, torch::Tensor &out,
+    torch::Tensor &act, torch::Tensor &y, torch::Tensor &sync, bool renormalize,
+    double routed_scaling_factor, int64_t workers,
+    const std::optional<at::Tensor> &router_w,
+    const std::optional<at::Tensor> &shared_w13,
+    const std::optional<at::Tensor> &shared_w2,
+    const std::optional<at::Tensor> &shared_gate,
+    const std::optional<at::Tensor> &topk_ids,
+    const std::optional<at::Tensor> &topk_weights,
+    const std::optional<at::Tensor> &x_scale,
+    const std::optional<double> &swiglu_limit,
+    const std::optional<at::Tensor> &shared_w13_scale,
+    const std::optional<at::Tensor> &shared_w2_scale,
+    const std::optional<at::Tensor> &router_bias, int64_t expert_start,
+    const std::optional<at::Tensor> &router_x, int64_t shared_mod,
+    int64_t shared_rem, const std::optional<at::Tensor> &shared_expert,
+    int64_t router_scoring, bool clamp_shared,
+    const std::optional<at::Tensor> &is_padding,
+    const std::optional<at::Tensor> &bias13,
+    const std::optional<at::Tensor> &bias2, bool is_per_expert) {
   namespace fd = megamoe;
   // Model-level constants; the launch picks the smallest token capacity.
   using Large = fd::Mxfp4Moe<16>;
   TORCH_CHECK(x.is_xpu(), "x must be an XPU tensor");
   TORCH_CHECK(is_xe3p_arch(x.device().index()),
               "megamoe_decode needs Xe3P (CRI)");
+  TORCH_CHECK(bias13.has_value() == bias2.has_value(),
+              "bias13 and bias2 must be given together or both omitted");
+  const bool biased = bias13.has_value();
+  TORCH_CHECK(!is_per_expert || biased,
+              "is_per_expert requires bias13 and bias2");
   // Pair rows: caller routing, plain MXFP4 weights, OCP W4A4, no combine.
   const bool pair_output = out.dim() == 3;
   if (pair_output) {
+    TORCH_CHECK(!biased, "pair output does not support expert bias");
     TORCH_CHECK(topk_ids && topk_weights && !router_w && !router_bias &&
                     !router_x && !shared_w13 && !shared_w2 && !shared_gate &&
                     !shared_w13_scale && !shared_w2_scale && !shared_expert &&
-                    shared_mod == 0 && expert_start == 0 && !x_scale &&
-                    !swiglu_limit && router_scoring == -1,
+                    !is_padding && shared_mod == 0 && expert_start == 0 &&
+                    !x_scale && !swiglu_limit && router_scoring == -1,
                 "pair output requires given top-k, no router, shared expert, "
-                "x_scale or swiglu_limit");
+                "x_scale, is_padding or swiglu_limit");
     TORCH_CHECK(x.dim() == 2 && w13.dim() == 3 && w2.dim() == 3 &&
                     topk_ids->dim() == 2 && w13.scalar_type() == at::kByte &&
                     w2.scalar_type() == at::kByte,
@@ -85,10 +92,16 @@ void megamoe_decode(const torch::Tensor &x, const torch::Tensor &logits,
   for (const auto *t :
        {&router_w, &shared_w13, &shared_w2, &shared_gate, &topk_ids,
         &topk_weights, &x_scale, &shared_w13_scale, &shared_w2_scale,
-        &router_bias, &router_x, &shared_expert})
+        &router_bias, &router_x, &shared_expert, &is_padding, &bias13, &bias2})
     TORCH_CHECK(!t->has_value() || (*t)->device() == x.device(),
                 "all tensors must be on x's device");
   const bool quantized_x = x_scale.has_value();
+  TORCH_CHECK(!is_padding ||
+                  (!quantized_x && is_padding->scalar_type() == at::kBool &&
+                   is_padding->is_contiguous() && is_padding->dim() == 1 &&
+                   is_padding->size(0) == x.size(0)),
+              "is_padding must be a contiguous bool [M] tensor with "
+              "unquantized x");
   TORCH_CHECK(!swiglu_limit ||
                   (*swiglu_limit >= 0.0 && !std::isnan(*swiglu_limit)),
               "swiglu_limit must be non-negative");
@@ -103,10 +116,13 @@ void megamoe_decode(const torch::Tensor &x, const torch::Tensor &logits,
   const bool kn = w16 || mx8w;
   // None or 0 disables the limit; the clamp compares against it in the type of
   // the gate and up values.
-  const float limit = !swiglu_limit || *swiglu_limit == 0.0
+  const double requested_limit =
+      swiglu_limit.value_or(is_per_expert ? 7.0 : 0.0);
+  const float limit = requested_limit == 0.0f
                           ? std::numeric_limits<float>::infinity()
-                      : fp16 ? float(sycl::half(float(*swiglu_limit)))
-                             : float(fd::bf16(float(*swiglu_limit)));
+                      : is_per_expert ? float(requested_limit)
+                      : fp16 ? float(sycl::half(float(requested_limit)))
+                             : float(fd::bf16(float(requested_limit)));
   const int64_t M = x.size(0), H = kn ? w2.size(2) : w2.size(1);
   const int64_t I = (kn ? w13.size(2) : w13.size(1)) / 2;
   const int64_t Is = shared_w13 ? shared_w13->size(0) / 2 : 0;
@@ -416,8 +432,11 @@ void megamoe_decode(const torch::Tensor &x, const torch::Tensor &logits,
       quantized_x ? reinterpret_cast<const uint32_t *>(x.data_ptr()) : nullptr,
       quantized_x ? reinterpret_cast<const uint8_t *>(x_scale->data_ptr())
                   : nullptr};
-  if (!quantized_x)
+  if (!quantized_x) {
     a.swiglu_limit = limit;
+    if (is_padding)
+      a.is_padding = is_padding->data_ptr<bool>();
+  }
   if (router_x)
     a.x = reinterpret_cast<const fd::bf16 *>(router_x->data_ptr());
   // The packed shared expert: one routed entry (mx8: e4m3) in one buffer.
@@ -458,6 +477,29 @@ void megamoe_decode(const torch::Tensor &x, const torch::Tensor &logits,
   TORCH_CHECK(a.k13 % (w16 ? 32 : 64) == 0 && a.k2 % (w16 ? 32 : 64) == 0 &&
                   a.k13 >= H && a.k2 >= I,
               "prepacked K extent");
+  // Expert bias takes BF16 x, MXFP4 weights and caller top-k without a shared
+  // expert.
+  if (biased) {
+    TORCH_CHECK(!w16 && !mx8w && !quantized_x,
+                "bias13 / bias2 take MXFP4 routed experts with bf16 x (no "
+                "BF16 / FP16 / MXFP8 routed experts, no quantized x)");
+    TORCH_CHECK(given && !router_w && !sigmoid && !sqrtsp,
+                "bias13 / bias2 take caller-given topk_ids / topk_weights, "
+                "no in-kernel, sigmoid or sqrtsoftplus router");
+    TORCH_CHECK(!shared_w13 && !shared_gate && !has_shared,
+                "bias13 / bias2 take no shared expert");
+    TORCH_CHECK(bias13->scalar_type() == at::kFloat &&
+                    bias13->is_contiguous() && bias13->dim() == 2 &&
+                    bias13->size(0) == E && bias13->size(1) == 2 * I,
+                "bias13 must be contiguous fp32 [E, 2I]");
+    TORCH_CHECK(bias2->scalar_type() == at::kFloat && bias2->is_contiguous() &&
+                    bias2->dim() == 2 && bias2->size(0) == E &&
+                    bias2->size(1) == H,
+                "bias2 must be contiguous fp32 [E, H]");
+    a.bias13 = bias13->data_ptr<float>();
+    a.bias2 = bias2->data_ptr<float>();
+    a.is_per_expert = is_per_expert;
+  }
   const at::DeviceGuard device_guard(x.device());
   auto &queue = at::xpu::getCurrentXPUStream(x.device().index()).queue();
   // One work-group a Xe-core.
@@ -479,7 +521,7 @@ void megamoe_decode(const torch::Tensor &x, const torch::Tensor &logits,
       w16 ? 32 : (pair_output ? fd::pair_slice(a.I) : Large::kSlice);
   int mode = w16    ? fd::task_mode(pairs, a.I, slice, workers, 2, true)
              : mx8w ? int(pairs * (a.I / slice) <= 32 * workers)
-             : small && !a.sh13
+             : small && !a.sh13 && !biased
                  ? fd::task_mode(pairs, a.I, slice, workers, 1, false)
                  : 0;
   // Keep gate/up K parallelism when each MXFP4 unit spans more columns.
@@ -504,13 +546,14 @@ void megamoe_decode(const torch::Tensor &x, const torch::Tensor &logits,
     a.shared_sel = has_shared ? int(shared_mod << 16 | shared_rem) : 0;
   // Few tokens with in-kernel routing, or two tokens with given ids: the
   // few-token kernel.
-  const bool few = !w16 && !mx8w && !quantized_x && !mx8 && !clamp;
+  const bool few =
+      !w16 && !mx8w && !quantized_x && !mx8 && !clamp && !is_padding;
   if (pair_output)
     fd::launch_pair(queue, a, workers, small, mode, slice, E);
   else if (few && M <= megamoe_small::kMaxTokens && router_w && !sigmoid &&
            !sqrtsp)
     megamoe_small::launch(queue, a, workers);
-  else if (few && M == 2 && given && !shared_w13)
+  else if (few && M == 2 && given && !shared_w13 && !biased)
     megamoe_small::launch_ids(queue, a, workers);
   else if (sigmoid && mx8w)
     fd::launch_sigmoid_mx8(queue, a, workers, small, clamp, has_shared, mode);
@@ -525,6 +568,11 @@ void megamoe_decode(const torch::Tensor &x, const torch::Tensor &logits,
   else if (mx8w)
     fd::launch_routed_mx8(queue, a, workers, small, clamp, mx8, mode,
                           has_shared);
+  else if (biased)
+    small ? fd::launch<fd::BiasedRouted<fd::SwigluClamp<Small>>>(queue, a,
+                                                                 workers)
+          : fd::launch<fd::BiasedRouted<fd::SwigluClamp<Large>>>(queue, a,
+                                                                 workers);
   else if (mode)
     fd::launch_one(queue, a, workers, quantized_x, clamp);
   else if (quantized_x)
@@ -553,6 +601,10 @@ megamoe_kernel_check() {
   fd::check_kernel<fd::GivenX<Large>>(queue, "mxfp4_givenx_16", v);
   fd::check_kernel<fd::SwigluClamp<Small>>(queue, "mxfp4_clamp_8", v);
   fd::check_kernel<fd::SwigluClamp<Large>>(queue, "mxfp4_clamp_16", v);
+  fd::check_kernel<fd::BiasedRouted<fd::SwigluClamp<Small>>>(
+      queue, "mxfp4_biased_8", v);
+  fd::check_kernel<fd::BiasedRouted<fd::SwigluClamp<Large>>>(
+      queue, "mxfp4_biased_16", v);
   fd::check_mx8(queue, v);
   fd::check_routed_mx8(queue, v);
   fd::check_sigmoid(queue, v);

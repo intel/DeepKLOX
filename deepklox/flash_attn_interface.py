@@ -44,6 +44,12 @@ def flash_attn_varlen_func(
     (e4m3/e5m2); other dtypes ignore it. It trades a small accuracy change
     (max ~4% P relative error) for ~8% more fp8 prefill throughput.
 
+    Mixed prefill/decode batches (paged KV only): with block_table and max_seqlen_q > 1,
+    requests with one query token run the decode kernels and longer ones the prefill kernels:
+    each kernel runs over the whole batch and skips the other kind's requests on the device.
+    The KV lengths (each request's own query tokens included) come from seqused_k, or from
+    cu_seqlens_k when seqused_k is None.
+
     Args:
         q_descale: Optional FP8 Q descale tensor.
             - Scalar (0-d or 1-element): per-tensor descale applied uniformly.

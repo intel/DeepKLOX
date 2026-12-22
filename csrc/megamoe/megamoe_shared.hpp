@@ -89,7 +89,10 @@ inline void shared2_task(const Args &a, const Sync &q, Slm<T> &slm,
 #pragma unroll
     for (int p = 0; p < T::kSh2Parts; ++p)
       v += slm.rd[c / kSG + T::kSh2Blk * p][r][c % kSG];
-    atomic_add(a.y[int64_t(r) * a.H + cb * T::kSh2Cols + c], q.sh_gate[r] * v);
+    // Padded rows have a zero gate; skip them so NaN/Inf never reaches y.
+    const float g = q.sh_gate[r];
+    if (g != 0.0f)
+      atomic_add(a.y[int64_t(r) * a.H + cb * T::kSh2Cols + c], g * v);
   }
   sycl::atomic_fence(sycl::memory_order::release, sycl::memory_scope::device);
   sycl::group_barrier(it.get_group());

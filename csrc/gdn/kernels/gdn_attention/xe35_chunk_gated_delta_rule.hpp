@@ -218,15 +218,17 @@ struct GDNArguments {
    * checkpoint_every of its tokens, the j-th (from 0) at row
    * checkpoint_cu_starts[b] + j, for rows in [0, checkpoint_rows) below
    * checkpoint_cu_starts[b + 1] (normally len_b / checkpoint_every of them).
-   * The rows are fp32 whatever StateT is. The stores land on chunk ends, so
-   * checkpoint_every is a multiple of kChunkSize; 0 stores none, and a positive
+   * The rows are fp32, or bf16 with checkpoint_bf16 (a bf16 StateT only). The
+   * stores land on chunk ends, so checkpoint_every is a multiple of
+   * kChunkSize; 0 stores none, and a positive
    * one needs head_k_dim == kCheckpointHeadKDim. Ignored by the state-only
    * pass, since the full pass walks every chunk. checkpoint_cu_starts is
    * non-decreasing: a row two sequences reach is unspecified. */
-  float* checkpoint_state = nullptr;              ///< [checkpoint_rows, num_v_heads, head_v_dim, head_k_dim] FP32
+  void* checkpoint_state = nullptr;               ///< [checkpoint_rows, num_v_heads, head_v_dim, head_k_dim]
   const int64_t* checkpoint_cu_starts = nullptr;  ///< [batch_size + 1]       int64
   int64_t checkpoint_rows = 0;
   int checkpoint_every = 0;
+  bool checkpoint_bf16 = false;
 };
 
 /* Single source of truth for the chunk size; the kernels alias it as

@@ -21,7 +21,7 @@ DSA/QSA/BSA (Block Sparse Attention), SageAttention, GDN, KDA and other kernels.
 
 ## Core Features
 
-All kernels are optimized for Intel Xe3P (CRI).
+All kernels are optimized for Intel GPU D-Series (formerly Crescent Island) (Xe3P).
 
 ### Attention
 
@@ -47,8 +47,8 @@ All kernels are optimized for Intel Xe3P (CRI).
   selected with `precision="int8"`/`"v1"`, the `fmt="int8_mxfp8"` quant/attend
   split, and the `sageattn_varlen` backend.
 - **SageAttention V2** (FP8 / MXFP8): default `sageattn` prefill backend
-  (MXFP8 on CRI), FP16/BF16 inputs, optional V smoothing, Hadamard Q/K
-  rotation and `return_lse`.
+  (MXFP8 on Intel GPU D-Series), FP16/BF16 inputs,
+  optional V smoothing, Hadamard Q/K rotation and `return_lse`.
 - **SageAttention V3 Hybrid** (MXFP4 Q/K + MXFP8 P/V): `sageattn_v3_hybrid`,
   BF16 in/out, B=1, D=128/256, non-causal, any sequence length.
 - **SageAttention V3 pure-MXFP4** (MXFP4 QK and PV): `sageattn_v3`, BF16
@@ -86,7 +86,7 @@ See [docs/sageattn_v3.md](docs/sageattn_v3.md).
 - **MoE GEMM** (BF16, FP8, MXFP4, W4A8, INT4 x INT8): grouped GEMM for MoE
   experts. FP8 supports per-tensor, 128x128 block and MX block scales. Expert
   weights are prepacked with `deepklox.prepack_moe_weights_xe3`.
-- **MegaMoE** (MXFP4 or BF16/FP16 experts): a whole MoE block decode in one
+- **Fused MoE** (MXFP4 or BF16/FP16 experts): a whole MoE block decode in one
   persistent kernel (up to 16 tokens for MXFP4, 4 for BF16/FP16), with
   in-kernel softmax or sigmoid routing and an optional shared expert.
 - **Router GEMM** (BF16 activations, BF16x2 weights): FP32-accurate router GEMM
@@ -122,14 +122,19 @@ See [docs/sageattn_v3.md](docs/sageattn_v3.md).
 
 | Component | Requirement |
 |---|---|
-| GPU | Intel Xe3P (CRI) |
+| GPU | Intel GPU D-Series (Xe3P) |
 | OS | Linux x86_64 |
 | GPU driver | Intel GPU driver with Xe3P support |
-| Compiler / runtime | Intel oneAPI DPC++ >= 2026.2 (Intel OMIX 0.5), matching the PyTorch XPU runtime |
-| Python | 3.12 |
+| Compiler / runtime | Intel oneAPI DPC++ >= 2026.2 (Intel OMIX 0.5), IGC >= 2.43.9, matching the PyTorch XPU runtime |
+| Python | 3.14 |
 | PyTorch | `torch==2.16.0+xpu` (see [requirements.txt](requirements.txt)) |
 | Build tools | CMake >= 3.26, Ninja |
 
+> **Note:** Intel OMIX 0.5.0 ships IGC 2.41, which crashes or miscompiles some
+> Xe3P kernels (e.g.,
+> `mqa_logits`, `sageattn` v2). Overlay the public IGC 2.43.9
+> (`intel-igc-core-2`, `intel-igc-opencl-2`) packages as shown in
+> [Dockerfile.xpu](Dockerfile.xpu).
 
 ## Quick start
 

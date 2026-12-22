@@ -210,7 +210,7 @@ struct XeFmhaFwdPrefillBase<128> {
 
     // Define the work-group tile shape depending on the head-size of the second matmul
 
-    using QKTileK = std::conditional_t<dtype::is_bf16<D>, _64, _128>;
+    using QKTileK = std::conditional_t<D::kv_storage_16bit, _64, _128>;
 
     using ShapeQK = Shape<_512, _64, QKTileK>;
     using ShapePV = Shape<_512, _64, _64>;
@@ -256,7 +256,7 @@ struct XeFmhaFwdPrefillBase<128> {
 
     if (args.is_causal) {
       // pack the heads of each KV when seq_len_qo <= 256
-      if constexpr (dtype::is_bf16<D> || dtype::is_fp8<D>) {
+      if constexpr (D::kv_storage_16bit || dtype::is_fp8<D>) {
         bool const packs_heads = args.num_heads_q % args.num_heads_kv == 0
             && HeadPackedScheduler::max_heads_per_tile(args.num_heads_q / args.num_heads_kv, PackedTileQ) > 1
             && args.seq_len_qo <= 256
@@ -334,19 +334,19 @@ struct XeFmhaFwdPrefillBase<256> {
 
     // Define the work-group tile shape depending on the head-size of the second matmul
 
-    constexpr bool kBf16 = dtype::is_bf16<D>;
+    constexpr bool kv_storage_16bit = D::kv_storage_16bit;
     constexpr bool kFp8 = dtype::is_fp8<D>;
-    using ShapeQK = std::conditional_t<kBf16, Shape<_512, _16, _64>,
+    using ShapeQK = std::conditional_t<kv_storage_16bit, Shape<_512, _16, _64>,
                     std::conditional_t<kFp8,  Shape<_256, _32, _128>, Shape<_256, _64, _64>>>;
-    using ShapePV = std::conditional_t<kBf16, Shape<_512, _64, _16>,
+    using ShapePV = std::conditional_t<kv_storage_16bit, Shape<_512, _64, _16>,
                     std::conditional_t<kFp8,  Shape<_256, _128, _32>, Shape<_256, _64, _64>>>;
-    using ShapeOut = std::conditional_t<kBf16, Shape<_512, _256>, Shape<_256, _256>>;
+    using ShapeOut = std::conditional_t<kv_storage_16bit, Shape<_512, _256>, Shape<_256, _256>>;
     using SubgroupLayoutQK = std::conditional_t<kFp8, Layout<Shape<_16, _1, _1>>, Layout<Shape<_32, _1, _1>>>;
 
-    using ShapeQK_Causal = std::conditional_t<kBf16, Shape<_128, _16, _64>, ShapeQK>;
-    using ShapePV_Causal = std::conditional_t<kBf16, Shape<_128, _64, _16>, ShapePV>;
-    using ShapeOut_Causal = std::conditional_t<kBf16, Shape<_128, _256>, ShapeOut>;
-    using SubgroupLayoutQK_Causal = std::conditional_t<kBf16, Layout<Shape<_8, _1, _1>>, SubgroupLayoutQK>;
+    using ShapeQK_Causal = std::conditional_t<kv_storage_16bit, Shape<_128, _16, _64>, ShapeQK>;
+    using ShapePV_Causal = std::conditional_t<kv_storage_16bit, Shape<_128, _64, _16>, ShapePV>;
+    using ShapeOut_Causal = std::conditional_t<kv_storage_16bit, Shape<_128, _256>, ShapeOut>;
+    using SubgroupLayoutQK_Causal = std::conditional_t<kv_storage_16bit, Layout<Shape<_8, _1, _1>>, SubgroupLayoutQK>;
 
     using ShapeQKLowWave = Shape<_256, _64, _64>;
     using ShapePVLowWave = Shape<_256, _64, _64>;
@@ -389,9 +389,9 @@ struct XeFmhaFwdPrefillBase<512> {
     using ElementK = typename D::ElementK;
     using ElementV = typename D::ElementV;
 
-    constexpr bool kBf16 = dtype::is_bf16<D>;
-    using ShapeQK = std::conditional_t<kBf16, Shape<_256, _16, _64>, Shape<_256, _64, _64>>;
-    using ShapePV = std::conditional_t<kBf16, Shape<_256, _64, _16>, Shape<_256, _64, _64>>;
+    constexpr bool kv_storage_16bit = D::kv_storage_16bit;
+    using ShapeQK = std::conditional_t<kv_storage_16bit, Shape<_256, _16, _64>, Shape<_256, _64, _64>>;
+    using ShapePV = std::conditional_t<kv_storage_16bit, Shape<_256, _64, _16>, Shape<_256, _64, _64>>;
     using ShapeOut = Shape<_256, _512>;
     using SubgroupLayoutQK = Layout<Shape<_32, _1, _1>>;
 

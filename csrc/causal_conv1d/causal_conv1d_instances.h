@@ -24,4 +24,10 @@ cutlass::Status causal_conv1d_fwd_launch(
     sycl::queue &queue,
     deepklox::causal_conv1d::CausalConv1dFwdArguments<T, TS> const &args);
 
+template <deepklox::causal_conv1d::YStore kY, class T, class TS>
+cutlass::Status causal_conv1d_fwd_launch(
+    sycl::queue &queue,
+    deepklox::causal_conv1d::CausalConv1dFwdArguments<T, TS> const &args,
+    deepklox::causal_conv1d::GateCopy<T> const &gates);
+
 } // namespace FLASH_NAMESPACE::causal_conv1d_xe3

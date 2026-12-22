@@ -11,7 +11,9 @@ numbers:
     Q/K/V and FMHA/output finalization) -- recorded, not gated;
   * FMHA-only: the sum of the pure FMHA kernel's device time over three
     profiled calls (torch.profiler, kernels matching PureXeFMHAFwdKernel /
-    sage_v3_online_p) -- which excludes quantization by default.
+    TqkXeFMHAFwdKernel / sage_v3_online_p) -- which excludes quantization by
+    default. Compare builds that move work between the FMHA and the
+    quantizer kernels by the end-to-end number or by FMHA + quantization.
 
 FMHA-only gates use the default or per-shape thresholds below and can be
 overridden with --gate-tops. Profiling runs the public API, including
@@ -83,9 +85,18 @@ GATE_TOPS_BY_SHAPE.update(
     }
 )
 
-_FMHA_NAME_MARKERS = ("PureXeFMHAFwdKernel",)
-_QUANT_QK_MARKERS = ("QuantizeMxKernel", "QuantizeMxQkCoop")
-_QUANT_V_MARKERS = ("QuantizePrepackedVKernel",)
+_FMHA_NAME_MARKERS = ("PureXeFMHAFwdKernel", "TqkXeFMHAFwdKernel")
+_QUANT_QK_MARKERS = (
+    "QuantizeMxKernel",
+    "QuantizeMxQkCoop",
+    "QuantizeMxPairKernel",
+    "QuantizeQkRowsKernel",
+)
+_QUANT_V_MARKERS = (
+    "QuantizePrepackedVKernel",
+    "QuantizeMxCoopVKernel",
+    "QuantizeVtKernel",
+)
 
 
 def _check_env():
@@ -218,7 +229,8 @@ def _run_shape_impl(
     print(
         f"{prefix}FMHA-only median {kernel_ms:.4f} ms ({kernel_tops:.3f} TOPS), "
         f"best {kernel_best_ms:.4f} ms  |  "
-        f"Quant median {quant_ms:.4f} ms (QK={qk_quant_ms:.4f} ms, V={v_quant_ms:.4f} ms)"
+        f"Quant median {quant_ms:.4f} ms (QK={qk_quant_ms:.4f} ms, V={v_quant_ms:.4f} ms)  |  "
+        f"FMHA + quant {kernel_ms + quant_ms:.4f} ms"
     )
 
     shape_gate = (

@@ -30,8 +30,8 @@
  *
  **************************************************************************************************/
 /*! \file
-    \brief Prepares and launches one MoE grouped-GEMM kernel: prepare_kernel<Config> picks
-           Config's kernel, builds its arguments and divmods, and packs them into a
+    \brief Prepares and launches one MoE grouped-GEMM kernel: prepare_kernel<Config> takes
+           Config's kernel (select_flavor's choice), builds its arguments and divmods, and packs them into a
            MoePreparedKernel (moe_api.hpp); launch_prepared<Config> submits it. Both go
            through visit_kernel, the single source of truth for which compile-time kernel a
            GreedyKernel's runtime choices map to; launch_prepared takes that kernel's
@@ -99,10 +99,19 @@ class GreedyGateUpKind;
 template <typename ElementA>
 using GreedyDStoreOverride = cute::C<cute::XeStoreCachePolicy::kWB_UC_UC>;
 
+// mxfp8 and mxfp4 non-gate/up kernels: tiny-expert tiles store D with the default cache policy.
+template <class Config, bool kGateUp, typename ElementA>
+using GreedyDStoreFor =
+    std::conditional_t<(kHasMxfp8StoreVariants<Config> || kHasMxfp4Variants<Config>) && !kGateUp,
+                       deepklox::moe::kernel::MoeTinyExpertDefaultStore<GreedyDStoreOverride<ElementA>>,
+                       GreedyDStoreOverride<ElementA>>;
+
 // On CRI this L2-bypassing store corrupts the unwritten bytes of a partly written 64-byte
 // line, so no two workgroups' D tiles may share a line: every tile's N extent is whole lines.
 // moe_gemm checks the same for output rows (grouped_gemm.cpp).
 inline constexpr int64_t kMoeOutputLineBytes = 64;
+// Threads of the greedy kernels one Xe core holds (32 subgroups of 16).
+inline constexpr size_t kMoeCoreThreads = 512;
 
 // The one kernel-properties list every greedy and decode launch submits with: Xe3p's sub-group
 // size, the grf_size<512> register split (deepklox builds this kernel only for Xe3p; moe_launch.hpp's
@@ -146,6 +155,8 @@ struct GreedyKernelArguments : GreedyArguments<Config> {
   MemoryConfig memory_config = MemoryConfig::kLarge;   // not read by the kernel
   deepklox::moe::kernel::GreedyDivmods divmods{};
   int32_t store_spins = 0;   // greedy_store_spins
+  int32_t a_rows = 0;        // GreedySchedule::a_rows
+  int32_t mix_hot_rows = 0;  // GreedySchedule::mix_hot_rows
 };
 
 // The work-stealing kernel's capture: GreedyKernelArguments plus its tile handout. Only that
@@ -173,6 +184,8 @@ template <class Config>
 inline deepklox::moe::kernel::GreedySchedule greedy_schedule_of(GreedyKernelArguments<Config> const &args) {
   deepklox::moe::kernel::GreedySchedule schedule;
   schedule.store_spins = args.store_spins;
+  schedule.a_rows = args.a_rows;
+  schedule.mix_hot_rows = args.mix_hot_rows;
   return schedule;
 }
 template <class Config>
@@ -180,6 +193,8 @@ inline deepklox::moe::kernel::GreedySchedule
 greedy_schedule_of(GreedyWorkStealingKernelArguments<Config> const &args) {
   deepklox::moe::kernel::GreedySchedule schedule = args.schedule;
   schedule.store_spins = args.store_spins;
+  schedule.a_rows = args.a_rows;
+  schedule.mix_hot_rows = args.mix_hot_rows;
   return schedule;
 }
 
@@ -257,17 +272,23 @@ void launch_kernel_kind(sycl::queue &queue, PreparedKernel<Config> const &prepar
   kernel_args.memory_config = kernel.device.memory_config;
   kernel_args.divmods = prepared.divmods;
   kernel_args.store_spins = greedy_store_spins<Config, KKind>(kernel_args.memory_config);
+  kernel_args.a_rows = kernel.schedule.a_rows;
+  kernel_args.mix_hot_rows = kernel_args.use_decode_plan ? kernel.schedule.mix_hot_rows : 0;
   const bool fp16_scales = args.scales_a_fp16 != nullptr;
   if constexpr (WorkStealing) {
     kernel_args.schedule = kernel.schedule;
   }
   const size_t scratch_words =
       (kernel_args.use_decode_plan ? deepklox::moe::kernel::greedy_decode_plan_words(kernel_args.num_experts) : 1) +
+      (kernel_args.mix_hot_rows > 0 ? deepklox::moe::kernel::greedy_mix_plan_words(kernel_args.num_experts) : 0) +
       (WorkStealing ? deepklox::moe::kernel::kGreedyClaimWords : 0);
 
+  // A core holds 512 threads of these kernels: half-width tiles (256 threads) run two workgroups a core.
   const size_t threads_per_workgroup = Tiles::kThreads;
+  static_assert(kMoeCoreThreads % Tiles::kThreads == 0, "a core holds a whole number of workgroups");
+  constexpr size_t kWorkgroupsPerCore = kMoeCoreThreads / Tiles::kThreads;
   sycl::range<3> local_range  = {1, 1, threads_per_workgroup};
-  sycl::range<3> group_range  = {1, 1, static_cast<size_t>(kernel.device.sm_count)};
+  sycl::range<3> group_range  = {1, 1, static_cast<size_t>(kernel.device.sm_count) * kWorkgroupsPerCore};
   sycl::range<3> global_range = {local_range[0] * group_range[0],
                                  local_range[1] * group_range[1],
                                  local_range[2] * group_range[2]};
@@ -290,7 +311,7 @@ void launch_kernel_kind(sycl::queue &queue, PreparedKernel<Config> const &prepar
                        KindTag>>(
           sycl::nd_range<3>(global_range, local_range), kernel_props, [=](auto) {
             deepklox::moe::kernel::MoEGEMMGreedy<KKind, Config::no_mid, WorkStealing, kBias, deepklox::moe::kernel::MoePlainMainloop<>, MoeDeferStoreOff,
-                               void, void, GreedyDStoreOverride<ElementA>,
+                               void, void, GreedyDStoreFor<Config, kGateUp, ElementA>,
                                LayoutA, LayoutB, LayoutD, Tiles, Activation>(
                 kernel_args.activations, kernel_args.weights, kernel_args.scales_a,
                 kernel_args.scales_b, kernel_args.outputs, kernel_args.expert_rows,
@@ -321,7 +342,7 @@ void launch_kernel_kind(sycl::queue &queue, PreparedKernel<Config> const &prepar
                          KindTag, DistanceTag>>(
             sycl::nd_range<3>(global_range, local_range), kernel_props, [=](auto) {
               deepklox::moe::kernel::MoEGEMMGreedy<KKind, Config::no_mid, WorkStealing, kBias, Mainloop, Store0,
-                                 void, void, GreedyDStoreOverride<ElementA>,
+                                 void, void, GreedyDStoreFor<Config, kGateUp, ElementA>,
                                  LayoutA, LayoutB, LayoutD, Tiles, Activation>(
                   kernel_args.activations, kernel_args.weights, kernel_args.scales_a,
                   kernel_args.scales_b, kernel_args.outputs, kernel_args.expert_rows,
@@ -354,7 +375,7 @@ void launch_kernel_kind(sycl::queue &queue, PreparedKernel<Config> const &prepar
                              TinyTiles, std::pair<KindTag, Policy>, DistanceTag>>(
                 sycl::nd_range<3>(global_range, local_range), kernel_props, [=](auto) {
                   deepklox::moe::kernel::MoEGEMMGreedy<KKind, Config::no_mid, WorkStealing, kBias, Mainloop, Policy,
-                                     void, void, GreedyDStoreOverride<ElementA>,
+                                     void, void, GreedyDStoreFor<Config, kGateUp, ElementA>,
                                      LayoutA, LayoutB, LayoutD, Tiles>(
                       kernel_args.activations, kernel_args.weights, kernel_args.scales_a,
                       kernel_args.scales_b, kernel_args.outputs, kernel_args.expert_rows,
@@ -370,7 +391,7 @@ void launch_kernel_kind(sycl::queue &queue, PreparedKernel<Config> const &prepar
       });
       return;  // exactly one of the above lambda calls ran, by kernel.store_policy
     }
-    // The same tiles without the k-loop barrier (mxfp4 Normal only; kernel_compiled rejects
+    // The same tiles without the k-loop barrier (mxfp4 Normal, fp8 block Normal and All; kernel_compiled rejects
     // every other kind/Config, so the `if constexpr` below is false for them and this
     // queue.parallel_for compiles no kernel).
     if constexpr (kernel_compiled<Config>(KKind, kLadder, BigKPrefetchDistance, WorkStealing,
@@ -381,7 +402,7 @@ void launch_kernel_kind(sycl::queue &queue, PreparedKernel<Config> const &prepar
                        deepklox::moe::kernel::MoeNoKloopBarrier<KindTag>, DistanceTag>>(
           sycl::nd_range<3>(global_range, local_range), kernel_props, [=](auto) {
             deepklox::moe::kernel::MoEGEMMGreedy<KKind, Config::no_mid, WorkStealing, kBias, Mainloop, Store0,
-                               void, void, GreedyDStoreOverride<ElementA>,
+                               void, void, GreedyDStoreFor<Config, kGateUp, ElementA>,
                                LayoutA, LayoutB, LayoutD, NoKloopBarrierTiles, Activation>(
                 kernel_args.activations, kernel_args.weights, kernel_args.scales_a,
                 kernel_args.scales_b, kernel_args.outputs, kernel_args.expert_rows,
@@ -409,55 +430,61 @@ struct KernelChoice {
 };
 
 // Dispatches to Config's one compile-time kernel that matches kernel's runtime choices, by
-// calling visit(KernelChoice<KKind, PrefetchDistance, WorkStealing, TinyTiles>{}). Single
-// source of truth for the (kind, prefetch distance, tile handout, tiny-tile) match:
-// prepare_kernel (for the divmods) and launch_prepared (the actual launch) both go through
-// this, so they can never pick different kernels for the same GreedyKernel. The
-// work-stealing variant is picked when kernel.schedule is dynamic with a tile counter.
-// Every (kind, prefetch distance, tile handout, tiny-tile) combination this ever visits must
-// be one kernel_compiled<Config> (moe_kernel_flavor_select.hpp) says Config compiles; that
-// predicate's own `ladder`/`prefetch_distance`/`work_stealing` checks mirror the `if constexpr`
-// guards above.
+// calling visit(KernelChoice<KKind, PrefetchDistance, WorkStealing, TinyTiles>{}). prepare_kernel
+// (for the divmods) and launch_prepared (the launch) both go through this, so they never pick
+// different kernels for the same GreedyKernel. The work-stealing variant runs when
+// kernel.schedule is dynamic with a tile counter. A choice no kernel matches throws; prepare_kernel
+// rejects those first (kernel_compiled).
 template <class Config, class Visit>
 decltype(auto) visit_kernel(GreedyKernel const &kernel, Visit &&visit) {
   using deepklox::moe::kernel::GreedyKind;
   const bool steals_tiles =
       kernel.schedule.work_stealing && kernel.schedule.tile_counter != nullptr;
+  const int32_t pf = kernel.prefetch_distance;
+  const bool ladder = kernel.small_m_ladder;
   switch (kernel.kind) {
   case GreedyKind::All:
+    if (pf == 2 && !ladder) {
+      return steals_tiles ? visit(KernelChoice<GreedyKind::All, 2, true, Config>{})
+                          : visit(KernelChoice<GreedyKind::All, 2, false, Config>{});
+    }
     if constexpr (kHasBigKTinyTile<Config>) {
-      if (kernel.prefetch_distance == 0) {
+      if (pf == 0 && !ladder) {
         return steals_tiles ? visit(KernelChoice<GreedyKind::All, 0, true, Config>{})
-                             : visit(KernelChoice<GreedyKind::All, 0, false, Config>{});
+                            : visit(KernelChoice<GreedyKind::All, 0, false, Config>{});
       }
     }
-    return steals_tiles ? visit(KernelChoice<GreedyKind::All, 2, true, Config>{})
-                         : visit(KernelChoice<GreedyKind::All, 2, false, Config>{});
+    break;
   case GreedyKind::Tiny:
+    if (pf == 2 && !ladder) {
+      return visit(KernelChoice<GreedyKind::Tiny, 2, false, Config>{});
+    }
     if constexpr (kHasSmallMemoryLadder<Config>) {
-      if (kernel.small_m_ladder) {
-        return visit(KernelChoice<GreedyKind::Tiny, 2, false,
-                                  typename Config::SmallMemoryLadder>{});
+      if (pf == 2 && ladder) {
+        return visit(KernelChoice<GreedyKind::Tiny, 2, false, typename Config::SmallMemoryLadder>{});
       }
     }
     if constexpr (kHasBigKTinyTile<Config>) {
-      if (kernel.prefetch_distance == 0) {
+      if (pf == 0 && !ladder) {
         return visit(KernelChoice<GreedyKind::Tiny, 0, false, Config>{});
       }
     }
-    return visit(KernelChoice<GreedyKind::Tiny, 2, false, Config>{});
+    break;
   case GreedyKind::Mid:
-    // A flavor without a Mid kind (NarrowNConfig) never builds the Mid-kind kernel: with
-    // `if constexpr` it is not even instantiated, so it is one whole kernel less in that TU
-    // (select_kernel never picks Mid for it).
+    // A flavor without a Mid kind (NarrowNConfig) never instantiates the Mid-kind kernel.
     if constexpr (!Config::no_mid) {
-      return visit(KernelChoice<GreedyKind::Mid, 2, false, Config>{});
+      if (pf == 2 && !ladder) {
+        return visit(KernelChoice<GreedyKind::Mid, 2, false, Config>{});
+      }
     }
     break;
   case GreedyKind::Normal:
+    if (pf == 2 && !ladder) {
+      return visit(KernelChoice<GreedyKind::Normal, 2, false, Config>{});
+    }
     break;
   }
-  return visit(KernelChoice<GreedyKind::Normal, 2, false, Config>{});
+  throw std::logic_error("visit_kernel: no compiled kernel for this choice");
 }
 
 } // namespace detail
@@ -489,23 +516,45 @@ void launch_prepared(sycl::queue &queue, MoePreparedKernel const &prepared) {
       });
 }
 
-// Prepares Config's kernel for this problem: select_kernel picks it, greedy_arguments
+// Prepares Config's kernel for this problem (select_flavor's choice): greedy_arguments
 // builds its launch arguments, and the fp16-scales check and pointer swap (INT4 x INT8
 // only) runs once here rather than on every launch. Divmods are computed for the same
 // (KKind, TinyTiles) kernel launch_prepared will dispatch to. A mapping with a bias
 // (VendorTensorMapping::bias) gets the bias kernel. Packs everything into *prepared and
 // points its launch at launch_prepared<Config>. Returns false with *error set on failure.
+// Tiny tiles read a full tile of A rows (GreedySchedule::a_rows): bf16 / fp16 at K >= 2048
+// under 128 rows an expert; mxfp4 at K <= 768 under 128 rows an expert and at any K from 128
+// rows an expert. 0 elsewhere.
+template <class Config>
+int32_t greedy_full_tile_a_rows(int num_experts, int K, MoeRowStats const &rows) {
+  using Element = typename Config::Element;
+  constexpr bool kPlain = Config::scale_kind == ScaleKind::Plain;
+  constexpr bool kMxfp4 = cute::is_same_v<Element, cutlass::float_e2m1_t>;
+  if (rows.total_rows == kPlanUnknownRows) {
+    return 0;
+  }
+  const int64_t decode_max = int64_t(num_experts) * kDecodeMaxRows;
+  if (kMxfp4 && rows.total_rows >= decode_max) {
+    return rows.total_rows;
+  }
+  if (rows.total_rows > decode_max) {
+    return 0;
+  }
+  const bool takes = (kPlain && K >= 2048) || (kMxfp4 && K <= 768);
+  return takes ? rows.total_rows : 0;
+}
+
 template <class Config, class Activation = deepklox::moe::kernel::MoeNoActivation>
 bool prepare_kernel(MoeSetup const &setup, const void *vendor_tm, MoeRowStats const &rows,
-                    MoeDevice device, MoePreparedKernel *out, std::string *error) {
+                    GreedyKernel const &kernel, MoePreparedKernel *out, std::string *error) {
   auto const &tm = *static_cast<VendorTensorMappingFor<Config> const *>(vendor_tm);
   try {
     PreparedKernel<Config> payload;
     payload.bias = tm.bias;
     const bool bias = payload.bias.data != nullptr;
-    payload.kernel = select_kernel<Config>(tm.num_experts, tm.N, tm.K, rows, device, bias,
-                                           deepklox::moe::kernel::kMoeGateUp<Activation>);
+    payload.kernel = kernel;
     payload.args = greedy_arguments<Config>(tm, rows.uniform_m);
+    payload.kernel.schedule.a_rows = greedy_full_tile_a_rows<Config>(tm.num_experts, tm.K, rows);
     if (payload.kernel.schedule.work_stealing) {
       payload.kernel.schedule.tile_counter = setup.tile_counter;
     }
@@ -558,107 +607,169 @@ template <class Config>
 constexpr MoeDecodeTraits decode_traits_for() {
   using ElementA = cutlass::platform::remove_cv_t<typename Config::Element>;
   using ElementB = cutlass::platform::remove_cv_t<WeightFor<Config>>;
-  constexpr bool kTensor = Config::scale_kind == ScaleKind::Tensor;
-  constexpr bool kMx = Config::scale_kind == ScaleKind::Block;
-  // W4A8 (mxfp4 x mxfp8) is MX but neither of these: none of their narrow or wide-grid rules.
-  constexpr bool kMxfp4 = kMx && cute::is_same_v<ElementA, cutlass::float_e2m1_t>;
-  constexpr bool kMxfp8 = kMx && cute::is_same_v<ElementA, cutlass::float_e4m3_t> &&
-                          cute::is_same_v<ElementB, cutlass::float_e4m3_t>;
-  constexpr bool kFp8Block = Config::scale_kind == ScaleKind::BlockFp8 && !std::is_integral_v<ElementA>;
-  MoeDecodeTraits t;
-  t.k_tile = int(cute::get<2>(typename Config::TinyExpertLargeBucketTile{}));
-  t.b_bits = int(cute::sizeof_bits_v<ElementB>);
-  t.mx = kMx;
-  t.mxfp4 = kMxfp4;
-  t.mx_wide = kMxfp4 || kMxfp8;
-  t.long_k_eligible = Config::scale_kind != ScaleKind::BlockFp8;
-  t.min_per_core = kFp8Block ? 2 : 1;
-  t.long_k_min_tiles = kTensor ? 32 : kMoeDecodeMinKTiles;
-  t.narrow_max_rows_320 = kTensor ? INT64_MAX : kMxfp8 ? 160 : 0;
-  t.narrow_max_rows_384 = kTensor || kMxfp8 ? 80 : 0;
-  t.narrow_tail_max_rows = kMxfp4 ? 320 : 0;
-  t.short_k_max_k = kMxfp8 || kFp8Block ? 384 : 1024;
-  return t;
+  constexpr ScaleKind sk = Config::scale_kind;
+  constexpr DecodeDtype dtype =
+      sk == ScaleKind::Block && cute::is_same_v<ElementA, cutlass::float_e2m1_t> ? DecodeDtype::kMxfp4
+      : sk == ScaleKind::Block && cute::is_same_v<ElementA, cutlass::float_e4m3_t> &&
+              cute::is_same_v<ElementB, cutlass::float_e4m3_t>
+          ? DecodeDtype::kMxfp8
+      : sk == ScaleKind::BlockFp8 && !std::is_integral_v<ElementA> ? DecodeDtype::kFp8Block
+      : sk == ScaleKind::Tensor                                     ? DecodeDtype::kTensor
+                                                                    : DecodeDtype::kOther;
+  return MoeDecodeTraits{dtype, int(cute::get<2>(typename Config::TinyExpertLargeBucketTile{})),
+                         int(cute::sizeof_bits_v<ElementB>), sk == ScaleKind::Block, sk != ScaleKind::BlockFp8};
 }
 
-// The decode tiles of width N: 8 / 32 / 64 / 128 rows, one subgroup in M, Config's tiny tile K.
-template <class Config, int N>
+// The decode tiles of width N: 8 / 16 / 32 / 64 / 128 rows, one subgroup in M, Config's tiny tile
+// K; KGroups subgroup groups of N / 16 subgroups each, splitting the K loop.
+template <class Config, int N, int KGroups = 1>
 struct DecodeTilesFor {
   static constexpr int kN = N;
-  static constexpr int kThreads = N;   // N / 16 subgroups of 16
+  static constexpr int kKGroups = KGroups;
+  static constexpr int kThreads = N * KGroups;   // N / 16 subgroups of 16 a group
+  // SLM floats of the other groups' sums at the 16-row tile.
+  static constexpr int kPartialWords = (KGroups - 1) * 16 * N;
   using SubgroupLayout = Layout<Shape<_1, cute::Int<N / 16>, _1>, Stride<cute::Int<N / 16>, _1, _0>>;
   using TileK = decltype(cute::get<2>(typename Config::TinyExpertLargeBucketTile{}));
   template <int M>
   using MmaOf = GreedyMma<Config, Shape<cute::Int<M>, cute::Int<N>, TileK>, SubgroupLayout>;
   using Mma8 = MmaOf<8>;
+  using Mma16 = MmaOf<16>;
   using Mma32 = MmaOf<32>;
   using Mma64 = MmaOf<64>;
   using Mma128 = MmaOf<kernel::kDecodeMaxRowTile>;
+  using ScaleMma = Mma128;
+  static constexpr int kChunkRows = 0;
+  static constexpr int kMaxRows = 0;
 };
 
-// Whether Config compiles the decode kernel of this (N, Direct, Prefetch): the launches
+// The chunked short-K tiles: N wide, kMoeDecodeChunkSubgroups subgroups of N / kMoeDecodeChunkSubgroups
+// columns, 8 / 16 / 32 rows.
+template <class Config, int N>
+struct DecodeChunkTilesFor {
+  static constexpr int kN = N;
+  static constexpr int kThreads = kMoeDecodeChunkSubgroups * 16;
+  static constexpr int kChunkRows = kMoeDecodeChunkRows;
+  static constexpr int kMaxRows = kMoeDecodeChunkRows;
+  static constexpr int kKGroups = 1;
+  static constexpr int kPartialWords = 0;
+  using SubgroupLayout = Layout<Shape<_1, cute::Int<kMoeDecodeChunkSubgroups>, _1>,
+                                Stride<cute::Int<kMoeDecodeChunkSubgroups>, _1, _0>>;
+  using TileK = decltype(cute::get<2>(typename Config::TinyExpertLargeBucketTile{}));
+  template <int M>
+  using MmaOf = GreedyMma<Config, Shape<cute::Int<M>, cute::Int<N>, TileK>, SubgroupLayout>;
+  using Mma8 = MmaOf<8>;
+  using Mma16 = MmaOf<16>;
+  using Mma32 = MmaOf<kMoeDecodeChunkRows>;
+  using ScaleMma = Mma32;
+};
+
+// The 512-wide short-K tiles: kMoeDecodeWideSubgroups subgroups across N, 8 / 16 / 32 rows.
+template <class Config>
+struct DecodeWideTilesFor {
+  static constexpr int kN = kMoeDecodeWideN;
+  static constexpr int kThreads = kMoeDecodeWideSubgroups * 16;
+  static constexpr int kChunkRows = 0;
+  static constexpr int kMaxRows = kMoeDecodeWideMaxRows;
+  static constexpr int kKGroups = 1;
+  static constexpr int kPartialWords = 0;
+  using SubgroupLayout = Layout<Shape<_1, cute::Int<kMoeDecodeWideSubgroups>, _1>,
+                                Stride<cute::Int<kMoeDecodeWideSubgroups>, _1, _0>>;
+  using TileK = decltype(cute::get<2>(typename Config::TinyExpertLargeBucketTile{}));
+  template <int M>
+  using MmaOf = GreedyMma<Config, Shape<cute::Int<M>, cute::Int<kN>, TileK>, SubgroupLayout>;
+  using Mma8 = MmaOf<8>;
+  using Mma16 = MmaOf<16>;
+  using Mma32 = MmaOf<kMoeDecodeWideMaxRows>;
+  using ScaleMma = Mma32;
+};
+
+// Whether Config compiles the decode kernel of this (N, Direct, Prefetch, KGroups): the launches
 // moe_decode_choice can return for Config's traits.
 template <class Config>
-constexpr bool decode_compiled(int n, bool direct, int prefetch) {
+constexpr bool decode_compiled(int n, bool direct, int prefetch, bool chunked, bool wide, int k_groups) {
   constexpr MoeDecodeTraits t = decode_traits_for<Config>();
+  constexpr DecodeRule r = t.rule();
+  if (chunked) {
+    return t.is(DecodeDtype::kMxfp8) && n == kMoeDecodeN && direct && prefetch == kMoeDecodePrefetch;
+  }
+  if (wide) {
+    return t.is(DecodeDtype::kMxfp4) && n == kMoeDecodeWideN && !direct && prefetch == kMoeDecodePrefetch;
+  }
+  if (k_groups != 1) {
+    return k_groups == kMxfp4KSplitGroups && t.is(DecodeDtype::kMxfp4) && n == kMoeDecodeNarrowN &&
+           prefetch == kMoeDecodePrefetch;
+  }
   if (direct) {
     return prefetch == kMoeDecodePrefetch &&
-           (n == kMoeDecodeN || t.narrow_max_rows_320 > 0 || t.narrow_max_rows_384 > 0 || t.narrow_tail_max_rows > 0);
+           (n == kMoeDecodeN || r.narrow_max_rows_320 > 0 || r.narrow_max_rows_384 > 0 || r.narrow_tail_max_rows > 0);
   }
   return (n == kMoeDecodeN && prefetch == kMoeDecodePrefetch) ||
          (n == kMoeDecodeNarrowN && prefetch == kMoeDecodeNarrowPrefetch) ||
-         (n == kMoeDecodeN && prefetch == kMoeDecodeWidePrefetch && t.mx_wide);
+         (n == kMoeDecodeN && prefetch == kMoeDecodeWidePrefetch && t.mx_wide());
 }
 
 template <class Config>
 struct PreparedDecode {
   GreedyArguments<Config> args;
   MoeDecodeChoice choice;
+  kernel::MoeBias bias{};   // device [num_experts, N]; set data: the bias kernel
+  int32_t *tile_counter = nullptr;   // MoeSetup's, read when choice.steal
 };
 
-template <class Config, int N, bool Direct, int Prefetch>
+template <class Config, int N, bool Direct, int Prefetch, bool Chunked, bool Wide, int KGroups, bool kBias>
 class MoeDecodeKernelName;
 
 namespace detail {
 
-template <class Config, int N, bool Direct, int Prefetch>
+template <class Config, int N, bool Direct, int Prefetch, bool Chunked, bool Wide, int KGroups, bool kBias>
 void launch_decode_kernel(sycl::queue &queue, PreparedDecode<Config> const &prepared) {
   using ElementA = typename Config::Element;
   using ElementB = WeightFor<Config>;
-  using Tiles = DecodeTilesFor<Config, N>;
+  using Tiles = cute::conditional_t<Chunked, DecodeChunkTilesFor<Config, N>,
+                                    cute::conditional_t<Wide, DecodeWideTilesFor<Config>, DecodeTilesFor<Config, N, KGroups>>>;
   using Mainloop = cute::conditional_t<Config::scale_kind == ScaleKind::Plain,
                                        kernel::MoePlainMainloop<Prefetch>,
                                        kernel::MoeScaledMainloop<Config::group_n, Config::group_k,
                                                                  Config::scale_kind == ScaleKind::BlockFp8,
                                                                  Prefetch, Prefetch>>;
   const GreedyArguments<Config> args = prepared.args;
+  const kernel::MoeBias bias = prepared.bias;
   const int32_t weights_k = kernel::stored_b_k<ElementB>(args.K);
-  const size_t scratch_words = Direct ? 1 : kernel::greedy_decode_plan_words(args.num_experts);
+  const size_t scratch_words =
+      std::max<size_t>(1, (Direct ? 0 : kernel::greedy_decode_plan_words(args.num_experts) + kernel::kGreedyClaimWords) +
+                              Tiles::kPartialWords);
+  int32_t *const tile_counter = prepared.choice.steal ? prepared.tile_counter : nullptr;
   namespace syclex = sycl::ext::oneapi::experimental;
   const auto kernel_props = moe_kernel_properties(scratch_words);
   const sycl::range<3> local_range{1, 1, size_t(Tiles::kThreads)};
   const sycl::range<3> global_range{1, 1, size_t(prepared.choice.grid) * Tiles::kThreads};
-  queue.parallel_for<MoeDecodeKernelName<Config, N, Direct, Prefetch>>(
+  queue.parallel_for<MoeDecodeKernelName<Config, N, Direct, Prefetch, Chunked, Wide, KGroups, kBias>>(
       sycl::nd_range<3>(global_range, local_range), kernel_props, [=](auto) {
-        kernel::MoEGEMMDecode<Direct, Mainloop, void, void, GreedyDStoreOverride<ElementA>,
+        kernel::MoEGEMMDecode<Direct, kBias, Mainloop, void, void, GreedyDStoreOverride<ElementA>,
                               typename Config::LayoutA, typename Config::LayoutB, typename Config::LayoutD, Tiles>(
             args.activations, args.weights, args.scales_a, args.scales_b, args.outputs, args.expert_rows,
-            args.num_experts, args.N, args.K, weights_k, Config::group_n, Config::group_k,
-            static_cast<int32_t *>(syclex::get_work_group_scratch_memory()));
+            args.num_experts, args.N, args.K, weights_k, Config::group_n, Config::group_k, bias,
+            static_cast<int32_t *>(syclex::get_work_group_scratch_memory()), tile_counter);
       });
 }
 
-template <int N, bool Direct, int Prefetch>
+template <int N, bool Direct, int Prefetch, bool Chunked = false, bool Wide = false, int KGroups = 1>
 struct DecodeVariant {};
 
-// Every (N, Direct, Prefetch) a decode kernel can take; decode_compiled filters them. The
-// (kMoeDecodeN, false, kMoeDecodeWidePrefetch) variant is mxfp8 / mxfp4 only (decode_compiled's t.mx_wide check).
+// Every (N, Direct, Prefetch, KGroups) a decode kernel can take; decode_compiled filters them. The
+// (kMoeDecodeN, false, kMoeDecodeWidePrefetch) variant is mxfp8 / mxfp4 only (decode_compiled's t.mx_wide
+// check), the K-split ones mxfp4 only.
 using DecodeVariants = std::tuple<
     DecodeVariant<kMoeDecodeN, false, kMoeDecodePrefetch>,
     DecodeVariant<kMoeDecodeNarrowN, false, kMoeDecodeNarrowPrefetch>,
     DecodeVariant<kMoeDecodeN, false, kMoeDecodeWidePrefetch>,
     DecodeVariant<kMoeDecodeN, true, kMoeDecodePrefetch>,
-    DecodeVariant<kMoeDecodeNarrowN, true, kMoeDecodePrefetch>>;
+    DecodeVariant<kMoeDecodeNarrowN, true, kMoeDecodePrefetch>,
+    DecodeVariant<kMoeDecodeN, true, kMoeDecodePrefetch, true>,
+    DecodeVariant<kMoeDecodeWideN, false, kMoeDecodePrefetch, false, true>,
+    DecodeVariant<kMoeDecodeNarrowN, false, kMoeDecodePrefetch, false, false, kMxfp4KSplitGroups>,
+    DecodeVariant<kMoeDecodeNarrowN, true, kMoeDecodePrefetch, false, false, kMxfp4KSplitGroups>>;
 
 } // namespace detail
 
@@ -669,11 +780,19 @@ void launch_prepared_decode(sycl::queue &queue, MoePreparedKernel const &prepare
   MoeDecodeChoice const &c = payload.choice;
   const bool launched = std::apply(
       [&](auto... variant) {
-        auto try_one = [&]<int N, bool Direct, int Prefetch>(
-                           detail::DecodeVariant<N, Direct, Prefetch>) {
-          if constexpr (decode_compiled<Config>(N, Direct, Prefetch)) {
-            if (c.n == N && c.direct == Direct && c.prefetch == Prefetch) {
-              detail::launch_decode_kernel<Config, N, Direct, Prefetch>(queue, payload);
+        auto try_one = [&]<int N, bool Direct, int Prefetch, bool Chunked, bool Wide, int KGroups>(
+                           detail::DecodeVariant<N, Direct, Prefetch, Chunked, Wide, KGroups>) {
+          if constexpr (decode_compiled<Config>(N, Direct, Prefetch, Chunked, Wide, KGroups)) {
+            if (c.n == N && c.direct == Direct && c.prefetch == Prefetch && c.chunked == Chunked && c.wide == Wide &&
+                c.k_groups == KGroups) {
+              if constexpr (KGroups == 1) {
+                if (payload.bias.data != nullptr) {
+                  detail::launch_decode_kernel<Config, N, Direct, Prefetch, Chunked, Wide, KGroups, true>(queue,
+                                                                                                        payload);
+                  return true;
+                }
+              }
+              detail::launch_decode_kernel<Config, N, Direct, Prefetch, Chunked, Wide, KGroups, false>(queue, payload);
               return true;
             }
           }
@@ -688,24 +807,25 @@ void launch_prepared_decode(sycl::queue &queue, MoePreparedKernel const &prepare
 }
 
 // Prepares the decode kernel when moe_decode_choice takes the problem; false (no error) leaves it
-// to the flavor path: an unknown row total, a bias, fp16 scales, or a shape the decode kernel does
+// to the flavor path: an unknown row total, fp16 scales, or a shape the decode kernel does
 // not run. The gate needs the row total (A's rows) and max_rows; the kernel reads per-expert counts on the device.
 // Assumes a model's expert count (at most a few hundred): a planned grid's SLM plan, 16 bytes an
 // expert, then fits every device, so no SLM check here.
 template <class Config>
-bool prepare_decode_kernel(MoeSetup const &, const void *vendor_tm, MoeRowStats const &rows, MoeDevice device,
+bool prepare_decode_kernel(MoeSetup const &setup, const void *vendor_tm, MoeRowStats const &rows, MoeDevice device,
                            MoePreparedKernel *out) {
   auto const &tm = *static_cast<VendorTensorMappingFor<Config> const *>(vendor_tm);
-  if (tm.bias.data != nullptr || tm.fp16_scales || rows.total_rows == kPlanUnknownRows) {
+  if (tm.fp16_scales || rows.total_rows == kPlanUnknownRows) {
     return false;
   }
   const std::optional<MoeDecodeChoice> choice = moe_decode_choice(
       decode_traits_for<Config>(), tm.num_experts, rows.total_rows, !rows.is_dynamic_m, tm.N, tm.K, device.sm_count, device.llc_bytes,
-      rows.max_rows == kPlanUnknownRows ? -1 : int64_t(rows.max_rows));
+      tm.bias.data != nullptr, rows.max_rows == kPlanUnknownRows ? -1 : int64_t(rows.max_rows));
   if (!choice) {
     return false;
   }
-  const PreparedDecode<Config> payload{greedy_arguments<Config>(tm, rows.uniform_m), *choice};
+  const PreparedDecode<Config> payload{greedy_arguments<Config>(tm, rows.uniform_m), *choice, tm.bias,
+                                       setup.tile_counter};
   static_assert(sizeof(payload) <= kMoePreparedKernelBytes && std::is_trivially_copyable_v<PreparedDecode<Config>>);
   std::memcpy(out->storage, &payload, sizeof(payload));
   out->launch = &launch_prepared_decode<Config>;

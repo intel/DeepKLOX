@@ -15,6 +15,7 @@
 #include "cutlass/fast_math.h"
 #include "qsa_attn_common.hpp"
 #include "qsa_sort_blocks.hpp"
+#include "qsa_mxfp4_bdpas.hpp"
 
 namespace FLASH_NAMESPACE {
 
@@ -61,7 +62,7 @@ public:
     const int req = p.t2r_ptr[row];
     const bool req_ok = req >= 0 && req < p.num_requests;
     auto sel = selection(p, row);
-    if constexpr (kFastDiv) {
+    if constexpr (Blocks) {
       // A row that selects block_topk complete blocks walks them in ascending
       // order, from its (KV head, row) slice of the sorted scratch: written and
       // read by this sub-group only.
@@ -126,6 +127,16 @@ void run_qsa_prefill_fp8(const QsaSparseAttnParams &p) {
     qsa_attn::launch_prefill<G, cutlass::float_e4m3_t, true>(p);
   else
     qsa_attn::launch_prefill<G, cutlass::float_e4m3_t>(p);
+}
+
+template <class KERNEL_TRAITS>
+void run_qsa_prefill_mxfp4(const QsaSparseAttnParams &p) {
+  constexpr int G = KERNEL_TRAITS::HEAD_GROUP_NUM;
+  if (qsa_mxfp4_bdpas::maybe_run_prefill<G>(p)) return;
+  if (p.blocks)
+    qsa_attn::launch_prefill<G, qsa_attn::Mxfp4Element, true>(p);
+  else
+    qsa_attn::launch_prefill<G, qsa_attn::Mxfp4Element>(p);
 }
 
 } // namespace FLASH_NAMESPACE

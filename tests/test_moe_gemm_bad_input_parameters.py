@@ -657,13 +657,13 @@ def test_moe_gemm_wrapper_bad_input_parameters(seed):
     if mutation == "none":
         pass
     elif mutation == "unsupported_dtype_pair":
-        # k must stay a multiple of 32: grouped_gemm_xe3_interface.hpp picks
+        # k must stay a multiple of 64: grouped_gemm_xe3_interface.hpp picks
         # the fp8-e4m3 byte formula for this (int8, int8) pair's B_K_stored,
-        # which pads K to a multiple of 32; k=16 would fail that stray
-        # "B.size(2) must be the prepacked K" check before ever reaching the
-        # dtype-dispatch "supports bf16 / fp8-e4m3 / ..." check this mutation
-        # is named for.
-        safe_k = k if k % 32 == 0 else 32
+        # which pads K to whole 2-atom groups (64); any other k would fail that
+        # stray "B.size(2) must be the prepacked K" check before ever reaching
+        # the dtype-dispatch "supports bf16 / fp8-e4m3 / ..." check this
+        # mutation is named for.
+        safe_k = k if k % 64 == 0 else 64
         total = a.shape[0]
         a = torch.randint(-128, 128, (total, safe_k), device="xpu", dtype=torch.int8)
         b = torch.randint(

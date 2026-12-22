@@ -37,8 +37,11 @@ void megamoe_decode(const torch::Tensor &x, const torch::Tensor &logits,
                     const std::optional<at::Tensor> &router_x,
                     int64_t shared_mod, int64_t shared_rem,
                     const std::optional<at::Tensor> &shared_expert,
-                    int64_t router_scoring = -1,
-                    bool clamp_shared = true);
+                    int64_t router_scoring = -1, bool clamp_shared = true,
+                    const std::optional<at::Tensor> &is_padding = std::nullopt,
+                    const std::optional<at::Tensor> &bias13 = std::nullopt,
+                    const std::optional<at::Tensor> &bias2 = std::nullopt,
+                    bool is_per_expert = false);
 
 // Every MegaMOE kernel instance: (name, spill bytes, largest work-group,
 // work-group size, fixed GRF or 0 for the compiler's pick).

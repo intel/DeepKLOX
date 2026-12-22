@@ -14,82 +14,12 @@
  * multiply (native-denominator scheme), not the FP32 pre-quantization sum, so
  * output is not bitwise-equal to sageattn_v3_hybrid or the FP32 baseline.
  **************************************************************************************************/
-#include <sycl/sycl.hpp>
-
-#include <torch/extension.h>
-#include <ATen/xpu/XPUContext.h>
-#include <c10/core/DeviceGuard.h>
-#include <c10/xpu/XPUStream.h>
-
-#include <array>
-#include <cstdlib>
-#include <cstring>
-#include <chrono>
-#include <cstdint>
-#include <limits>
-#include <numeric>
-#include <vector>
-#include <cmath>
-
-// The MX / BDPAS / stride helper types must be visible in this order for the
-// single-TU instantiation below. The device side (mainloop + kernel +
-// quantizer/crop) is pulled in after these.
-//
-// The two build macros below are defined for exactly this TU and undefined
-// again right after the include block -- one extension, so a global -D would
-// leak into every other TU:
-//   * PREFILL selects the prepared-K prefetch cache in the shared FA2
-//     mainloop header and CUTLASS_TEST_FOR_CRI selects the CRI build path
-//     (the mainloop's two workgroup split-barriers at its K-loop
-//     entries); both mirror what the v3_hybrid TU establishes.
-// No SAGE_V3_* ablation flags are needed: they were folded to the single shipped configuration
-// inside the v3_pure headers (ISA-verified zero codegen change).
-// The two runtime-relevant splits are template parameters on
-// FMHAFwdMainloop, dispatched by the code below:
-//   * `AssumeAlignedK` gates the remainder-panel K-remainder score mask: the
-//     aligned instantiation compiles the mask out so its K-loop instruction
-//     multiset stays unchanged, while the
-//     unaligned instantiation adds the coordinate-based pad mask.
-//   * `CacheQScale` selects the cached Q-block-scale producer variant for
-//     no-LSE calls; return_lse calls keep the classic re-load path (the
-//     cached variant wedges the NHD+LSE epilogue schedule on Xe3P).
-#define PREFILL 1
-#define CUTLASS_TEST_FOR_CRI 1
-#include "cutlass/cutlass.h"
-#include "cutlass/device_kernel.h"
-#include "cutlass/epilogue/collective/default_epilogue.hpp"
-#include "cutlass/gemm/collective/xe_mma_blockscaled_scale_traits.hpp"
-#include "cutlass/kernel_hardware_info.h"
-#include "cutlass/util/packed_stride.hpp"
-#include "cute/algorithm/gemm.hpp"
-#include "cute/atom/mma_atom.hpp"
-#include "cute/tensor.hpp"
-#include "cute/util/compat/launch.hpp"
-#include "mha/xe_3/utils/mha_varlen.hpp"
-#include "mha/xe_3/kernel/mha_fwd_tile_scheduler.hpp"
-
-#include "../../namespace_config.h"
-#include "../../sycl_launch.h"
-#include "../../utils.h"
-#include "../sageattn_mx_qk_quant.hpp"
-#include "sageattn_v3_pure_device.hpp"
-#include "sageattn_v3_pure_sparse_mainloop.hpp"
-#include "sageattn_v3_pure_sparse_kernel.hpp"
-
-#undef PREFILL
-#undef CUTLASS_TEST_FOR_CRI
+#include "sageattn_v3_pure_common.hpp"
 
 namespace FLASH_NAMESPACE {
 namespace {
 
-// A local shorthand only; helper types and kernel-name tags belong to
-// DeepKloX, not to DeepSymm's independently built global sycl_pure namespace.
-namespace sycl_pure = ::deepklox::sageattn::pure;
-
-using namespace cute;
-using sycl_pure::kHeadDim;
-using sycl_pure::kGroupSize;
-using sycl_pure::kSequenceAlignment;
+using namespace sage_v3_pure;
 constexpr int kQ256MaxSequence = 351168;
 // KV length from which the dense BF16-score path runs the long-KV kernels (K / V stored as load register images, a
 // fixed-max first K pass): below it their setup and the K quantizer's scattered stores cost more than the K loop
@@ -120,50 +50,6 @@ inline bool pair_pass_enabled(sycl::queue& queue, int sequence_kv) {
     if (std::strcmp(v, "0") == 0) return false;
   }
   return is_cri_sku1(queue);
-}
-
-// Prepared (quantized + padded) pure-MXFP4 operands; the at::Tensors keep the
-// device buffers alive for the attention phase. Unlike the hybrid, ALL THREE
-// operands are E2M1: Q/K row-packed along head_dim, V prepacked along the PV
-// BDPAS B-fragment order with sequence-major group scales.
-//
-// The score-precision choice is an explicit `bf16_scores` parameter: the BF16-score
-// kernel (QK accumulates BF16, the SIMD32 BF16 probability producer runs on those
-// scores) or the FP32-score kernel. Both are compiled. Callers must pass the SAME
-// value to every entry point that touches one operand set - quantize, forward and
-// prequantized accumulate - because it also fixes the prepacked-V key order.
-struct PurePrep {
-  at::Tensor q_quant, k_quant, v_quant;    // packed E2M1 payloads
-  at::Tensor q_scale, k_scale, v_scale;    // UE8M0 block scales
-  at::Tensor workspace;                    // FMHA workspace (always empty)
-  int padded_sequence_q = 0;
-  int padded_sequence_kv = 0;
-};
-
-template <class IntT, class Shape>
-auto pure_packed_stride(Stride<IntT, _1, IntT, IntT> stride, Shape shape) {
-  auto copy = stride;
-  int64_t const dim0 = int64_t(get<0>(shape));
-  int64_t const dim1 = int64_t(get<1>(shape));
-  int64_t const dim2 = int64_t(get<2>(shape));
-  int64_t const dim3 = int64_t(get<3>(shape));
-  get<0>(copy) = IntT(dim1);
-  get<2>(copy) = dim2 <= 1 ? IntT(0) : IntT(dim0 * dim1);
-  get<3>(copy) = dim2 * dim3 <= 1 ? IntT(0) : IntT(dim0 * dim1 * dim2);
-  return copy;
-}
-
-template <class IntT, class Shape>
-auto pure_packed_stride(Stride<_1, IntT, IntT, IntT> stride, Shape shape) {
-  auto copy = stride;
-  int64_t const dim0 = int64_t(get<0>(shape));
-  int64_t const dim1 = int64_t(get<1>(shape));
-  int64_t const dim2 = int64_t(get<2>(shape));
-  int64_t const dim3 = int64_t(get<3>(shape));
-  get<1>(copy) = IntT(dim0);
-  get<2>(copy) = dim2 <= 1 ? IntT(0) : IntT(dim0 * dim1);
-  get<3>(copy) = dim2 * dim3 <= 1 ? IntT(0) : IntT(dim0 * dim1 * dim2);
-  return copy;
 }
 
 // The quantizers read four contiguous head_dim elements per 64-bit access for
@@ -227,90 +113,6 @@ struct alignas(16) PureB8 {
   uint16_t v[8];
 };
 constexpr int kCropVec = 8;
-
-// Compile-time instantiation shared by the V quantizer and the FMHA phase:
-// the prepacked-V destination order IS the PV copy-fragment order of the
-// TiledCopyV that this exact CollectiveMainloop builds from TiledMMAPV, so
-// the quantizer must consume the mainloop's own typedefs (the reference
-// example does the same: its runner passes
-// `CollectiveMainloop::TiledCopyV, CollectiveMainloop::TiledMMAPV` to
-// sage_v3_device_quant::quantize_prepacked_v). Type parameters depend only
-// on the stride/dtype types and constexpr shapes, never on runtime values.
-// Unevaluated-operand helper (the hybrid bridge uses a local lambda; a struct
-// cannot decltype its own deduced-return static member before it is defined).
-template <class V, class S>
-auto pure_dummy_tensor(V value, S stride) {
-  return make_tensor(make_gmem_ptr(&value),
-                     make_layout(repeat<rank_v<S>>(1), stride));
-}
-
-template <int QueryTile, bool BF16S>
-struct PureTypes {
-  using ElementMX = cutlass::mx_float4_t<float_e2m1_t>;
-  using ElementScale = typename ElementMX::ScaleFactorType;
-  using ElementQ = typename ElementMX::DataType;
-  using StrideQ = Stride<int64_t, _1, int64_t, int64_t>;
-  using StrideK = Stride<int64_t, _1, int64_t, int64_t>;
-  using StrideV = Stride<_1, int64_t, int64_t, int64_t>;
-  using StrideO = Stride<int64_t, _1, int64_t, int64_t>;
-  using StrideScaleQ = Stride<_1, int64_t, int64_t, int64_t>;
-  using StrideScaleK = Stride<_1, int64_t, int64_t, int64_t>;
-  using StrideScaleV = Stride<_1, int64_t, int64_t, int64_t>;
-
-  using TensorQ = decltype(pure_dummy_tensor(ElementQ{}, StrideQ{}));
-  using TensorK = decltype(pure_dummy_tensor(ElementQ{}, StrideK{}));
-  using TensorV = decltype(pure_dummy_tensor(ElementQ{}, StrideV{}));
-  using TensorScaleQ = decltype(pure_dummy_tensor(ElementScale{}, StrideScaleQ{}));
-  using TensorScaleK = decltype(pure_dummy_tensor(ElementScale{}, StrideScaleK{}));
-  using TensorScaleV = decltype(pure_dummy_tensor(ElementScale{}, StrideScaleV{}));
-
-  using QKOp = cute::XE_BDPAS_TT<8, float, ElementQ>;
-  using PVOp = sage_v3_online_p_mxfp4::PackedVBDPAS;
-  using ShapeQK = Shape<C<QueryTile>, _64, _128>;
-  using ShapePV = Shape<C<QueryTile>, _128, _64>;
-  using ShapeOut = Shape<C<QueryTile>, C<kHeadDim>>;
-  using SubgroupLayoutQK = Layout<Shape<C<QueryTile / 16>, _1, _1>>;
-  using SubgroupLayoutPV = decltype(
-      MHA_NAMESPACE::collective::get_sg_layout_pv(SubgroupLayoutQK{}));
-  using TiledMMAQK = typename cute::TiledMMAHelper<
-      MMA_Atom<QKOp>, Layout<ShapeQK>, SubgroupLayoutQK>::TiledMMA;
-  using TiledMMAPV = typename cute::TiledMMAHelper<
-      MMA_Atom<PVOp>, Layout<ShapePV>, SubgroupLayoutPV>::TiledMMA;
-
-  using ProblemShape = cutlass::fmha::kernel::PureFMHAProblemShape<false>;
-  using Scheduler =
-      MHA_NAMESPACE::kernel::XeFHMAIndividualTileScheduler<true, true>;
-
-  // Aligned instantiation: this type exists only to derive the layout-geometry
-  // typedefs the prepacked-V quantizer needs (TiledCopyV / TiledMMAPV), which do
-  // not depend on AssumeAlignedK. The FMHA phase re-instantiates the mainloop
-  // per-alignment via CollectiveMainloopT<AssumeAlignedK>.
-  template <bool AssumeAlignedK, bool CacheQScale = false, bool LongKV = false, bool PairPass = false>
-  using DenseMainloopT = sage_v3_online_p::collective::FMHAFwdMainloop<
-      sage_v3_online_p::XeDefault<2>, false, true, false, false, false, false,
-      AssumeAlignedK, CacheQScale, BF16S, LongKV, PairPass,
-      TiledMMAQK, TiledMMAPV, 1,
-      TensorQ, TensorK, TensorV,
-      TensorScaleQ, TensorScaleK, TensorScaleV,
-      TensorK, TensorV,
-      void, void, void, void, void>;
-  template <bool AssumeAlignedK, bool CacheQScale = false>
-  using SparseMainloopT = sage_v3_online_p_sparse::collective::FMHAFwdMainloop<
-      sage_v3_online_p_sparse::XeDefault<2>, false, true, false, false, false, false,
-      AssumeAlignedK, CacheQScale,
-      TiledMMAQK, TiledMMAPV, 1,
-      TensorQ, TensorK, TensorV,
-      TensorScaleQ, TensorScaleK, TensorScaleV,
-      TensorK, TensorV,
-      void, void, void, void, void, true>;
-  template <bool AssumeAlignedK, bool CacheQScale = false, bool SparseKV = false,
-            bool LongKV = false, bool PairPass = false>
-  using CollectiveMainloopT = std::conditional_t<SparseKV,
-      SparseMainloopT<AssumeAlignedK, CacheQScale>,
-      DenseMainloopT<AssumeAlignedK, CacheQScale, LongKV, PairPass>>;
-  using CollectiveMainloop = CollectiveMainloopT<true>;
-  using TiledCopyV = typename CollectiveMainloop::TiledCopyV;
-};
 
 // Phase 1: MX quantization of Q/K/V. Non-64-aligned sequence lengths are
 // padded by the quantizers themselves, which read the logical BF16 tensors
@@ -816,6 +618,199 @@ void pure_attend_prepped(const PurePrep& prep, sycl::queue& queue,
                           sequence_q, padded_sequence, nhd, head_map);
 }
 
+// ---------------------------------------------------------------------------
+// Transposed-QK dense BF16-score path (sage_v3_tqk_mainloop.hpp). It owns its operand storage (K and V^T panels
+// in VNNI order, quantizers in sage_v3_tqk_quant.hpp). The fused sageattn_v3 call, sageattn_v3_quantize and the
+// attend / accumulate entries use it from tqk_format on; both halves of a split call derive the format from the
+// same host-known values (bf16_scores, K/V length).
+// ---------------------------------------------------------------------------
+namespace sycl_tqk = ::deepklox::sageattn::pure::tqk;
+
+// Dense calls whose K/V length is at most this run 128-row Q tiles.
+constexpr int kTqkQ128MaxSequenceKV = 16384;
+// Shortest K/V length that runs this path.
+constexpr int kTqkMinSequenceKV = 1024;
+
+// Byte format of the quantized operands (sageattn_v3_quantize, attend, prequant_accumulate): the transposed-QK
+// panels for BF16 scores and K/V of at least kTqkMinSequenceKV keys, the other formats otherwise. Both halves of a
+// split call must see the same bf16_scores and K/V length.
+inline bool tqk_format(bool bf16_scores, int sequence_kv) {
+  return bf16_scores && sequence_kv >= kTqkMinSequenceKV;
+}
+
+// The row quantizers read Q / K / V with 16-byte loads.
+inline bool tqk_source_aligned(at::Tensor const& t) {
+  if (reinterpret_cast<uintptr_t>(t.data_ptr()) % 16 != 0) return false;
+  for (int dim = 0; dim < 3; ++dim) {
+    if (t.size(dim) > 1 && (t.stride(dim) * 2) % 16 != 0) return false;
+  }
+  return true;
+}
+
+// Host-known conditions of the transposed-QK path: Q/K/V rows the quantizers read with 16-byte loads, and the plain
+// entry (no head map, no rotation).
+inline bool tqk_eligible(at::Tensor const& q, at::Tensor const& k, at::Tensor const& v, int sequence_q,
+                         int sequence_kv, bool nhd, int const* head_map, int heads_out, int lse_heads, bool hmt) {
+  if (hmt || head_map != nullptr || heads_out >= 0 || lse_heads >= 0) return false;
+  if (sequence_kv < kTqkMinSequenceKV) return false;
+  for (at::Tensor const* t : {&q, &k, &v}) {
+    if (!tqk_source_aligned(*t)) return false;
+  }
+  return true;
+}
+
+// Quantize Q, K and V into the transposed-QK operand format. Sources that are not 16-byte aligned are copied first.
+// hmt: Q and K go through the rotated quantizer into the plain layout and K is repacked into the panels.
+// fold (not with hmt): Q is quantized times fold_multiplier (q_quant); prep keeps the Q source for tqk_attn_fold.
+PurePrep tqk_prep(const at::Tensor& q_in, const at::Tensor& k_in, const at::Tensor& v_in, sycl::queue& queue,
+                  int heads, int sequence_q, int sequence_kv, bool nhd, bool hmt = false, bool fold = false) {
+  at::Tensor const q = tqk_source_aligned(q_in) ? q_in : q_in.clone(at::MemoryFormat::Contiguous);
+  at::Tensor const k = tqk_source_aligned(k_in) ? k_in : k_in.clone(at::MemoryFormat::Contiguous);
+  at::Tensor const v = tqk_source_aligned(v_in) ? v_in : v_in.clone(at::MemoryFormat::Contiguous);
+  using Types = PureTypes<256, true>;
+  using ElementQ = typename Types::ElementQ;
+  using ElementScale = typename Types::ElementScale;
+  PurePrep prep;
+  int const padded_sequence_q = cutlass::round_up(sequence_q, kSequenceAlignment);
+  int const padded_sequence_kv = cutlass::round_up(sequence_kv, kSequenceAlignment);
+  prep.padded_sequence_q = padded_sequence_q;
+  prep.padded_sequence_kv = padded_sequence_kv;
+  auto const byte_options = q.options().dtype(at::kByte);
+  int64_t const q_elements = int64_t(heads) * padded_sequence_q * kHeadDim;
+  int64_t const kv_elements = int64_t(heads) * padded_sequence_kv * kHeadDim;
+  int64_t const q_scale_bytes = int64_t(heads) * padded_sequence_q * (kHeadDim / kGroupSize);
+  int64_t const kv_scale_bytes = int64_t(heads) * padded_sequence_kv * (kHeadDim / kGroupSize);
+  prep.q_quant = at::empty({q_elements / 2}, byte_options);
+  prep.k_quant = at::empty({kv_elements / 2}, byte_options);
+  prep.v_quant = at::empty({kv_elements / 2}, byte_options);
+  prep.q_scale = at::empty({q_scale_bytes}, byte_options);
+  if (fold) {
+    prep.q_source = q;
+    prep.q_source_strides = pure_source_strides(q, nhd);
+    prep.k_source = k;
+    prep.k_source_strides = pure_source_strides(k, nhd);
+    prep.q_plain = at::empty({q_elements / 2}, byte_options);
+    prep.q_plain_scale = at::empty({q_scale_bytes}, byte_options);
+    prep.fold_k_n2 = at::empty({int64_t(heads) * (padded_sequence_kv / 16)}, q.options().dtype(at::kFloat));
+    prep.fold_q_n2 = at::empty({int64_t(heads) * (padded_sequence_q / 16)}, q.options().dtype(at::kFloat));
+  }
+  prep.k_scale = at::empty({kv_scale_bytes}, byte_options);
+  prep.v_scale = at::empty({kv_scale_bytes}, byte_options);
+
+  auto* q_src = reinterpret_cast<bfloat16_t const*>(q.data_ptr());
+  auto* k_src = reinterpret_cast<bfloat16_t const*>(k.data_ptr());
+  auto* v_src = reinterpret_cast<bfloat16_t const*>(v.data_ptr());
+  sycl_pure::PureSourceStrides const q_read = pure_source_strides(q, nhd);
+  sycl_pure::PureSourceStrides const k_read = pure_source_strides(k, nhd);
+  sycl_pure::PureSourceStrides const v_read = pure_transposed_strides(pure_source_strides(v, nhd));
+  auto* q_quant = reinterpret_cast<ElementQ*>(prep.q_quant.data_ptr<uint8_t>());
+  auto* k_quant = reinterpret_cast<ElementQ*>(prep.k_quant.data_ptr<uint8_t>());
+  auto* v_quant = reinterpret_cast<ElementQ*>(prep.v_quant.data_ptr<uint8_t>());
+  auto* q_scale = reinterpret_cast<ElementScale*>(prep.q_scale.data_ptr<uint8_t>());
+  auto* k_scale = reinterpret_cast<ElementScale*>(prep.k_scale.data_ptr<uint8_t>());
+  auto* v_scale = reinterpret_cast<ElementScale*>(prep.v_scale.data_ptr<uint8_t>());
+  constexpr int kScaleGroups = kHeadDim / kGroupSize;
+  if (hmt) {
+    // Q: plain layout, as in the other formats. K: plain layout in a temporary, then panels.
+    at::Tensor k_plain = at::empty({kv_elements / 2}, byte_options);
+    at::Tensor k_scale_plain = at::empty({kv_scale_bytes}, byte_options);
+    auto* k_plain_quant = reinterpret_cast<ElementQ*>(k_plain.data_ptr<uint8_t>());
+    auto* k_plain_scale = reinterpret_cast<ElementScale*>(k_scale_plain.data_ptr<uint8_t>());
+    auto shape_q = make_shape(padded_sequence_q, kHeadDim, heads, 1);
+    auto shape_k = make_shape(padded_sequence_kv, kHeadDim, heads, 1);
+    auto shape_scale_q = make_shape(padded_sequence_q, kScaleGroups, heads, 1);
+    auto shape_scale_k = make_shape(padded_sequence_kv, kScaleGroups, heads, 1);
+    auto layout_q = make_layout(shape_q, pure_packed_stride(typename Types::StrideQ{}, shape_q));
+    auto layout_k = make_layout(shape_k, pure_packed_stride(typename Types::StrideK{}, shape_k));
+    auto layout_scale_q = make_layout(shape_scale_q, pure_packed_stride(typename Types::StrideScaleQ{}, shape_scale_q));
+    auto layout_scale_k = make_layout(shape_scale_k, pure_packed_stride(typename Types::StrideScaleK{}, shape_scale_k));
+    if (padded_sequence_q == padded_sequence_kv) {
+      sycl_pure::quantize_pure_mx_qk_pair_from_bf16_device<kHeadDim, false>(
+          queue, q_quant, k_plain_quant, q_src, k_src, layout_q, q_scale, k_plain_scale, layout_scale_q, q_read,
+          k_read, sequence_q, sequence_kv, nullptr);
+    } else {
+      sycl_pure::quantize_pure_mx_qk_from_bf16_device(queue, q_quant, q_src, layout_q, q_scale, layout_scale_q,
+                                                      q_read, sequence_q, nullptr);
+      sycl_pure::quantize_pure_mx_qk_from_bf16_device<false>(queue, k_plain_quant, k_src, layout_k,
+                                                             k_plain_scale, layout_scale_k, k_read, sequence_kv,
+                                                             nullptr);
+    }
+    sycl_tqk::repack_k(queue, k_quant, k_scale, static_cast<ElementQ const*>(k_plain_quant),
+                       static_cast<ElementScale const*>(k_plain_scale), padded_sequence_kv, heads,
+                       int64_t(padded_sequence_kv) * kHeadDim, int64_t(padded_sequence_kv) * kScaleGroups,
+                       padded_sequence_kv);
+  } else {
+    sycl_tqk::quantize_qk_rows(
+        queue, q_quant, q_src, q_scale, k_quant, k_src, k_scale, padded_sequence_q, padded_sequence_kv, heads,
+        int64_t(padded_sequence_q) * kHeadDim, int64_t(padded_sequence_kv) * kHeadDim, 1, padded_sequence_q,
+        int64_t(padded_sequence_q) * kScaleGroups, int64_t(padded_sequence_kv) * kScaleGroups, q_read, k_read,
+        sequence_q, sequence_kv, fold ? sage_v3_online_p_mxfp4::tqk::fold_multiplier(tqk_qk_scale()) : 0.f,
+        fold ? prep.fold_k_n2.data_ptr<float>() : nullptr, fold ? prep.fold_q_n2.data_ptr<float>() : nullptr);
+  }
+  sycl_tqk::quantize_vt(queue, v_quant, v_src, v_scale, v_read, sequence_kv, padded_sequence_kv, heads,
+                        int64_t(padded_sequence_kv) * kHeadDim, int64_t(padded_sequence_kv) * kScaleGroups);
+  return prep;
+}
+
+// AllowQ128: 128-row tiles for K/V up to kTqkQ128MaxSequenceKV (not for the FP32 ring blocks, where 256-row tiles are
+// faster). Fold: operands from tqk_prep with fold, run as FoldPass 1 then 2 with 256-row tiles (see tqk_fold).
+template <bool AssumeAlignedK, typename OutputElement, bool AllowQ128 = true, bool Fold = false>
+void tqk_attn_sel(const PurePrep& prep, sycl::queue& queue, OutputElement* output, int heads, int sequence_q,
+                  int sequence_kv, int device_id, float* lse_ptr) {
+  if constexpr (Fold) {
+    tqk_attn_fold<AssumeAlignedK, OutputElement>(prep, queue, output, heads, sequence_q, sequence_kv, device_id,
+                                                 lse_ptr);
+  } else if (sequence_q > kQ256MaxSequence) {
+    tqk_attn<512, AssumeAlignedK, OutputElement>(prep, queue, output, heads, sequence_q, sequence_kv, device_id, lse_ptr);
+  } else if (AllowQ128 && sequence_kv <= kTqkQ128MaxSequenceKV) {
+    tqk_attn<128, AssumeAlignedK, OutputElement>(prep, queue, output, heads, sequence_q, sequence_kv, device_id, lse_ptr);
+  } else {
+    tqk_attn<256, AssumeAlignedK, OutputElement>(prep, queue, output, heads, sequence_q, sequence_kv, device_id, lse_ptr);
+  }
+}
+
+// The fused call runs the folded kernel (Q quantized with the score scale folded in) where tqk_attn_sel picks
+// 256-row tiles.
+inline bool tqk_fold(int sequence_q, int sequence_kv) {
+  return sequence_q <= kQ256MaxSequence && sequence_kv > kTqkQ128MaxSequenceKV;
+}
+
+// Attention over operands in the transposed-QK format into `o` (BF16): NHD is stored by the kernel itself, HND
+// goes through FP32 staging and the crop. lse_ptr may be null.
+template <bool Fold = false>
+void tqk_attend(const PurePrep& prep, sycl::queue& queue, at::Tensor& o, bool nhd, int heads, int sequence_q,
+                int sequence_kv, int device_id, float* lse_ptr) {
+  bool const aligned = (sequence_kv % kSequenceAlignment == 0);
+  if (nhd) {
+    auto* output = reinterpret_cast<bfloat16_t*>(o.data_ptr());
+    if (aligned)
+      tqk_attn_sel<true, bfloat16_t, true, Fold>(prep, queue, output, heads, sequence_q, sequence_kv, device_id,
+                                                 lse_ptr);
+    else
+      tqk_attn_sel<false, bfloat16_t, true, Fold>(prep, queue, output, heads, sequence_q, sequence_kv, device_id,
+                                                  lse_ptr);
+    return;
+  }
+  at::Tensor output_padded = at::empty({1, heads, prep.padded_sequence_q, kHeadDim}, o.options().dtype(at::kFloat));
+  float* output_padded_ptr = output_padded.data_ptr<float>();
+  if (aligned)
+    tqk_attn_sel<true, float, true, Fold>(prep, queue, output_padded_ptr, heads, sequence_q, sequence_kv, device_id,
+                                          lse_ptr);
+  else
+    tqk_attn_sel<false, float, true, Fold>(prep, queue, output_padded_ptr, heads, sequence_q, sequence_kv, device_id,
+                                           lse_ptr);
+  pure_crop_output<true>(queue, output_padded_ptr, o, heads, heads, sequence_q, prep.padded_sequence_q, nhd, nullptr);
+}
+
+// Fused quantize + attend of the transposed-QK path.
+void tqk_forward(const at::Tensor& q, const at::Tensor& k, const at::Tensor& v, at::Tensor& o, bool nhd,
+                 float* lse_ptr, sycl::queue& queue, int heads, int sequence_q, int sequence_kv) {
+  bool const fold = tqk_fold(sequence_q, sequence_kv);
+  PurePrep const prep = tqk_prep(q, k, v, queue, heads, sequence_q, sequence_kv, nhd, false, fold);
+  if (fold) tqk_attend<true>(prep, queue, o, nhd, heads, sequence_q, sequence_kv, q.get_device(), lse_ptr);
+  else tqk_attend(prep, queue, o, nhd, heads, sequence_q, sequence_kv, q.get_device(), lse_ptr);
+}
+
 // Full pipeline, expressed as the two phases the split exposes separately:
 // quantize (pure_prep) then attend (pure_attend_prepped). Written this way so
 // the fused entry cannot drift from the split -- neither half has a second copy.
@@ -832,6 +827,13 @@ void pure_forward_into_t(const at::Tensor& q, const at::Tensor& k,
   int const sequence_kv = pure_heads_sequence(k, nhd).second;
   int const device_id = q.get_device();
   int const n_out_heads = (heads_out < 0) ? heads : heads_out;
+
+  if constexpr (BF16S && !SparseKV) {
+    if (tqk_eligible(q, k, v, sequence_q, sequence_kv, nhd, head_map, heads_out, lse_heads, hmt)) {
+      tqk_forward(q, k, v, o, nhd, lse_ptr, queue, heads, sequence_q, sequence_kv);
+      return;
+    }
+  }
 
   // Phase 1.
   bool const use_q256 = SparseKV || sequence_q <= kQ256MaxSequence;
@@ -881,7 +883,7 @@ constexpr int kMergeVec = 8;
 // layout; `acc_lse` is [H, S] (log2 domain). The block LSE comes from the
 // same dequantized-E2M1 denominator that normalized the block output, so the
 // merge weights stay consistent with the O being merged.
-template <bool BF16S>
+template <bool BF16S, bool Tqk = false>
 void pure_attn_merge_into(const PurePrep& prep, sycl::queue& queue,
                           at::TensorOptions const& options, int heads,
                           int sequence, int sequence_kv, bool nhd,
@@ -898,6 +900,16 @@ void pure_attn_merge_into(const PurePrep& prep, sycl::queue& queue,
   at::Tensor block_lse = at::empty({int64_t(heads) * sequence}, float_options);
   float* output_padded_ptr = output_padded.data_ptr<float>();
   float* block_lse_ptr = block_lse.data_ptr<float>();
+  if constexpr (Tqk) {
+    // Operands in the transposed-QK format (tqk_format): the block comes from that kernel, LSE included.
+    if (sequence_kv % kSequenceAlignment == 0) {
+      tqk_attn_sel<true, float, false>(prep, queue, output_padded_ptr, heads, sequence, sequence_kv, device_id,
+                                       block_lse_ptr);
+    } else {
+      tqk_attn_sel<false, float, false>(prep, queue, output_padded_ptr, heads, sequence, sequence_kv, device_id,
+                                        block_lse_ptr);
+    }
+  } else {
   // A non-null LSE pointer selects the classic Q-scale path in
   // pure_attn_sel, the one validated with the LSE store enabled.
   bool const use_q256 = sequence <= kQ256MaxSequence;
@@ -925,6 +937,8 @@ void pure_attn_merge_into(const PurePrep& prep, sycl::queue& queue,
           device_id,
           options.dtype(at::kByte), block_lse_ptr);
     }
+  }
+
   }
 
   // One work-group per (head, row), one work item per 8-wide vector as in the
@@ -1001,7 +1015,7 @@ void pure_attn_merge_into(const PurePrep& prep, sycl::queue& queue,
         }
     }
   };
-  deepklox::nd_launch<sycl_pure::MergeOutputKernel<int(BF16S)>>(
+  deepklox::nd_launch<sycl_pure::MergeOutputKernel<int(BF16S) + (Tqk ? 2 : 0)>>(
       queue,
       sycl::nd_range<2>(
           sycl::range<2>(size_t(heads), size_t(sequence) * vectors_per_row),
@@ -1110,7 +1124,6 @@ PurePrep checked_prep(const at::Tensor& q_quant, const at::Tensor& q_scale,
 }
 
 }  // namespace
-
 
 // Public cross-TU entry used by the phhybrid bridge.
 namespace sageattn_v3_pure {
@@ -1248,7 +1261,10 @@ std::vector<at::Tensor> sageattn_v3_pure_quantize_fwd(const at::Tensor& q,
   sycl::queue& queue = c10::xpu::getCurrentXPUStream(q.get_device()).queue();
   auto const [heads, sequence] = pure_heads_sequence(q, nhd);
   int const sequence_kv = pure_heads_sequence(k, nhd).second;
-  PurePrep prep = bf16_scores
+  PurePrep prep = tqk_format(bf16_scores, sequence_kv)
+                      ? tqk_prep(q, k, v, queue, heads, sequence, sequence_kv,
+                                 nhd, hmt)
+                  : bf16_scores
                       ? pure_prep_sel<true>(q, k, v, queue, heads, sequence,
                                             sequence_kv, nhd, nullptr, hmt)
                       : pure_prep_sel<false>(q, k, v, queue, heads, sequence,
@@ -1435,7 +1451,12 @@ void sageattn_v3_pure_prequant_accumulate_fwd(
                                sequence_kv, op);
   // The V operand's key order was fixed by sageattn_v3_quantize, so the caller
   // must pass the same bf16_scores value it used there.
-  if (bf16_scores) {
+  if (tqk_format(bf16_scores, sequence_kv)) {
+    pure_attn_merge_into<true, true>(prep, queue, acc.options(), heads,
+                                     sequence, sequence_kv, nhd,
+                                     acc.data_ptr<float>(), acc_lse_ptr, first,
+                                     out_ptr);
+  } else if (bf16_scores) {
     pure_attn_merge_into<true>(prep, queue, acc.options(), heads, sequence,
                                sequence_kv, nhd, acc.data_ptr<float>(),
                                acc_lse_ptr, first, out_ptr);
@@ -1489,7 +1510,10 @@ void sageattn_v3_pure_attend_fwd(
   int const device_id = o.get_device();
   static const deepklox::block_sparse::SparseKVParams kDense{};
   // Same BF16S choice the caller used for sageattn_v3_quantize.
-  if (bf16_scores) {
+  if (tqk_format(bf16_scores, sequence_kv)) {
+    tqk_attend(prep, queue, o, nhd, heads, sequence_q, sequence_kv, device_id,
+               lse_ptr);
+  } else if (bf16_scores) {
     pure_attend_prepped<true, false>(prep, queue, o, o.options(), nhd, heads,
                                      heads, sequence_q, sequence_kv, device_id,
                                      lse_ptr, nullptr, -1, kDense);

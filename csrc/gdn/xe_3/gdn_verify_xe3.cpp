@@ -9,6 +9,7 @@
 #include <torch/all.h>
 
 #include "gdn/kernels/gdn_decode/xe35_gated_delta_rule_verify_kernels.hpp"
+#include "gdn/xe_3/v2/gdn_step_dpas.hpp"
 #include "gdn_verify_xe3.h"
 #include "utils.h"
 
@@ -128,6 +129,42 @@ void gated_delta_rule_verify(
   const int batch = static_cast<int>(state_slots.size(0));
   if (batch == 0)
     return;
+  if (p.head_v_dim == deepklox::gdn::step_dpas::kHeadDim &&
+      (p.width == 4 || p.width == 8)) {
+    deepklox::gdn::step_dpas::StepDpasParams sp{};
+    sp.q = p.q;
+    sp.k = p.k;
+    sp.v = p.v;
+    sp.a = p.a;
+    sp.b = p.b;
+    sp.A_log = p.A_log;
+    sp.dt_bias = p.dt_bias;
+    sp.state = p.state;
+    sp.state_in = nullptr;
+    sp.state_stride = p.state_stride;
+    sp.state_in_stride = 0;
+    sp.slots = p.state_slots;
+    sp.out_slots = nullptr;
+    sp.log = p.log;
+    sp.log_stride = p.log_stride;
+    sp.log_slots = p.log_slots;
+    sp.num_replay = p.num_replay;
+    sp.cu_seqlens = p.cu_seqlens;
+    sp.out = p.out;
+    sp.num_k_heads = p.num_k_heads;
+    sp.num_v_heads = p.num_v_heads;
+    sp.q_scale = p.q_scale;
+    sp.use_qk_l2norm = p.use_qk_l2norm;
+    sp.disable_state_update = false;
+    const bool launched =
+        state.scalar_type() == at::kFloat
+            ? deepklox::gdn::step_dpas::try_launch_verify_dpas<float>(
+                  queue, sp, batch, p.width)
+            : deepklox::gdn::step_dpas::try_launch_verify_dpas<bf16>(
+                  queue, sp, batch, p.width);
+    if (launched)
+      return;
+  }
   if (state.scalar_type() == at::kFloat)
     launch_by_alignment<float>(queue, p, batch);
   else

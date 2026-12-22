@@ -47,9 +47,13 @@ void run_qsa_prefill_bf16(const QsaSparseAttnParams &p);
 template <class KERNEL_TRAITS>
 void run_qsa_prefill_fp8(const QsaSparseAttnParams &p);
 template <class KERNEL_TRAITS>
+void run_qsa_prefill_mxfp4(const QsaSparseAttnParams &p);
+template <class KERNEL_TRAITS>
 void run_qsa_decode(const QsaSparseAttnParams &p);
 template <class KERNEL_TRAITS>
 void run_qsa_decode_fp8(const QsaSparseAttnParams &p);
+template <class KERNEL_TRAITS>
+void run_qsa_decode_mxfp4(const QsaSparseAttnParams &p);
 
 // Split-KV merge (xe_3/qsa_merge_kernel.hpp, instantiated in qsa_merge.cpp);
 // independent of HEAD_GROUP_NUM.
@@ -83,7 +87,7 @@ at::Tensor qsa_sparse_paged_attention_blocks(
     std::optional<at::Tensor> out, std::optional<double> k_scale,
     std::optional<double> v_scale,
     const std::optional<at::Tensor> &output_gate = std::nullopt,
-    bool round_before_gate = false);
+    bool round_before_gate = false, bool blocks_ascending = false);
 
 // Public entry point (registered in csrc/flash_api.cpp).  Mirrors the upstream
 // Triton wrapper qsa_mqa_paged() one-for-one, returning the logits.

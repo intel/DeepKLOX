@@ -24,8 +24,8 @@ Layout (deepklox::moe::prepack_b_kn / prepack_mxfp4_b in runner/moe_inputs.hpp):
 a dword holds kPack = 32/bits consecutive K of one N column, lowest K in the
 lowest bits; a DPAS atom spans kKAtom = 256/bits K (64 e2m1, 32 fp8, 16 bf16);
 dwords are laid out [K/kKAtom][N/16][8 K-dwords][16 N], so every 64-byte row is
-one DPAS B register. bf16 stores G = 2 K atoms of one N block back to back:
-[K/(G*16)][N/16][G][8][16]. The pack is a pure permutation of whole elements
+one DPAS B register. bf16 and fp8 store G = 2 K atoms of one N block back to
+back: [K/(G*kKAtom)][N/16][G][8][16]. The pack is a pure permutation of whole elements
 (whole dwords for e2m1), so it runs on any device on a raw integer view of `b`.
 
 W4A8 (mxfp4 weights under mxfp8 activations): the kernel loads the 4-bit B
@@ -40,15 +40,16 @@ activation_dtype=torch.int8 for the s4 placement
 two per byte, lower K in the low nibble, like e2m1.
 
 This module assumes the kernel's defaults MOE_PREPACKED_B_LOAD_{MXFP4,FP8,BF16}
-= 1 and MOE_PREPACKED_B_ATOM_GROUP_BF16 = 2; the adapter static_asserts them.
+= 1 and MOE_PREPACKED_B_ATOM_GROUP_{BF16,FP8} = 2; the adapter static_asserts them.
 """
 
 from typing import Optional
 
 import torch
 
-# deepklox::moe::prepack_atom_group(16): bf16 K atoms per prepacked group.
+# deepklox::moe::prepack_atom_group(16 / 8): bf16 / fp8 K atoms per prepacked group.
 XE3_PREPACK_ATOM_GROUP_BF16 = 2
+XE3_PREPACK_ATOM_GROUP_FP8 = 2
 
 
 def prepack_geometry_xe3(bits):
@@ -57,7 +58,7 @@ def prepack_geometry_xe3(bits):
         raise ValueError(f"unsupported expert weight width {bits} bits")
     k_pack = 32 // bits
     k_atom = 256 // bits
-    group = XE3_PREPACK_ATOM_GROUP_BF16 if bits == 16 else 1
+    group = {16: XE3_PREPACK_ATOM_GROUP_BF16, 8: XE3_PREPACK_ATOM_GROUP_FP8}.get(bits, 1)
     return k_pack, k_atom, group
 
 

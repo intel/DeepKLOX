@@ -929,6 +929,127 @@ def test_update_single_token_route(batch, slots_kind, state_dtype, silu, bias):
 @pytest.mark.skipif(
     not hasattr(torch.xpu, "XPUGraph"), reason="torch.xpu graph capture unavailable"
 )
+@pytest.mark.parametrize("widths", [(5120,), (2048, 3072), (1024, 1024, 3072)])
+@pytest.mark.parametrize("with_history_flags", [False, True])
+def test_short_prefill_outputs_graph_replay(widths, with_history_flags):
+    lengths = [2] * 16
+    split = len(widths) > 1
+    dim = sum(widths)
+    x, w, bias, initial, slots, flags = _inputs(dim, 4, lengths)
+    proj = torch.empty((sum(lengths), dim + widths[-1]), dtype=x.dtype, device=DEVICE)
+    proj[:, :dim].copy_(x)
+    xs = proj[:, :dim].split(widths, dim=1) if split else proj[:, :dim]
+    states = torch.empty((2 * initial.size(0), 3, dim), dtype=x.dtype, device=DEVICE)[
+        ::2
+    ]
+    slots[-1] = -1
+    indices = torch.tensor(slots, dtype=torch.int32, device=DEVICE)
+    has_init = torch.tensor(flags, device=DEVICE) if with_history_flags else None
+    offsets = _qsl(lengths)
+    wt = causal_conv1d_prepare_weight(w)
+
+    def run():
+        return causal_conv1d_varlen(
+            xs,
+            wt,
+            offsets,
+            conv_states=states,
+            cache_indices=indices,
+            has_initial_state=has_init,
+            bias=bias,
+        )
+
+    states.copy_(initial)
+    side = torch.xpu.Stream()
+    side.wait_stream(torch.xpu.current_stream())
+    with torch.xpu.stream(side):
+        run()
+    torch.xpu.current_stream().wait_stream(side)
+    graph = torch.xpu.XPUGraph()
+    with torch.xpu.graph(graph, stream=side):
+        out = run()
+    ys = out if split else [out]
+
+    for lens in (lengths, [0, 9, 1, 1, 1, 0, 2, 2] + [2] * 5 + [1] * 3):
+        offsets.copy_(_qsl(lens))
+        states.copy_(initial)
+        for y in ys:
+            y.fill_(UNWRITTEN)
+        graph.replay()
+        ref_state = initial.float()
+        ref = _reference(
+            x.float(),
+            _wref(w),
+            bias.float(),
+            ref_state,
+            lens,
+            slots,
+            flags if with_history_flags else [False] * len(lens),
+            True,
+        )
+        actual = torch.cat(ys, dim=1)
+        valid = sum(lens)
+        torch.testing.assert_close(
+            actual[:valid].float(), ref[:valid], atol=ATOL, rtol=RTOL
+        )
+        assert torch.count_nonzero(actual[valid:]).item() == 0
+        torch.testing.assert_close(states.float(), ref_state, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize(
+    "widths,lengths,with_state,short_grid",
+    [
+        ((5120,), [1], True, False),
+        ((5120,), [2], True, True),
+        ((5120,), [7] + [8] * 15, True, True),
+        ((5120,), [8] * 16, True, False),
+        ((5120,), [2] * 17, True, False),
+        ((480,), [2], True, False),
+        ((512,), [2], True, True),
+        ((544,), [2], True, True),  # one active subgroup in the last work-group
+        ((544,), [2], False, True),
+        ((320, 224), [2], True, True),
+        ((320, 224), [2], False, True),
+        ((8192,), [7] + [8] * 15, True, True),  # 256 groups before splitting
+        ((8224,), [7] + [8] * 15, True, False),
+    ],
+)
+def test_short_prefill_dispatch_edges(widths, lengths, with_state, short_grid):
+    x, w, bias, states, slots, flags = _inputs(sum(widths), 4, lengths)
+    xs = x.split(widths, dim=1) if len(widths) > 1 else x
+    ref_states = states.float() if with_state else None
+    ref = _reference(
+        x.float(), _wref(w), bias.float(), ref_states, lengths, slots, flags, True
+    )
+    wt = causal_conv1d_prepare_weight(w)
+    starts = _qsl(lengths)
+    ids = torch.tensor(slots, dtype=torch.int32, device=DEVICE)
+    init = torch.tensor(flags, device=DEVICE)
+    with torch.profiler.profile(
+        activities=[torch.profiler.ProfilerActivity.XPU]
+    ) as prof:
+        y = causal_conv1d_varlen(
+            xs,
+            wt,
+            starts,
+            states if with_state else None,
+            ids,
+            init if with_state else None,
+            bias,
+        )
+        torch.xpu.synchronize()
+    names = [e.name for e in prof.events() if "CausalConv1d" in e.name]
+    assert len(names) == 1, names
+    assert ("ShortGridKernel" in names[0]) == short_grid, names
+    actual = torch.cat(y, dim=1) if len(widths) > 1 else y
+    torch.testing.assert_close(actual.float(), ref, atol=ATOL, rtol=RTOL)
+    if with_state:
+        torch.testing.assert_close(states.float(), ref_states, atol=0, rtol=0)
+
+
+@pytest.mark.skipif(
+    not hasattr(torch.xpu, "XPUGraph"), reason="torch.xpu graph capture unavailable"
+)
 @pytest.mark.parametrize("batch", [15, 16])
 def test_update_graph_replay(batch):
     """Width-4 bf16 updates on both sides of the single-token route capture in

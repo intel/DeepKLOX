@@ -29,7 +29,7 @@
 // kBlockScaleAlign / kTensorScaleK / kTensorPaddedScaleN — shared with the
 // device kernels so host padding and kernel strides cannot drift.
 #include "grouped_gemm/xe_3/kernels/moe_grouped_gemm/moe_scale_layout.hpp"
-// MOE_PREPACKED_B_ATOM_GROUP_BF16, read by prepack_atom_group below.
+// MOE_PREPACKED_B_ATOM_GROUP_{BF16,FP8}, read by prepack_atom_group below.
 #include "grouped_gemm/xe_3/kernels/moe_grouped_gemm/collective/moe_b_operand.hpp"
 #include "grouped_gemm/xe_3/kernels/moe_grouped_gemm/collective/moe_bias.hpp"   // MoeBias
 
@@ -46,12 +46,6 @@ using namespace cute;
 // Round up to kBlockScaleAlign (or a custom alignment).
 inline int round_up_align(int v, int align = kBlockScaleAlign) {
   return cute::round_up(v, align);
-}
-
-// An integer environment variable, or -1 when unset (read once by each caller).
-inline int moe_int_from_env(const char *name) {
-  const char *v = std::getenv(name);
-  return v ? std::atoi(v) : -1;
 }
 
 // Host clock readings of one timed benchmark launch (round-trip metrics; device
@@ -270,10 +264,10 @@ using Fp8BlockE4m3Config =
 // Prepack (device): B and the scale surfaces in the kernel's layout.
 ///////////////////////////////////////////////////////////////////////////////////////////////////
 
-// bf16 stores G = MOE_PREPACKED_B_ATOM_GROUP_BF16 K atoms back to back per N
-// block; every other width uses G = 1 (cute::xe_vnni_pack).
+// bf16 / fp8 store G = MOE_PREPACKED_B_ATOM_GROUP_{BF16,FP8} K atoms back to back per N
+// block; 4-bit uses G = 1 (cute::xe_vnni_pack).
 inline constexpr int prepack_atom_group(int bits) {
-  return bits == 16 ? int(MOE_PREPACKED_B_ATOM_GROUP_BF16) : 1;
+  return bits == 16 ? int(MOE_PREPACKED_B_ATOM_GROUP_BF16) : bits == 8 ? int(MOE_PREPACKED_B_ATOM_GROUP_FP8) : 1;
 }
 
 // Moves every 4-bit value of the prepacked image to where the kernel's B dequantize

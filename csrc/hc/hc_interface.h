@@ -20,3 +20,7 @@ std::tuple<at::Tensor, at::Tensor>
 hc_combine_norm(const at::Tensor &residual, const at::Tensor &block_output,
                 const std::optional<at::Tensor> &injection,
                 const at::Tensor &weight, double epsilon, int64_t hc_count);
+
+at::Tensor hc_up_gate_mix(const at::Tensor &lora, const at::Tensor &up_weight,
+                          const at::Tensor &combined, const at::Tensor &rstd,
+                          const at::Tensor &norm_weight, int64_t hc_count);

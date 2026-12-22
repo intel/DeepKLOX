@@ -109,10 +109,15 @@ struct MoeTileShape {
 #ifndef MOE_PREPACKED_B_ATOM_GROUP_BF16
 #define MOE_PREPACKED_B_ATOM_GROUP_BF16 2
 #endif
+#ifndef MOE_PREPACKED_B_ATOM_GROUP_FP8
+#define MOE_PREPACKED_B_ATOM_GROUP_FP8 2
+#endif
 
 template <class ElementB>
 inline constexpr int kPrepackedBAtomGroupFor =
-    sizeof_bits_v<ElementB> == 16 ? int(MOE_PREPACKED_B_ATOM_GROUP_BF16) : 1;
+    sizeof_bits_v<ElementB> == 16  ? int(MOE_PREPACKED_B_ATOM_GROUP_BF16)
+    : sizeof_bits_v<ElementB> == 8 ? int(MOE_PREPACKED_B_ATOM_GROUP_FP8)
+                                   : 1;
 
 template <class ElementB>
 inline constexpr bool kPrepackedBFor =

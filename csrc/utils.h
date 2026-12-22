@@ -168,6 +168,18 @@ inline constexpr bool kDeepKLOXQsaHeadGroup3Enabled = true;
 inline constexpr bool kDeepKLOXQsaHeadGroup3Enabled = false;
 #endif
 
+#if defined(DEEPKLOX_ENABLED_QSA_HEAD_GROUP_4)
+inline constexpr bool kDeepKLOXQsaHeadGroup4Enabled = true;
+#else
+inline constexpr bool kDeepKLOXQsaHeadGroup4Enabled = false;
+#endif
+
+#if defined(DEEPKLOX_ENABLED_QSA_HEAD_GROUP_8)
+inline constexpr bool kDeepKLOXQsaHeadGroup8Enabled = true;
+#else
+inline constexpr bool kDeepKLOXQsaHeadGroup8Enabled = false;
+#endif
+
 #if defined(DEEPKLOX_ENABLED_QSA_HEAD_GROUP_16)
 inline constexpr bool kDeepKLOXQsaHeadGroup16Enabled = true;
 #else
@@ -191,6 +203,12 @@ inline constexpr bool kDeepKLOXQsaHeadGroupNumEnabled = false;
 template <>
 inline constexpr bool
     kDeepKLOXQsaHeadGroupNumEnabled<3> = kDeepKLOXQsaHeadGroup3Enabled;
+template <>
+inline constexpr bool
+    kDeepKLOXQsaHeadGroupNumEnabled<4> = kDeepKLOXQsaHeadGroup4Enabled;
+template <>
+inline constexpr bool
+    kDeepKLOXQsaHeadGroupNumEnabled<8> = kDeepKLOXQsaHeadGroup8Enabled;
 template <>
 inline constexpr bool
     kDeepKLOXQsaHeadGroupNumEnabled<16> = kDeepKLOXQsaHeadGroup16Enabled;
@@ -227,6 +245,20 @@ inline constexpr bool
                 return __VA_ARGS__(); \
             } else { \
                 TORCH_CHECK(false, "QSA head group num 6 was not built. Rebuild with DEEPKLOX_QSA_HEAD_GROUP_NUMS including 6."); \
+            } \
+        } else if ((RATIO) == 4) { \
+            if constexpr (kDeepKLOXQsaHeadGroupNumEnabled<4>) { \
+                constexpr int CONSTEXPR_NAME = 4; \
+                return __VA_ARGS__(); \
+            } else { \
+                TORCH_CHECK(false, "QSA head group num 4 was not built. Rebuild with DEEPKLOX_QSA_HEAD_GROUP_NUMS including 4."); \
+            } \
+        } else if ((RATIO) == 8) { \
+            if constexpr (kDeepKLOXQsaHeadGroupNumEnabled<8>) { \
+                constexpr int CONSTEXPR_NAME = 8; \
+                return __VA_ARGS__(); \
+            } else { \
+                TORCH_CHECK(false, "QSA head group num 8 was not built. Rebuild with DEEPKLOX_QSA_HEAD_GROUP_NUMS including 8."); \
             } \
         } else if ((RATIO) == 12) { \
             if constexpr (kDeepKLOXQsaHeadGroupNumEnabled<12>) { \
@@ -398,6 +430,9 @@ inline constexpr bool
         } \
     } ();
 
+// Largest num_heads_q / num_heads_kv ratio DISPATCH_HEAD_GROUP_NUM dispatches.
+inline constexpr int kMhaMaxHeadGroupNum = 16;
+
 // Dispatch on Q/KV head-group ratio (= num_heads_q / num_heads_kv).
 // ratio <= 8        -> HEAD_GROUP_NUM = 8
 // 8 < ratio <= 16   -> HEAD_GROUP_NUM = 16
@@ -406,8 +441,8 @@ inline constexpr bool
         if ((RATIO) <= 8) { \
             static constexpr int CONSTEXPR_NAME = 8; \
             return __VA_ARGS__(); \
-        } else if ((RATIO) <= 16) { \
-            static constexpr int CONSTEXPR_NAME = 16; \
+        } else if ((RATIO) <= kMhaMaxHeadGroupNum) { \
+            static constexpr int CONSTEXPR_NAME = kMhaMaxHeadGroupNum; \
             return __VA_ARGS__(); \
         } else { \
             TORCH_CHECK(false, "Unsupported num_heads_q/num_heads_kv ratio: ", (RATIO)); \

@@ -91,6 +91,97 @@ def kda_prefill(
     )
 
 
+def kda_prefill_with_conv(
+    qkv: torch.Tensor,
+    g: torch.Tensor,
+    beta: torch.Tensor,
+    cu_seqlens: torch.Tensor,
+    A_log: torch.Tensor,
+    dt_bias: torch.Tensor,
+    conv_weight_tap_major: torch.Tensor,
+    conv_state: torch.Tensor,
+    has_initial_state: Optional[torch.Tensor],
+    initial_state: torch.Tensor,
+    state_indices: torch.Tensor,
+    *,
+    lower_bound: float,
+    v_conv_weight_tap_major: Optional[torch.Tensor] = None,
+    out: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """KDA short conv (q/k/v, SiLU) + KDA prefill (Xe3P).
+
+    Equivalent to ``kda_causal_conv1d`` followed by ``kda_prefill`` with
+    ``use_qk_l2norm=True`` and the default scale. Depending on the shape it
+    either runs the q/k conv inside FlashKDA's K1, so the convolved q/k never
+    reach memory (the fused route), or runs the conv and then ``kda_prefill``
+    (the unfused route). The conv results are identical; the recurrence
+    matches ``kda_prefill`` under the same backend except that the fused
+    route always runs FlashKDA (bfloat16 GEMM operands): with the backend
+    unset, a small fp32-state prefill (``T * H <= 4096``), which
+    ``kda_prefill`` runs on its exact fp32 recurrence, differs on the fused
+    route by FlashKDA's rounding.
+    ``flashkda_fused`` / ``flashkda_decomp`` always take the fused route and
+    ``default`` never does. With ``DEEPKLOX_KDA_PREFILL_BACKEND`` unset, calls
+    FlashKDA declines (e.g. D != 128 or a build without the FlashKDA kernels)
+    take the unfused route; with a ``flashkda*`` backend they raise.
+
+    ``qkv`` is the fused ``[T, 3 * H * D]`` q|k|v projection; rows may be
+    strided (e.g. a slice of a larger buffer) with ``stride(0)`` a multiple
+    of 8, columns dense (``stride(1) == 1``); ``conv_weight_tap_major`` is
+    ``[4, >= 3 * H * D]`` from
+    ``causal_conv1d_prepare_weight((q_w, k_w, v_w))``; ``conv_state`` is
+    bfloat16 ``[slots, 3, >= 3 * H * D]`` (padded rows allowed) indexed by
+    ``state_indices`` like ``initial_state``. Both states are updated in
+    place, so live sequences need distinct slots: a sequence's new state is
+    written in the same launch that reads the old one. Pass
+    ``v_conv_weight_tap_major``
+    (``conv_weight_tap_major[:, 2 * H * D:3 * H * D]`` made contiguous) to
+    skip the per-call slice on the fused route.
+
+    ``has_initial_state`` (``[B]`` bool, ``None``: all False) gates only the
+    conv history. The recurrent state is always read from the sequence's
+    ``initial_state`` slot, so zero the slots of new sequences first (as
+    vLLM does). Sequences whose slot is negative or outside either pool are
+    skipped, and empty sequences leave both states untouched.
+
+    ``cu_seqlens`` (int32) is trusted like in
+    ``kda_prefill``: it must start at 0, be non-decreasing and end at ``T``.
+    Its values are not checked on device (that would need a host sync), so
+    a violating ``cu_seqlens`` makes the kernels access rows outside
+    ``[0, T)``.
+
+    ``lower_bound`` must be in ``[-5, 0)`` after rounding to fp32.
+
+    Everything is validated before conv_state or initial_state is written:
+    invalid arguments raise ``ValueError`` and leave both pools intact.
+
+    Returns the attention output ``[T, H, D]``, written into ``out`` (a
+    contiguous bfloat16 ``[T, H, D]`` tensor not overlapping ``qkv``,
+    ``conv_state`` or ``initial_state``) when given.
+    """
+    _require_kda()
+    if not hasattr(_C, "kda_prefill_with_conv"):
+        raise RuntimeError(
+            "kda_prefill_with_conv is unavailable; rebuild with "
+            "DEEPKLOX_ENABLED_KERNELS including 'kda' and 'causal_conv1d'")
+    return _C.kda_prefill_with_conv(
+        qkv,
+        g,
+        beta,
+        cu_seqlens,
+        A_log,
+        dt_bias,
+        conv_weight_tap_major,
+        conv_state,
+        has_initial_state,
+        initial_state,
+        state_indices,
+        lower_bound,
+        v_conv_weight_tap_major,
+        out,
+    )
+
+
 def kda_decode(
     q: torch.Tensor,
     k: torch.Tensor,

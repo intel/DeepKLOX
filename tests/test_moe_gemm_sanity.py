@@ -10,7 +10,8 @@ without uniform_m) and is compared with the benchmark's own reference
 deepklox cannot run is a skip with the reason.
 
 BIAS_SANITY adds a bias: per dtype, one dynamic-M case and the uniform-M cases that pick the
-Tiny, Mid and Normal kernels. test_bias_dtype_matches_fp32 runs each with a bf16 and an fp16
+Tiny, Mid and Normal kernels, plus one decode-kernel case per
+decode dtype. test_bias_dtype_matches_fp32 runs each with a bf16 and an fp16
 bias, and an fp32, bf16 and fp16 bias at a storage offset, against the fp32 bias.
 GATE_UP_SANITY runs every fused row and the bf16 unfused ones: an unfused row is
 moe_gemm, which SANITY covers per dtype, plus a torch silu(gate) * up.

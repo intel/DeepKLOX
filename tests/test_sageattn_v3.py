@@ -166,6 +166,22 @@ def _row_cosine_min(a, b):
     return torch.nn.functional.cosine_similarity(a, b).min().item()
 
 
+def _long_kv_route(*tensors):
+    """Copies of the operands whose base address is only 8-byte aligned.
+
+    With BF16 scores the fused call runs the transposed-QK kernel from 1024
+    keys when the operand rows are 16-byte aligned; these views are accepted
+    but not eligible for it, so the call runs the long-KV kernels.
+    """
+    out = []
+    for t in tensors:
+        flat = torch.empty(t.numel() + 4, dtype=t.dtype, device=t.device)
+        view = flat[4:].view(t.shape)
+        view.copy_(t)
+        out.append(view)
+    return out[0] if len(out) == 1 else tuple(out)
+
+
 # ---------------------------------------------------------------------------
 # Short execution and accuracy gates (always on)
 # ---------------------------------------------------------------------------
@@ -817,8 +833,11 @@ def _long_kv_selective_inputs(seq_kv, seq_q=64):
 
 
 @pytest.mark.parametrize("layout", ["HND", "NHD"])
+@pytest.mark.parametrize("route", ["long_kv", "tqk"])
 @pytest.mark.parametrize("seq_kv", [512, 600, 1024])
-def test_pure_long_kv_selective_restart_matches_reference(seq_kv, layout, _score_mode):
+def test_pure_long_kv_selective_restart_matches_reference(seq_kv, layout, route, _score_mode):
+    if route == "tqk" and seq_kv < 1024:
+        pytest.skip("the transposed-QK kernel runs from 1024 keys")
     # Only some sub-groups restart; a rewind onto the wrong K / V panel or a
     # stale accumulator would move those rows to another panel's V value
     # (V differs by at least 1 between neighbouring panels).
@@ -829,6 +848,8 @@ def test_pure_long_kv_selective_restart_matches_reference(seq_kv, layout, _score
     xq, xk, xv = (t.to(torch.bfloat16).to("xpu") for t in (q, k, v))
     if layout == "NHD":
         xq, xk, xv = (_nhd(t) for t in (xq, xk, xv))
+    if route == "long_kv":
+        xq, xk, xv = _long_kv_route(xq, xk, xv)
     out_pass = sageattn_v3(xq, xk, xv, tensor_layout=layout)
     out_lse, lse = sageattn_v3(xq, xk, xv, tensor_layout=layout, return_lse=True)
     torch.xpu.synchronize()
@@ -900,7 +921,8 @@ def test_pure_long_kv_rise_beyond_p_scale_range():
 
 # The fixed-max pass runs two panels per trip from 1024 keys where
 # DEEPKLOX_SAGE_V3_PAIR selects it (read on every call; without it the device
-# decides: on for CRI device id 0x674c). A trip is the arithmetic of two
+# picks the default). The operands are routed to the long-KV
+# kernels with _long_kv_route. A trip is the arithmetic of two
 # one-panel steps, so the outputs must be bit-equal. KV panels: 16 and 32
 # (even), 17 (odd), 18 and 19 with a partial last panel. With an even count
 # the last trip has computed one panel's scores more than the steps do; with
@@ -926,6 +948,7 @@ def test_pure_long_kv_pair_pass_matches_steps(seq_kv, layout, monkeypatch):
     ref = _reference(q.cpu(), k.cpu(), v.cpu())
     if layout == "NHD":
         q, k, v = (_nhd(t) for t in (q, k, v))
+    q, k, v = _long_kv_route(q, k, v)
     steps, pairs = _pair_pass_outputs(
         monkeypatch, lambda: sageattn_v3(q, k, v, tensor_layout=layout))
     assert torch.equal(pairs, steps)
@@ -942,7 +965,7 @@ def test_pure_long_kv_pair_pass_restart_matches_steps(seq_kv, monkeypatch):
     q, k, v = _long_kv_selective_inputs(seq_kv)
     scores = torch.matmul(q.double(), k.double().transpose(-1, -2)) / math.sqrt(128)
     ref = torch.matmul(torch.softmax(scores, dim=-1), v.double())
-    xq, xk, xv = (t.to(torch.bfloat16).to("xpu") for t in (q, k, v))
+    xq, xk, xv = _long_kv_route(*(t.to(torch.bfloat16).to("xpu") for t in (q, k, v)))
     steps, pairs = _pair_pass_outputs(monkeypatch, lambda: sageattn_v3(xq, xk, xv))
     assert torch.equal(pairs, steps)
     assert (pairs.float().cpu().double() - ref).abs().max().item() <= 2.0**-6
@@ -954,7 +977,8 @@ def test_pure_long_kv_pair_pass_lse_matches_steps(seq_kv, monkeypatch):
     # the steps' bits, on random scores and on the selective inputs.
     selective = tuple(
         t.to(torch.bfloat16).to("xpu") for t in _long_kv_selective_inputs(seq_kv))
-    for q, k, v in (_inputs(200, seq_kv, heads=2, seed=seq_kv), selective):
+    random = _long_kv_route(*_inputs(200, seq_kv, heads=2, seed=seq_kv))
+    for q, k, v in (random, _long_kv_route(*selective)):
         steps, pairs = _pair_pass_outputs(
             monkeypatch, lambda: sageattn_v3(q, k, v, return_lse=True))
         assert torch.equal(pairs[0], steps[0])

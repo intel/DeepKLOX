@@ -55,6 +55,8 @@ constexpr int kSingleTokenWidth = 4;
 constexpr int kSingleTokenSeqPerSg = 8;
 /// Registers per thread for the single-token kernel.
 constexpr int kSingleTokenGrf = 128;
+/// Minimum batch at which GDN plain decode switches to the shared update path.
+constexpr int kSingleTokenUpdateMinBatch = 16;
 
 /// State traffic of the single-token kernel, known on the host before launch.
 ///   kNone          no conv_states pool: no state message.
@@ -90,13 +92,13 @@ CUTE_DEVICE int* make_row_payload(void const* base, int width_bytes, int height,
 #endif
 }
 
-template <int kRows>
+template <int kRows, cute::XeLoadCachePolicy Policy = cute::XeLoadCachePolicy::kDefault>
 CUTE_DEVICE void load_rows(int* payload, PackedRow* dst) {
-  cute::XE_LOAD_2D<32, kRows, kSubGroupSize>::copy(payload, dst);
+  cute::XE_LOAD_2D<32, kRows, kSubGroupSize, kSubGroupSize, Policy>::copy(payload, dst);
 }
-template <int kRows>
+template <int kRows, cute::XeStoreCachePolicy Policy = cute::XeStoreCachePolicy::kDefault>
 CUTE_DEVICE void store_rows(int* payload, PackedRow const* src) {
-  cute::XE_STORE_2D<32, kRows, kSubGroupSize>::copy(payload, src);
+  cute::XE_STORE_2D<32, kRows, kSubGroupSize, Policy>::copy(payload, src);
 }
 
 /* All kSingleTokenSeqPerSg sequences of a sub-group in one vISA block, so the
@@ -117,7 +119,10 @@ CUTE_DEVICE void store_rows(int* payload, PackedRow const* src) {
  * from is GRF-aligned. */
 #define C1D_STR(x) #x
 #define C1D_XSTR(x) C1D_STR(x)
-#define C1D_REP(M) M(0) M(1) M(2) M(3) M(4) M(5) M(6) M(7)
+#define C1D_REP_1(M) M(0)
+#define C1D_REP_2(M) M(0) M(1)
+#define C1D_REP_4(M) M(0) M(1) M(2) M(3)
+#define C1D_REP_8(M) M(0) M(1) M(2) M(3) M(4) M(5) M(6) M(7)
 #define C1D_ROW(i, k) C1D_XSTR(i * 4 + k)
 #define C1D_ACC(i) C1D_XSTR(i * 2)
 #define C1D_DECL(i)                                                                     \
@@ -126,7 +131,7 @@ CUTE_DEVICE void store_rows(int* payload, PackedRow const* src) {
 #define C1D_LOAD(i)                                                                     \
   "mov (M1_NM, 1) QB(0,0)<1> ADR(0," #i ")<0;1,0>\n"                                    \
   "mov (M1_NM, 1) Q(0,6)<1> LDY(0," #i ")<0;1,0>\n"                                     \
-  "lsc_load_block2d.ugm.ca.ca.uc (M1, 1) S" #i ":d32.1x16x3nn flat[Q+(0,0)]\n"
+  "lsc_load_block2d.ugm.st.ca.uc (M1, 1) S" #i ":d32.1x16x3nn flat[Q+(0,0)]\n"
 #define C1D_ZERO(i)                                                                     \
   "mov (M1_NM, 16) WIN(" C1D_ROW(i, 0) ",0)<1> 0x0:ud\n"                                 \
   "mov (M1_NM, 16) WIN(" C1D_ROW(i, 1) ",0)<1> 0x0:ud\n"                                 \
@@ -141,17 +146,17 @@ CUTE_DEVICE void store_rows(int* payload, PackedRow const* src) {
 #define C1D_STORE(i)                                                                    \
   "mov (M1_NM, 1) QB(0,0)<1> ADR(0," #i ")<0;1,0>\n"                                    \
   "mov (M1_NM, 1) Q(0,6)<1> STY(0," #i ")<0;1,0>\n"                                     \
-  "lsc_store_block2d.ugm (M1, 1) flat[Q+(0,0)] R" #i ":d32.16x3nn\n"
+  "lsc_store_block2d.ugm.uc.wb.uc (M1, 1) flat[Q+(0,0)] R" #i ":d32.16x3nn\n"
 #define C1D_SILU(i)                                                                     \
   "sigm (M1_NM, 32) U(0,0)<1> AF(" C1D_ACC(i) ",0)<1;1,0>\n"                            \
   "mul (M1_NM, 32) AF(" C1D_ACC(i) ",0)<1> AF(" C1D_ACC(i) ",0)<1;1,0> U(0,0)<1;1,0>\n"
 #define C1D_OUT(i) "mov (M1_NM, 32) A(" #i ",0)<1> AF(" C1D_ACC(i) ",0)<1;1,0>\n"
-#define C1D_HEAD                                                                        \
-  ".decl WIN  v_type=G type=ud num_elts=512 align=GRF\n"                                \
-  ".decl WINB v_type=G type=bf num_elts=1024 alias=<WIN,0>\n"                           \
-  ".decl A  v_type=G type=bf num_elts=256 alias=<%0,0>\n"                               \
-  ".decl AF v_type=G type=f num_elts=256 align=GRF\n"                                   \
-  ".decl X  v_type=G type=ud num_elts=128 alias=<%1,0>\n"                               \
+#define C1D_HEAD(WIN_E, WINB_E, A_E, X_E)                                               \
+  ".decl WIN  v_type=G type=ud num_elts=" #WIN_E " align=GRF\n"                         \
+  ".decl WINB v_type=G type=bf num_elts=" #WINB_E " alias=<WIN,0>\n"                    \
+  ".decl A  v_type=G type=bf num_elts=" #A_E " alias=<%0,0>\n"                          \
+  ".decl AF v_type=G type=f num_elts=" #A_E " align=GRF\n"                              \
+  ".decl X  v_type=G type=ud num_elts=" #X_E " alias=<%1,0>\n"                          \
   ".decl WB v_type=G type=bf num_elts=128 alias=<%2,0>\n"                               \
   ".decl BB v_type=G type=bf num_elts=32  alias=<%3,0>\n"                               \
   ".decl LDY v_type=G type=d num_elts=16 alias=<%4,0>\n"                                \
@@ -160,35 +165,42 @@ CUTE_DEVICE void store_rows(int* payload, PackedRow const* src) {
   ".decl Q  v_type=G type=d num_elts=8 align=GRF\n"                                     \
   ".decl QB v_type=G type=uq num_elts=1 alias=<Q,0>\n"                                  \
   ".decl ADR v_type=G type=uq num_elts=16 alias=<%7,0>\n"                               \
-  ".decl U  v_type=G type=f num_elts=32 align=GRF\n"                                             \
+  ".decl U  v_type=G type=f num_elts=32 align=GRF\n"                                    \
   "mov (M1_NM, 8) Q(0,0)<1> P(0,0)<1;1,0>\n"
-#define C1D_PRE_kLoadStore C1D_REP(C1D_DECL) C1D_REP(C1D_LOAD)
-#define C1D_PRE_kStore C1D_REP(C1D_DECL) C1D_REP(C1D_ZERO)
-#define C1D_PRE_kNone C1D_REP(C1D_ZERO)
-#define C1D_POST_kLoadStore C1D_REP(C1D_STORE)
-#define C1D_POST_kStore C1D_REP(C1D_STORE)
-#define C1D_POST_kNone
+#define C1D_PRE_kLoadStore(N) C1D_REP_##N(C1D_DECL) C1D_REP_##N(C1D_LOAD)
+#define C1D_PRE_kStore(N) C1D_REP_##N(C1D_DECL) C1D_REP_##N(C1D_ZERO)
+#define C1D_PRE_kNone(N) C1D_REP_##N(C1D_ZERO)
+#define C1D_POST_kLoadStore(N) C1D_REP_##N(C1D_STORE)
+#define C1D_POST_kStore(N) C1D_REP_##N(C1D_STORE)
+#define C1D_POST_kNone(N)
 #define C1D_OPERANDS \
   : "=rw"(y) : "rw"(x), "rw"(w), "rw"(bias), "rw"(ld_y), "rw"(st_y), "rw.u"(state_payload), \
     "rw"(state_addr)
-#define C1D_ASM(St)                                                                     \
+#define C1D_ASM_N(St, N, WIN_E, WINB_E, A_E, X_E)                                       \
   if constexpr (Silu)                                                                   \
-    asm volatile("{\n" C1D_HEAD C1D_PRE_##St C1D_REP(C1D_CONV) C1D_POST_##St             \
-                 C1D_REP(C1D_SILU) C1D_REP(C1D_OUT) "}\n" C1D_OPERANDS);                \
+    asm volatile("{\n" C1D_HEAD(WIN_E, WINB_E, A_E, X_E) C1D_PRE_##St(N)                \
+                 C1D_REP_##N(C1D_CONV) C1D_POST_##St(N) C1D_REP_##N(C1D_SILU)           \
+                 C1D_REP_##N(C1D_OUT) "}\n" C1D_OPERANDS);                              \
   else                                                                                  \
-    asm volatile("{\n" C1D_HEAD C1D_PRE_##St C1D_REP(C1D_CONV) C1D_POST_##St             \
-                 C1D_REP(C1D_OUT) "}\n" C1D_OPERANDS);
+    asm volatile("{\n" C1D_HEAD(WIN_E, WINB_E, A_E, X_E) C1D_PRE_##St(N)                \
+                 C1D_REP_##N(C1D_CONV) C1D_POST_##St(N) C1D_REP_##N(C1D_OUT) "}\n"      \
+                 C1D_OPERANDS);
+#define C1D_ASM(St)                                                                     \
+  if constexpr (kN == 1) { C1D_ASM_N(St, 1, 64, 128, 32, 16) }                          \
+  else if constexpr (kN == 2) { C1D_ASM_N(St, 2, 128, 256, 64, 32) }                    \
+  else if constexpr (kN == 4) { C1D_ASM_N(St, 4, 256, 512, 128, 64) }                   \
+  else { C1D_ASM_N(St, 8, 512, 1024, 256, 128) }
 
 /// The conv (fp32 accumulator), activation and state roll of all sequences of a
 /// sub-group. Lane i's state_addr is sequence i's slot (the surface base),
 /// ld_y / st_y its first state row there (0, or < 0: none).
-template <SingleTokenState St, bool Silu>
-CUTE_DEVICE PackedRows<kSingleTokenSeqPerSg> convolve_single_tokens(
-    PackedRows<kSingleTokenSeqPerSg> const& x, PackedRows<kSingleTokenWidth> const& w,
+template <SingleTokenState St, bool Silu, int kN>
+CUTE_DEVICE PackedRows<kN> convolve_single_tokens(
+    PackedRows<kN> const& x, PackedRows<kSingleTokenWidth> const& w,
     PackedRow bias, int ld_y, int st_y, int* state_payload, uint64_t state_addr) {
-  static_assert(kSingleTokenSeqPerSg == 8 && kSingleTokenWidth == 4,
-                "the vISA block is written for 8 sequences of width 4");
-  PackedRows<kSingleTokenSeqPerSg> y;
+  static_assert((kN == 1 || kN == 2 || kN == 4 || kN == 8) && kSingleTokenWidth == 4,
+                "the vISA block is written for 1/2/4/8 sequences of width 4");
+  PackedRows<kN> y;
 #ifdef __SYCL_DEVICE_ONLY__
   if constexpr (loads_state(St)) {
     C1D_ASM(kLoadStore)
@@ -202,6 +214,7 @@ CUTE_DEVICE PackedRows<kSingleTokenSeqPerSg> convolve_single_tokens(
 }
 
 #undef C1D_ASM
+#undef C1D_ASM_N
 #undef C1D_OPERANDS
 #undef C1D_POST_kNone
 #undef C1D_POST_kStore
@@ -219,7 +232,10 @@ CUTE_DEVICE PackedRows<kSingleTokenSeqPerSg> convolve_single_tokens(
 #undef C1D_DECL
 #undef C1D_ACC
 #undef C1D_ROW
-#undef C1D_REP
+#undef C1D_REP_8
+#undef C1D_REP_4
+#undef C1D_REP_2
+#undef C1D_REP_1
 #undef C1D_XSTR
 #undef C1D_STR
 
@@ -374,21 +390,33 @@ CUTE_DEVICE void convolve_rows(CausalConv1dFwdArguments<T, T> const& p,
   }
 }
 
-template <SingleTokenState St, bool Silu, bool kSegmentedY, bool kUpdate, class T>
+/// Gates: work-groups from conv_groups on (whole outer rows) run the gate copy.
+template <SingleTokenState St, bool Silu, bool kSegmentedY, bool kUpdate, bool Gates, int kN,
+          class T>
 CUTE_DEVICE void causal_conv1d_fwd_single_token_kernel(sycl::nd_item<2> const& item,
                                                        CausalConv1dFwdArguments<T, T> const& p,
-                                                       int sg_per_wg) {
+                                                       int sg_per_wg, GateCopy<T> const& gates,
+                                                       int64_t conv_groups) {
   static_assert(std::is_same_v<T, cutlass::bfloat16_t>, "bf16 activation and state only");
   static_assert(!kUpdate || St == SingleTokenState::kLoadAllStore,
                 "an update reads every live slot's history");
+  static_assert(!Gates || !kUpdate, "an update copies no gates");
   constexpr int kW = kSingleTokenWidth;
   constexpr int kTaps = kW - 1;
-  constexpr int kN = kSingleTokenSeqPerSg;
   static_assert(kN <= kSubGroupSize, "one lane per sequence");
   constexpr bool kState = St != SingleTokenState::kNone;
 
   sycl::sub_group sg = item.get_sub_group();
   const int lid = static_cast<int>(item.get_local_id(1));
+  if constexpr (Gates) {
+    const int64_t linear = int64_t(item.get_group(0)) * int64_t(item.get_group_range(1)) +
+                           int64_t(item.get_group(1));
+    if (linear >= conv_groups) {
+      copy_gates(gates, p.total_tokens, linear - conv_groups,
+                 static_cast<int>(item.get_local_range(1)), lid);
+      return;
+    }
+  }
   const int lane = lid % kSubGroupSize;
   const int blk = static_cast<int>(item.get_group(1)) * sg_per_wg + lid / kSubGroupSize;
   if (blk >= p.dim / kChanPerBlock) return;
@@ -435,9 +463,10 @@ CUTE_DEVICE void causal_conv1d_fwd_single_token_kernel(sycl::nd_item<2> const& i
   /* ---- x: one kN-row message ---- */
   auto const& sx = p.x.seg[0];
   PackedRows<kN> x;
-  load_rows<kN>(make_row_payload(sx.ptr, sx.chan_count * int(sizeof(T)), p.total_tokens,
-                                 sx.row_elems * int(sizeof(T)), x_dw, b0, kN),
-                reinterpret_cast<PackedRow*>(&x));
+  load_rows<kN, cute::XeLoadCachePolicy::kST_CA_UC>(
+      make_row_payload(sx.ptr, sx.chan_count * int(sizeof(T)), p.total_tokens,
+                       sx.row_elems * int(sizeof(T)), x_dw, b0, kN),
+      reinterpret_cast<PackedRow*>(&x));
 
   /* ---- state: each sequence's slot is its own kTaps-row surface (tap j is
    * row j), so any slot pitch works. Y < 0 puts the block above the surface:
@@ -454,7 +483,7 @@ CUTE_DEVICE void causal_conv1d_fwd_single_token_kernel(sycl::nd_item<2> const& i
   int* state_payload = make_row_payload(st_base, row_bytes, kTaps, st_pitch, x_dw, 0, kTaps);
 
   PackedRows<kN> y =
-      convolve_single_tokens<St, Silu>(x, w, bias, ld_y, st_y, state_payload, st_addr);
+      convolve_single_tokens<St, Silu, kN>(x, w, bias, ld_y, st_y, state_payload, st_addr);
 
   /* ---- y: one kN-row message into the block's segment; rows past the batch
    * are clipped. A sequence that is not live writes a zero row, except that
@@ -484,10 +513,11 @@ CUTE_DEVICE void causal_conv1d_fwd_single_token_kernel(sycl::nd_item<2> const& i
       }
     }
   }
-  store_rows<kN>(y_payload(b0, kN), reinterpret_cast<PackedRow const*>(&y));
+  store_rows<kN, cute::XeStoreCachePolicy::kUC_WB_UC>(
+      y_payload(b0, kN), reinterpret_cast<PackedRow const*>(&y));
 }
 
-template <SingleTokenState St, bool Silu, bool kSegmentedY, bool kUpdate, class T>
+template <SingleTokenState St, bool Silu, bool kSegmentedY, bool kUpdate, int kN, class T>
 struct CausalConv1dFwdSingleTokenKernel {
   CausalConv1dFwdArguments<T, T> args;
   int sg_per_wg;
@@ -498,22 +528,51 @@ struct CausalConv1dFwdSingleTokenKernel {
                               DEEPKLOX_GRF_PROP(kSingleTokenGrf)};
   }
   void operator()(sycl::nd_item<2> item) const {
-    causal_conv1d_fwd_single_token_kernel<St, Silu, kSegmentedY, kUpdate, T>(item, args,
-                                                                            sg_per_wg);
+    causal_conv1d_fwd_single_token_kernel<St, Silu, kSegmentedY, kUpdate, false, kN, T>(
+        item, args, sg_per_wg, GateCopy<T>{}, 0);
   }
 };
 
-template <SingleTokenState St, bool Silu, bool kSegmentedY, bool kUpdate, class T>
-void launch_fwd_single_token_kernel(sycl::queue& queue,
-                                    CausalConv1dFwdArguments<T, T> const& args) {
+template <SingleTokenState St, bool Silu, bool kSegmentedY, int kN, class T>
+struct CausalConv1dFwdSingleTokenGatesKernel {
+  CausalConv1dFwdArguments<T, T> args;
+  int sg_per_wg;
+  GateCopy<T> gates;
+  int64_t conv_groups;
+
+  auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+    namespace syclex = sycl::ext::oneapi::experimental;
+    return syclex::properties{syclex::sub_group_size<kSubGroupSize>,
+                              DEEPKLOX_GRF_PROP(kSingleTokenGrf)};
+  }
+  void operator()(sycl::nd_item<2> item) const {
+    causal_conv1d_fwd_single_token_kernel<St, Silu, kSegmentedY, false, true, kN, T>(
+        item, args, sg_per_wg, gates, conv_groups);
+  }
+};
+
+template <SingleTokenState St, bool Silu, bool kSegmentedY, bool kUpdate, bool Gates, int kN,
+          class T>
+void launch_fwd_single_token_kernel(sycl::queue& queue, CausalConv1dFwdArguments<T, T> const& args,
+                                    GateCopy<T> const& gates) {
   const int blocks = args.dim / kChanPerBlock;
   const int sg_per_wg = blocks < kMaxSgPerWg ? blocks : kMaxSgPerWg;
   const sycl::range<2> local(1, static_cast<size_t>(sg_per_wg * kSubGroupSize));
-  const sycl::range<2> groups((args.batch_size + kSingleTokenSeqPerSg - 1) / kSingleTokenSeqPerSg,
+  const sycl::range<2> groups((args.batch_size + kN - 1) / kN,
                               (blocks + sg_per_wg - 1) / sg_per_wg);
-  using Kernel = CausalConv1dFwdSingleTokenKernel<St, Silu, kSegmentedY, kUpdate, T>;
-  deepklox::nd_launch<Kernel>(queue, sycl::nd_range<2>{groups * local, local},
-                              Kernel{args, sg_per_wg});
+  if constexpr (Gates) {
+    // Whole outer rows appended for the copy.
+    const sycl::range<2> grid(
+        groups[0] + gate_copy_rows(gates, args.total_tokens, int(local[1]), groups[1]), groups[1]);
+    using Kernel = CausalConv1dFwdSingleTokenGatesKernel<St, Silu, kSegmentedY, kN, T>;
+    deepklox::nd_launch<Kernel>(
+        queue, sycl::nd_range<2>{grid * local, local},
+        Kernel{args, sg_per_wg, gates, int64_t(groups[0]) * int64_t(groups[1])});
+  } else {
+    using Kernel = CausalConv1dFwdSingleTokenKernel<St, Silu, kSegmentedY, kUpdate, kN, T>;
+    deepklox::nd_launch<Kernel>(queue, sycl::nd_range<2>{groups * local, local},
+                                Kernel{args, sg_per_wg});
+  }
 }
 
 /// The single-token kernel is built for bf16 x and bf16 state only.
@@ -531,27 +590,23 @@ bool single_token_fits(CausalConv1dFwdArguments<T, TS> const& a) {
   }
 }
 
-/// Batch from which causal_conv1d_update runs the single-token kernel; below
-/// it the update kernel is faster.
-constexpr int kSingleTokenUpdateMinBatch = 16;
-
 /// True when an update can take the single-token kernel (kUpdate).
 template <class T, class TS>
 bool single_token_fits(CausalConv1dUpdateArguments<T, TS> const& a) {
   if constexpr (!kSingleTokenTypes<T, TS>) {
     return false;
   } else {
-    return a.width == kSingleTokenWidth && a.x.count == 1 &&
-           a.batch_size >= kSingleTokenUpdateMinBatch;
+    return a.width == kSingleTokenWidth && a.x.count == 1;
   }
 }
 
 /// One state mode of the single-token kernel, over activation and y segments.
-template <SingleTokenState St, bool kUpdate, class T>
-void launch_single_token_state(sycl::queue& queue, CausalConv1dFwdArguments<T, T> const& a) {
+template <SingleTokenState St, bool kUpdate, bool Gates, int kN, class T>
+void launch_single_token_state(sycl::queue& queue, CausalConv1dFwdArguments<T, T> const& a,
+                               GateCopy<T> const& gates) {
   auto go = [&](auto silu_tag, auto segmented_tag) {
     launch_fwd_single_token_kernel<St, decltype(silu_tag)::value, decltype(segmented_tag)::value,
-                                   kUpdate>(queue, a);
+                                   kUpdate, Gates, kN>(queue, a, gates);
   };
   auto go_silu = [&](auto segmented_tag) {
     if (act_is_silu(a.activation)) go(std::true_type{}, segmented_tag);
@@ -563,8 +618,9 @@ void launch_single_token_state(sycl::queue& queue, CausalConv1dFwdArguments<T, T
 
 /// Launches the single-token kernel; the caller checked single_token_fits.
 /// Other types compile to nothing (single_token_fits is false for them).
-template <class T, class TS>
-void launch_fwd_single_token(sycl::queue& queue, CausalConv1dFwdArguments<T, TS> const& a) {
+template <bool Gates, class T, class TS>
+void launch_fwd_single_token(sycl::queue& queue, CausalConv1dFwdArguments<T, TS> const& a,
+                             GateCopy<T> const& gates) {
   if constexpr (kSingleTokenTypes<T, TS>) {
     using S = SingleTokenState;
     const S st = a.conv_states.ptr == nullptr       ? S::kNone
@@ -572,10 +628,18 @@ void launch_fwd_single_token(sycl::queue& queue, CausalConv1dFwdArguments<T, TS>
                  : a.has_initial_state_default    ? S::kLoadAllStore
                                                   : S::kStore;
     switch (st) {
-      case S::kNone: launch_single_token_state<S::kNone, false>(queue, a); break;
-      case S::kStore: launch_single_token_state<S::kStore, false>(queue, a); break;
-      case S::kLoadStore: launch_single_token_state<S::kLoadStore, false>(queue, a); break;
-      case S::kLoadAllStore: launch_single_token_state<S::kLoadAllStore, false>(queue, a); break;
+      case S::kNone:
+        launch_single_token_state<S::kNone, false, Gates, kSingleTokenSeqPerSg>(queue, a, gates);
+        break;
+      case S::kStore:
+        launch_single_token_state<S::kStore, false, Gates, kSingleTokenSeqPerSg>(queue, a, gates);
+        break;
+      case S::kLoadStore:
+        launch_single_token_state<S::kLoadStore, false, Gates, kSingleTokenSeqPerSg>(queue, a, gates);
+        break;
+      case S::kLoadAllStore:
+        launch_single_token_state<S::kLoadAllStore, false, Gates, kSingleTokenSeqPerSg>(queue, a, gates);
+        break;
     }
   }
 }
@@ -599,7 +663,23 @@ void launch_update_single_token(sycl::queue& queue, CausalConv1dUpdateArguments<
     a.cache_indices = u.conv_state_indices;
     a.pad_slot_id = u.pad_slot_id;
     a.has_initial_state_default = true;
-    launch_single_token_state<SingleTokenState::kLoadAllStore, true>(queue, a);
+    const int blocks = u.dim / kChanPerBlock;
+    const int b = u.batch_size;
+    const GateCopy<T> no_gates{};
+    // Choose sequences per sub-group to balance occupancy and weight reuse.
+    if (b >= 8 && ((b + 7) / 8) * blocks >= 2048) {
+      launch_single_token_state<SingleTokenState::kLoadAllStore, true, false, 8>(queue, a,
+                                                                                 no_gates);
+    } else if (b >= 4 && ((b + 3) / 4) * blocks >= 768) {
+      launch_single_token_state<SingleTokenState::kLoadAllStore, true, false, 4>(queue, a,
+                                                                                 no_gates);
+    } else if (b >= 2 && ((b + 1) / 2) * blocks >= 768) {
+      launch_single_token_state<SingleTokenState::kLoadAllStore, true, false, 2>(queue, a,
+                                                                                 no_gates);
+    } else {
+      launch_single_token_state<SingleTokenState::kLoadAllStore, true, false, 1>(queue, a,
+                                                                                 no_gates);
+    }
   }
 }
 

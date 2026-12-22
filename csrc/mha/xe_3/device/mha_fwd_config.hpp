@@ -64,7 +64,9 @@ template <bool BlockScale_,
           typename ElementScale_ = float,
           bool kGqaFusion_ = false,
           typename ElementO_ = bfloat16_t,
-          typename ElementMma_ = void>
+          typename ElementMma_ = void,
+          bool KvPreconverted = false,
+          bool KvScaleFolded = false>
 struct XeFmhaFwdTraits {
   using ElementQ = ElementQ_;
   using ElementK = ElementK_;
@@ -81,18 +83,13 @@ struct XeFmhaFwdTraits {
   static constexpr bool is_f8_v = cute::is_any_of_v<T, cute::float_e5m2_t, cute::float_e4m3_t>;
   template <typename T>
   static constexpr bool is_f16_v = cute::is_any_of_v<T, cute::half_t, cute::bfloat16_t>;
-  // Without an explicit ElementMma_, BF16 Q with FP8 K/V defaults to the FP8 MMA (Q quantized to
-  // the K type in-kernel, Q / scale_q); ElementMma_ = half_t or bfloat16_t selects the 16-bit MMA.
-  static constexpr bool kDefaultQuantizeQ = cute::is_void_v<ElementMma_>
-                                         && cute::is_same_v<ElementQ, cute::bfloat16_t>
-                                         && is_f8_v<ElementK> && is_f8_v<ElementV>
-                                         && cute::is_same_v<ElementScale, float> && !BlockScale;
-  using ElementMma = cute::conditional_t<!cute::is_void_v<ElementMma_>, ElementMma_,
-                     cute::conditional_t<kDefaultQuantizeQ, ElementK, ElementQ>>;
+  using ElementMma = cute::conditional_t<cute::is_void_v<ElementMma_>, ElementQ, ElementMma_>;
   static constexpr bool QuantizeQ = is_f16_v<ElementQ> && is_f8_v<ElementMma>
                                  && is_f8_v<ElementK> && is_f8_v<ElementV>
                                  && cute::is_same_v<ElementScale, float> && !BlockScale;
-  static constexpr bool F8kvF16mma = is_f16_v<ElementMma> && is_f8_v<ElementK> && is_f8_v<ElementV>
+  static constexpr bool F8kvF16mma = is_f16_v<ElementMma>
+                                  && ((is_f8_v<ElementK> && is_f8_v<ElementV>)
+                                      || (KvPreconverted && !KvScaleFolded))
                                   && !QuantizeQ;
   static constexpr bool PerTensorScale = (is_f8_v<ElementQ> || QuantizeQ) && is_f8_v<ElementK> && is_f8_v<ElementV>
                                       && cute::is_same_v<ElementScale, float> && !BlockScale;
@@ -140,14 +137,19 @@ template <bool Causal,
           XeStoreCachePolicy StoreCachePolicyO = XeStoreCachePolicy::kWT_WB_WB,
           bool AlignedHeadWindow = false,   /* XeDefault: 64 B-aligned K/V head windows (BLHD) */
           bool StreamQ = false,             /* XeDefault: stream Q per head-dim chunk */
-          typename ElementMma_ = void>
+          typename ElementMma_ = void,
+          bool KvPreconverted = false,
+          bool KvDequantEnabled = false,
+          bool KvDequantOnly = false,
+          bool KvScaleFolded = false>
 struct XeFmhaFwdConfig {
 
-  using Traits = XeFmhaFwdTraits<BlockScale, ElementQ, ElementK, ElementV, ElementScale, kGqaFusion, ElementO, ElementMma_>;
+  using Traits = XeFmhaFwdTraits<BlockScale, ElementQ, ElementK, ElementV, ElementScale, kGqaFusion, ElementO, ElementMma_, KvPreconverted, KvScaleFolded>;
   static constexpr bool F8kvF16mma = Traits::F8kvF16mma;
   static constexpr bool PerTensorScale = Traits::PerTensorScale;
 
-  template <bool StreamQ_, typename ElementMmaOverride_ = ElementMma_>
+  template <bool StreamQ_, typename ElementMmaOverride_ = ElementMma_,
+            bool KvDequantOnly_ = KvDequantOnly>
   using WithMainloop = XeFmhaFwdConfig<Causal, BlockScale, TileShapeQK, TileShapePV, TileShapeOutput,
                                        SubgroupLayoutQK, SubgroupLayoutPV_, PipelineStages,
                                        ElementQ, ElementK, ElementV, ElementScale, kGqaFusion, ElementO,
@@ -155,10 +157,35 @@ struct XeFmhaFwdConfig {
                                        StrideScaleQ, StrideScaleK, StrideScaleV,
                                        GmemTiledCopyQ, GmemTiledCopyK, GmemTiledCopyV, GmemTiledCopyO,
                                        StoreCachePolicyO, AlignedHeadWindow, StreamQ_,
-                                       ElementMmaOverride_>;
+                                       ElementMmaOverride_, KvPreconverted, KvDequantEnabled, KvDequantOnly_, KvScaleFolded>;
 
   template <typename ElementMmaOverride_>
   using WithElementMma = WithMainloop<StreamQ, ElementMmaOverride_>;
+
+  // Base tiles selected for the pre-pass must not instantiate in-register FP8 conversion.
+  using WithKvDequant = WithMainloop<StreamQ, ElementMma_, true>;
+  static constexpr bool kKvDequantOnly = KvDequantOnly;
+
+  static constexpr bool kKvDequantEnabled = KvDequantEnabled;
+  static constexpr bool kCausal = Causal;
+  static constexpr int kTileQ = get<0>(TileShapeQK{});
+
+  // Explicit storage provenance, supplied only by fixed-length mixed-precision prefill.
+  template <class D>
+  using WithKvFormat = XeFmhaFwdConfig<Causal, D::BlockScale, TileShapeQK, TileShapePV, TileShapeOutput,
+      SubgroupLayoutQK, SubgroupLayoutPV_, PipelineStages, ElementQ,
+      typename D::ElementK, typename D::ElementV, typename D::ElementScale, kGqaFusion, ElementO,
+      MMAOperation_, StrideQ, StrideK, StrideV, StrideO, StrideScaleQ, StrideScaleK, StrideScaleV,
+      GmemTiledCopyQ, GmemTiledCopyK, GmemTiledCopyV, GmemTiledCopyO,
+      StoreCachePolicyO, AlignedHeadWindow, StreamQ, ElementMma_, D::KvPreconverted,
+      dtype::supports_kv_dequant<D>, KvDequantOnly, D::KvScaleFolded>;
+
+
+  using PreconvertedFormat = cute::conditional_t<
+      cute::is_same_v<typename Traits::ElementMma, cutlass::bfloat16_t>,
+      dtype::Qbf16KvFp8E4M3Preconverted,
+      cute::conditional_t<BlockScale,
+          dtype::Qfp16KvMxFp8E4M3Preconverted, dtype::Qfp16KvFp8E4M3Preconverted>>;
 
   static constexpr int SGTileQ = get<0>(shape_div(TileShapeQK{}, shape(SubgroupLayoutQK{})))();
 
@@ -174,7 +201,7 @@ struct XeFmhaFwdConfig {
   using DefaultBdpasOp = XE_BDPAS_TT<cute::gcd(SGTileQ, 8), float, ElementMma>;
   using DefaultMMA = cute::conditional_t<BlockScale, DefaultBdpasOp, DefaultDpasOp>;
   using MMAOperationPV = typename cute::conditional_t<
-      cute::is_same_v<ElementV, cutlass::float_e5m2_t> || cute::is_same_v<ElementV, cutlass::float_e4m3_t>,
+      cute::is_same_v<ElementV, cutlass::float_e5m2_t> || cute::is_same_v<ElementV, cutlass::float_e4m3_t> || KvPreconverted,
       DefaultMMA,
       XE_DPAS_TT<cute::gcd(SGTileQ, 8), float, ElementV>
   >;
@@ -186,6 +213,15 @@ struct XeFmhaFwdConfig {
   using SubgroupLayoutPV = cute::conditional_t<is_void_v<SubgroupLayoutPV_>,
                                                decltype(MHA_NAMESPACE::collective::get_sg_layout_pv(SubgroupLayoutQK{})),
                                                SubgroupLayoutPV_>;
+
+  // Storage and scale semantics are independent of the tile configuration.
+  using TileConfiguration = cute::tuple<TileShapeQK, TileShapePV, TileShapeOutput,
+      SubgroupLayoutQK, SubgroupLayoutPV, Int<PipelineStages>, bool_constant<StreamQ>,
+      bool_constant<AlignedHeadWindow>>;
+  static constexpr int qk_depth_per_subgroup =
+      get<2>(TileShapeQK{}) / size<2>(SubgroupLayoutQK{});
+  static constexpr int pv_depth_per_subgroup =
+      get<2>(TileShapePV{}) / size<2>(SubgroupLayoutPV{});
 
   // Single switch for the scheduler's GQA KV prefetch. It defaults to the
   // shared policy; callers with runtime workload information override it.
@@ -200,7 +236,7 @@ struct XeFmhaFwdConfig {
     constexpr bool PacksGqa = kGqaFusion ||
       is_same_v<Scheduler, MHA_NAMESPACE::kernel::XeFHMAIndividualPersistentTileScheduler>;
     constexpr bool BlhdGqa = BlhdLayout && PacksGqa;
-    if (isVarLen && fmha_blhd_layout(args) != BlhdLayout) {
+    if (isVarLen && PacksGqa && fmha_blhd_layout(args) != BlhdLayout) {
       return fmha_reject(args, std::string("This varlen kernel is built for --layout=") +
                                (BlhdLayout ? "blhd" : "bhld") + " only");
     }
@@ -301,7 +337,7 @@ struct XeFmhaFwdConfig {
           MHA_NAMESPACE::kernel::XeFHMAIndividualTileScheduler<
               /*OneBatch=*/false, /*NoGQA=*/false, Causal, kGqaFusion,
               Scheduler::kDisablePrefetchV, DisableGqaKVPrefetch,
-              Scheduler::kInterleaveCausalQTiles>>;
+              Scheduler::kInterleaveCausalQTiles, Causal && Scheduler::kCoLocateQV>>;
       auto make_launcher = [&](auto early_exit_t) {
         using FMHAKernel = MHA_NAMESPACE::kernel::XeFMHAFwdKernel<
           ProblemShapeType, CollectiveMainloop, CollectiveEpilogue, SchedulerSpec,
@@ -313,12 +349,24 @@ struct XeFmhaFwdConfig {
       // Partial-tile launches whose inactive subgroups can exit early run a separate instantiation.
       using EarlyExitKernel = MHA_NAMESPACE::kernel::XeFMHAFwdKernel<
           ProblemShapeType, CollectiveMainloop, CollectiveEpilogue, SchedulerSpec, true>;
-      constexpr bool kMayExitEarly = !isVarLen && Causal && EarlyExitKernel::kIndependentSubgroups
+      constexpr bool kMayExitEarly = Causal && EarlyExitKernel::kIndependentSubgroups
                                   && !SchedulerSpec::kHeadPacked;
       if constexpr (kMayExitEarly) {
-        ProblemShapeType const shape{{}, args.batch, args.num_heads_q, args.num_heads_kv,
-                                     args.seq_len_qo, args.seq_len_kv, args.seq_len_kv_cache,
-                                     args.head_size_qk, args.head_size_vo};
+        ProblemShapeType shape{};
+        shape.batch = args.batch;
+        shape.num_heads_q = args.num_heads_q;
+        shape.num_heads_kv = args.num_heads_kv;
+        if constexpr (isVarLen) {
+          shape.seq_len_qo = MHA_NAMESPACE::VariableLength{args.seq_len_qo};
+          shape.seq_len_kv = MHA_NAMESPACE::VariableLength{args.seq_len_kv};
+          shape.seq_len_kv_cache = MHA_NAMESPACE::VariableLength{args.seq_len_kv_cache};
+        } else {
+          shape.seq_len_qo = args.seq_len_qo;
+          shape.seq_len_kv = args.seq_len_kv;
+          shape.seq_len_kv_cache = args.seq_len_kv_cache;
+        }
+        shape.head_size_qk = args.head_size_qk;
+        shape.head_size_vo = args.head_size_vo;
         return EarlyExitKernel::inactive_early_exit_applies(shape, hw_info)
             ? make_launcher(std::true_type{})
             : make_launcher(std::false_type{});
@@ -347,9 +395,12 @@ struct XeFmhaFwdConfig {
       // paged-KV metadata: by batch stride for internally built buffers, or from the sequence's
       // page of a caller page table (single-page KV, see FMHAFwdMainloop::Arguments::ptr_page_table).
       // Block-scaled KV keeps the paged kernel; its scale tensors are not re-based per page.
-      bool const single_page_kv = !isVarLen && args.page_size > 0
+      constexpr bool kIsDecodeVarLen = isVarLen && (DecodeVarLen
+          || is_same_v<Scheduler, MHA_NAMESPACE::kernel::XeFHMAIndividualPersistentTileScheduler>);
+      bool const single_page_kv = (!isVarLen || kIsDecodeVarLen) && args.page_size > 0
           && args.page_size >= args.seq_len_kv_cache + args.seq_len_kv
-          && !(external_pages && BlockScale);
+          && !(external_pages && BlockScale)
+          && (!isVarLen || !external_pages || args.kv_pool_rows > 0 || args.max_pages_per_seq == 1);
       if (args.page_size == 0 || single_page_kv) {
         return make_operation_mode<isVarLen, false, Scheduler, DisableGqaKVPrefetch, BlhdLayout,
                                    DisableSplitKVPrefetch, DecodeVarLen, FastExp>(args, operation);

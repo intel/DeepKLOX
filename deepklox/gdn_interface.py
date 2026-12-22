@@ -674,6 +674,14 @@ def causal_conv1d_fn(
 
 
 _CONV_PLACEMENTS = ("chunk_kernels", "separate_kernel")
+_LAUNCH_MODES = ("auto", "single", "two")
+
+
+def _check_launch_mode(op: str, launch_mode: str) -> None:
+    if launch_mode not in _LAUNCH_MODES:
+        raise ValueError(
+            f"{op}: launch_mode must be one of {_LAUNCH_MODES}, got {launch_mode!r}"
+        )
 
 
 def chunk_gated_delta_rule_with_conv(
@@ -702,6 +710,7 @@ def chunk_gated_delta_rule_with_conv(
     round_v: bool = True,
     query_start_loc_cpu: Optional[torch.Tensor] = None,
     weight_tap_major: Optional[torch.Tensor] = None,
+    launch_mode: str = "auto",
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     r"""GDN prefill from the conv input: causal conv1d, then the chunked delta rule.
 
@@ -721,6 +730,23 @@ def chunk_gated_delta_rule_with_conv(
     one sequence), or too few sequences x heads (counted by the longest
     sequence when ``query_start_loc_cpu`` is given).
     ``"separate_kernel"`` always runs the conv as its own kernel.
+
+    With ``"chunk_kernels"``, ``launch_mode="auto"`` and ``round_v=True`` the
+    op may instead run the conv as its own kernel, followed by the one-launch
+    prefill, or by the recurrent kernel for prefills of a few tokens. It does
+    so only with ``head_k_dim == head_v_dim == 128``,
+    16 k-heads at V/K ratio 2, 3, 4 or 8 or 8 k-heads at ratio 3 (a bfloat16
+    state at ratios 2 and 3 only), and sequences of similar length that are
+    short for their batch, and the one-launch prefill only with an
+    ``initial_state``; long sequences and large batches keep the chunk
+    kernels. At V/K ratio 2 with 4 or 8 k-heads, or 16 with a bfloat16 state, and
+    a bfloat16 ``conv_states``, short sequences (the longest known from
+    ``query_start_loc_cpu`` or one sequence) may run the conv inside the
+    one-launch prefill instead, one launch in all, also without an
+    ``initial_state``; that matches the conv kernel followed by the one-launch
+    prefill bit for bit. The choice uses only shapes, dtypes and
+    ``query_start_loc_cpu``, so a captured XPU graph keeps it. The result matches the chunk kernels'
+    within bfloat16 tolerance; the conv state is identical.
 
     Args:
         x: Packed conv input, logical ``[dim, total_tokens]`` with channels
@@ -776,11 +802,25 @@ def chunk_gated_delta_rule_with_conv(
             trusted and not read back unless ``DEEPKLOX_GDN_VALIDATE=1``, as in
             :func:`causal_conv1d_fn`), and the chunk-padded total is taken from it
             exactly, which the in-kernel conv's size rule reads. Without it a
-            batch is sized by an upper bound (up to one chunk more per
-            sequence). Default: None.
+            batch of several sequences is sized by an upper bound (up to one
+            chunk more per sequence) and keeps the chunk kernels; a single
+            sequence routes as with it. Default: None.
         weight_tap_major: ``weight`` prepacked by
             :func:`prepack_causal_conv1d_weight`; otherwise it is transposed on
             every call.
+        launch_mode: ``"auto"`` (default) runs the placement and route above.
+            ``"two"`` needs ``conv_placement="chunk_kernels"`` and runs the
+            conv in the two chunk kernels; it raises where they would hand the
+            conv to its own kernel (the cases listed above), and first copies
+            an ``initial_state`` of another ``stride(0)`` into
+            ``output_state``. ``"single"``
+            needs ``conv_placement="chunk_kernels"`` and ``round_v=True`` and
+            runs the conv as its own kernel, then the one-launch prefill,
+            wherever that covers the problem (``head_k_dim = head_v_dim =
+            128``, a V/K ratio of 2, 3, 4 or 8, ``initial_state`` and
+            ``output_state`` with the same ``stride(0)``); it raises
+            elsewhere. An empty batch launches no GDN or conv kernel in any
+            mode.
 
     Returns:
         ``(output, output_state)``.
@@ -792,10 +832,16 @@ def chunk_gated_delta_rule_with_conv(
     """
     _check_available()
 
+    _check_launch_mode("chunk_gated_delta_rule_with_conv", launch_mode)
     if conv_placement not in _CONV_PLACEMENTS:
         raise ValueError(
             "chunk_gated_delta_rule_with_conv: conv_placement must be one of "
             f"{_CONV_PLACEMENTS}, got {conv_placement!r}"
+        )
+    if launch_mode != "auto" and conv_placement != "chunk_kernels":
+        raise ValueError(
+            f"chunk_gated_delta_rule_with_conv: launch_mode={launch_mode!r} "
+            "needs conv_placement='chunk_kernels'"
         )
     if activation not in (None, "", "silu", "swish"):
         raise ValueError(
@@ -819,34 +865,16 @@ def chunk_gated_delta_rule_with_conv(
             f"host tensor shaped like query_start_loc {tuple(query_start_loc.shape)}"
         )
     _scale = _resolve_scale(scale, head_k_dim, "chunk_gated_delta_rule_with_conv")
-    total_virtual, max_seqlen_hint = _chunk_padded_total(
-        query_start_loc_cpu, conv_placement == "chunk_kernels"
-    )
 
     output, output_state = _C.chunk_gated_delta_rule_with_conv(
         x, weight, bias, activation or "", conv_states, cache_indices,
         has_initial_state, query_start_loc, mixed_ba, A_log, dt_bias,
         initial_state, output, output_state, num_k_heads, num_v_heads,
         head_k_dim, head_v_dim, _scale, softplus_beta, softplus_threshold,
-        conv_placement == "chunk_kernels", round_v, total_virtual,
-        max_seqlen_hint, query_start_loc_cpu, weight_tap_major,
+        conv_placement == "chunk_kernels", round_v, query_start_loc_cpu,
+        weight_tap_major, launch_mode,
     )
     return output, output_state
-
-
-def _chunk_padded_total(
-    query_start_loc_cpu: Optional[torch.Tensor], need_longest: bool,
-) -> Tuple[int, int]:
-    """The exact chunk-padded total and, if ``need_longest``, the longest
-    length, from host offsets only: the in-kernel conv fallback rule reads
-    both. -1 lets the kernels bound the total and skips the longest-length
-    rule."""
-    if query_start_loc_cpu is None:
-        return -1, -1
-    lengths = query_start_loc_cpu[1:].long() - query_start_loc_cpu[:-1].long()
-    chunks = (lengths + _PREFILL_CHUNK_SIZE - 1) // _PREFILL_CHUNK_SIZE
-    longest = int(lengths.max()) if need_longest and lengths.numel() else -1
-    return int(chunks.sum()) * _PREFILL_CHUNK_SIZE, longest
 
 
 def causal_conv1d_update(
@@ -1124,6 +1152,7 @@ def chunk_gated_delta_rule(
     norm_eps: float = 1e-5,
     norm_activation: str = "silu",
     cu_seqlens_cpu: Optional[torch.Tensor] = None,
+    launch_mode: str = "auto",
 ) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
     r"""Chunked Gated Delta Rule (GDN) linear attention for prefill on XPU.
 
@@ -1193,19 +1222,20 @@ def chunk_gated_delta_rule(
             a paged pool must be scattered by the caller. Allocated internally
             if None. Default: None.
         state_checkpoints: Mid-sequence states ``[total_checkpoints,
-            num_sab_heads, value_size, head_size]``, **float32** whatever the
-            state dtype, contiguous, on ``q``'s device, written in
-            FlashInfer's layout: the state of sequence ``s`` after each
-            ``checkpoint_every_n_tokens`` of its tokens, the ``j``-th (from 0)
-            at row ``checkpoint_cu_starts[s] + j``. Only rows in ``[0,
-            total_checkpoints)`` below ``checkpoint_cu_starts[s + 1]`` are
+            num_sab_heads, value_size, head_size]``, **float32**, or bfloat16
+            when the state is bfloat16, contiguous, on ``q``'s device,
+            written in FlashInfer's layout: the state of sequence ``s`` after
+            each ``checkpoint_every_n_tokens`` of its tokens, the ``j``-th
+            (from 0) at row ``checkpoint_cu_starts[s] + j``. Only rows in
+            ``[0, total_checkpoints)`` below ``checkpoint_cu_starts[s + 1]`` are
             written; the caller normally gives sequence ``s`` ``len_s //
             checkpoint_every_n_tokens`` of them. Tokens count from the start
             of the sequence in this call, after ``initial_state``. A
-            checkpointed call, even with zero rows, skips the tiny-prefill
-            route, which stores none. The single launch stores checkpoints
-            only when ``state_checkpoints`` starts on a 64-byte boundary;
-            otherwise the two chunked launches run where it would. Must not
+            checkpointed call takes the tiny-prefill route, which stores
+            none, only when it holds fewer tokens than the interval. The
+            single launch stores checkpoints only when ``state_checkpoints``
+            starts on a 64-byte boundary; otherwise the two chunked launches
+            run where it would. Must not
             share memory with the call's other tensors. Requires
             ``checkpoint_cu_starts`` and ``checkpoint_every_n_tokens``.
             Default: None.
@@ -1265,6 +1295,19 @@ def chunk_gated_delta_rule(
             contract. A split batch rounds differently from the same batch
             run without ``cu_seqlens_cpu`` or under graph capture.
             Default: None.
+        launch_mode: Xe3p only. ``"auto"`` (default) picks the route per
+            problem: a recurrent kernel for prefills of a few tokens, the
+            single-launch kernel on a fixed set of shapes, and two chunk
+            launches otherwise. ``"single"`` always runs the single-launch
+            kernel and raises where it does not cover the problem: it needs
+            ``head_size == value_size == 128``, ``num_v_heads / num_k_heads``
+            of 2, 3, 4 or 8, and ``initial_state`` and ``output_state`` with the same
+            ``stride(0)``. ``"two"`` always runs exactly the two chunk launches
+            (no context-parallel split of a long sequence), first copying an
+            ``initial_state`` of another ``stride(0)`` into ``output_state``.
+            Both forced modes skip the ragged-batch split.
+            An empty batch launches no GDN or conv kernel in any mode.
+            Default: "auto".
 
     Returns:
         ``output``, or ``(output, output_state)`` if ``output_final_state``.
@@ -1275,6 +1318,7 @@ def chunk_gated_delta_rule(
         cu_seqlens must be nondecreasing and within the token range.
     """
     _check_available()
+    _check_launch_mode("chunk_gated_delta_rule", launch_mode)
 
     if use_fused_gdn_gating:
         if A_log is None or dt_bias is None:
@@ -1322,7 +1366,16 @@ def chunk_gated_delta_rule(
                 "chunk_gated_delta_rule: state checkpoints need head_size "
                 f"{_PREFILL_CHECKPOINT_HEAD_SIZE}, got {q.shape[-1]}"
             )
-        _check_dtype("state_checkpoints", state_checkpoints, (torch.float32,))
+        _check_dtype(
+            "state_checkpoints", state_checkpoints, (torch.float32, torch.bfloat16)
+        )
+        state = output_state if output_state is not None else initial_state
+        state_dtype = state.dtype if state is not None else torch.float32
+        if state_checkpoints.dtype == torch.bfloat16 and state_dtype != torch.bfloat16:
+            raise TypeError(
+                "chunk_gated_delta_rule: bfloat16 state_checkpoints need a "
+                f"bfloat16 state, got {state_dtype}"
+            )
         _check_dtype("checkpoint_cu_starts", checkpoint_cu_starts, (torch.int64,))
         if cu_seqlens is not None and checkpoint_cu_starts.shape != cu_seqlens.shape:
             raise ValueError(
@@ -1400,7 +1453,7 @@ def chunk_gated_delta_rule(
         use_fused_gdn_gating, A_log, dt_bias, softplus_beta, softplus_threshold,
         use_fused_gated_rmsnorm, output_gate, norm_weight,
         norm_eps, norm_activation,
-        -1, cu_seqlens_cpu,
+        cu_seqlens_cpu, launch_mode,
     )
 
     if output_final_state:
