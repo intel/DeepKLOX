@@ -177,19 +177,36 @@ struct MoeLaunchScales {
         a_block{scale_k, fp16_scales ? static_cast<int>(sizeof(cutlass::half_t))
                                      : static_cast<int>(sizeof(ElementS))} {}
 
-  // scale_a_offset: the expert's first scale-A element (a_block); its rows are padded to
-  // kScaleAlignA.
-  CUTE_DEVICE auto operands(int32_t expert, int32_t scale_a_offset, int32_t rows) const {
-    const int32_t padded_rows = deepklox::moe::ScaleABlock::rows(rows);
-    auto sA = make_tensor(
-        make_gmem_ptr(const_cast<ElementS *>(scales_a + scale_a_offset)),
-        make_layout(make_shape(padded_rows, int(scale_k), 1),
-                    make_stride(_1{}, padded_rows, static_cast<int64_t>(padded_rows) * scale_k)));
-    auto sB = make_tensor(
-        make_gmem_ptr(const_cast<ElementS *>(scales_b + static_cast<int64_t>(expert) * padded_scale_n * scale_k)),
-        make_layout(make_shape(int(scale_n), int(scale_k), 1),
-                    make_stride(_1{}, padded_scale_n, static_cast<int64_t>(padded_scale_n) * scale_k)));
-    return MoeExpertScales<decltype(sA), decltype(sB)>{sA, sB, group_n, group_k, source};
+  // fp8 block (e4m3 A) reads the logical row-major scales: A [total_m, scale_k], B
+  // [E, scale_n, scale_k]. Every other scaled kind reads the padded surfaces.
+  static constexpr bool kLogical = Mainloop::kBlockFp8 && !std::is_integral_v<ElementA>;
+
+  // scale_a_offset: the expert's first scale-A element (a_block), its rows padded to
+  // kScaleAlignA; row_offset: its first A row (the logical fp8 block layout).
+  CUTE_DEVICE auto operands(int32_t expert, int32_t scale_a_offset, int32_t rows,
+                            int64_t row_offset) const {
+    if constexpr (kLogical) {
+      auto sA = make_tensor(
+          make_gmem_ptr(const_cast<ElementS *>(scales_a + row_offset * scale_k)),
+          make_layout(make_shape(rows, int(scale_k), 1),
+                      make_stride(int64_t(scale_k), _1{}, static_cast<int64_t>(rows) * scale_k)));
+      auto sB = make_tensor(
+          make_gmem_ptr(const_cast<ElementS *>(scales_b + static_cast<int64_t>(expert) * scale_n * scale_k)),
+          make_layout(make_shape(int(scale_n), int(scale_k), 1),
+                      make_stride(int64_t(scale_k), _1{}, static_cast<int64_t>(scale_n) * scale_k)));
+      return MoeExpertScales<decltype(sA), decltype(sB)>{sA, sB, group_n, group_k, source};
+    } else {
+      const int32_t padded_rows = deepklox::moe::ScaleABlock::rows(rows);
+      auto sA = make_tensor(
+          make_gmem_ptr(const_cast<ElementS *>(scales_a + scale_a_offset)),
+          make_layout(make_shape(padded_rows, int(scale_k), 1),
+                      make_stride(_1{}, padded_rows, static_cast<int64_t>(padded_rows) * scale_k)));
+      auto sB = make_tensor(
+          make_gmem_ptr(const_cast<ElementS *>(scales_b + static_cast<int64_t>(expert) * padded_scale_n * scale_k)),
+          make_layout(make_shape(int(scale_n), int(scale_k), 1),
+                      make_stride(_1{}, padded_scale_n, static_cast<int64_t>(padded_scale_n) * scale_k)));
+      return MoeExpertScales<decltype(sA), decltype(sB)>{sA, sB, group_n, group_k, source};
+    }
   }
 };
 
@@ -200,7 +217,7 @@ struct MoeLaunchScales<MoePlainMainloop<PrefetchDistance>, ScaleMma, ElementA, E
   deepklox::moe::ScaleABlock a_block{};
   CUTE_DEVICE MoeLaunchScales(const ElementS *, const ElementS *, int32_t, int32_t, int32_t,
                               int32_t, bool) {}
-  CUTE_DEVICE MoeNoExpertScales operands(int32_t, int32_t, int32_t) const { return {}; }
+  CUTE_DEVICE MoeNoExpertScales operands(int32_t, int32_t, int32_t, int64_t) const { return {}; }
 };
 
 // fp32 tensor scales, read raw (no packed surface): ScalesA is one fp32 value for all of A,
@@ -215,7 +232,7 @@ struct MoeLaunchScales<Mainloop, ScaleMma, ElementA, float, MoeDtypeMmaKind::kTe
                               int32_t, bool)
       : scales_b(ScalesB), scale_a(*ScalesA) {}
 
-  CUTE_DEVICE MoeTensorFp32Scale operands(int32_t expert, int32_t, int32_t) const {
+  CUTE_DEVICE MoeTensorFp32Scale operands(int32_t expert, int32_t, int32_t, int64_t) const {
     return {scale_a * scales_b[expert]};
   }
 };
@@ -463,6 +480,7 @@ struct BlockFp8Mma {
   static_assert(Rows::kRows == Tile::SG_M,
                 "BlockFp8: the C fragment's M extent must be the subgroup tile's M extent.");
   static constexpr int kTilesPerGroup = GroupK / Tile::SG_K;
+  static constexpr bool kClearAtFold = Tile::SG_M <= 8;
 
   MoeExpertScales<SATensor, SBTensor> const &operands;
   Rows scale;           // A row scale x this subgroup's B scale
@@ -477,6 +495,9 @@ struct BlockFp8Mma {
       : operands(operands), scale(m_rows, m_coord), scratch(scratch),
         k_groups(size<1>(operands.sA)),
         b_scale_n(cute::max(0, cute::min(n_coord / GroupN, int(size<0>(operands.sB)) - 1))) {
+    if constexpr (kClearAtFold) {
+      clear(this->scratch);
+    }
     load_group(0);
   }
 
@@ -490,11 +511,12 @@ struct BlockFp8Mma {
     static_assert(!NoAcc, "the no-acc first K-tile is MX block-scale only");
     // A group's first DPAS is NoAcc: its accumulator source is %null, so it overwrites
     // `scratch` instead of reading it, a free clear (one register pass over the whole
-    // fragment saved per K group).
-    if (group_tiles == 0) {
-      cute::gemm(mma.without_acc(), a, b, scratch);
-    } else {
+    // fragment saved per K group). On 8-row tiles the NoAcc DPAS makes IGC copy B through
+    // a byte shuffle, so those clear `scratch` at the fold instead.
+    if (kClearAtFold || group_tiles != 0) {
       cute::gemm(mma, a, b, scratch);
+    } else {
+      cute::gemm(mma.without_acc(), a, b, scratch);
     }
     // Fold at a K-group boundary, and at the tail so a partial last group still lands.
     if (++group_tiles == kTilesPerGroup || k_tile + 1 == k_tile_count) {
@@ -508,9 +530,12 @@ struct BlockFp8Mma {
   }
 
 private:
+  // Plain pointer offsets into the expert's (row, K group) / (N group, K group) scale views.
   CUTE_DEVICE void load_group(int k_group) {
-    const float scale_b = float(operands.sB(b_scale_n, k_group, 0));
-    scale.load([&](int row) { return float(operands.sA(row, k_group, 0)) * scale_b; });
+    const auto *sa = raw_pointer_cast(operands.sA.data()) + int64_t(k_group) * stride<1>(operands.sA);
+    const auto *sb = raw_pointer_cast(operands.sB.data()) + int64_t(k_group) * stride<1>(operands.sB);
+    const float scale_b = float(sb[b_scale_n * stride<0>(operands.sB)]);
+    scale.load([&](int row) { return float(sa[row * stride<0>(operands.sA)]) * scale_b; });
   }
 
   template <class Accumulator>
@@ -520,6 +545,9 @@ private:
       for (int i2 = 0; i2 < Rows::kAccumulatorN; ++i2)
         acc(i0, i1, i2) += scratch(i0, i1, i2) * row_scale;
     });
+    if constexpr (kClearAtFold) {
+      clear(scratch);
+    }
   }
 };
 

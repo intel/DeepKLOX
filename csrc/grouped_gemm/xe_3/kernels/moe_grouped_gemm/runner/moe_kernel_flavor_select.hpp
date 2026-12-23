@@ -49,50 +49,35 @@
 
 namespace deepklox::moe {
 
-///////////////////////////////////////////////////////////////////////////////////////////////////
-// Mid-expert probing flags: --override_mid_expert_always forces mid ON everywhere
-// (effective_mid_mask); --disable_mid_expert forces it OFF and wins if both are set.
+// Probing options, set per call by moe_prepare_kernel on the calling thread before selection
+// reads them. --disable_mid_expert forces mid OFF and wins over --override_mid_expert_always,
+// which forces it ON (mid_mask). g_memory_config_override (MoeOptions::memory_config): kMemoryConfigSmall /
+// kMemoryConfigLarge, kMemoryConfigDetect = the detected value.
 inline thread_local bool g_force_mid_expert = false;
 inline thread_local bool g_disable_mid_expert = false;
-inline bool g_moe_quiet = false;  // suppress MOE_DEBUG_PRINT to once per launch, not per iter
-// Per-thread memory configuration override (MoeOptions::memory_config: kMemoryConfigSmall /
-// kMemoryConfigLarge, kMemoryConfigDetect = detect). MOE_MEMORY_CONFIG=small|large does the same
-// from the environment; this flag wins. thread_local: moe_prepare_kernel sets it on the
-// calling thread right before selection reads it, so concurrent callers on different
-// threads (e.g. different torch XPU streams) do not race.
 inline thread_local int g_memory_config_override = kMemoryConfigDetect;
-///////////////////////////////////////////////////////////////////////////////////////////////////
+inline bool g_moe_quiet = false;  // suppress MOE_DEBUG_PRINT to once per launch, not per iter
 
-// MoeRowStats and moe_row_stats (what the selection reads from the row counts): moe_api.hpp.
-
-///////////////////////////////////////////////////////////////////////////////////////////////////
-// 1. KERNEL FLAVOR: which compiled Config runs the launch. Every shape runs the greedy kernel;
-//    pick_flavor() only picks between its compiled flavors, with no efficiency ranking.
-///////////////////////////////////////////////////////////////////////////////////////////////////
-// One compiled flavor's geometry. `name` is for diagnostics only. blk_m/sml_m are the
-// LARGE/SMALL bucket M the on-device split peels normal experts between; blk_n is BLK_N.
-struct FlavorGeom {
-  int blk_m;
-  int blk_n;
-  int blk_k;
-  const char *name;
-  bool is_bigk = false;  // mxfp4 wider-K tiny-expert greedy variant (large-K)
-  int sml_m = 0;         // greedy SMALL bucket M (diagnostics only)
-  int mid_n = 256;       // mid-expert BLK_N (host picks a wider variant for some N)
-  // True when this kernel runs a uniform-M expert of M rows as a NORMAL expert (not Tiny, not Mid) at (N,K):
-  // the kernel's own classify_expert over its effective mid mask. nullptr = always Normal.
-  bool (*runs_normal_expert)(int M, int N, int K, int E, MoeDevice const &device) = nullptr;
-  bool is_small_k = false;  // small-K flavor (SmallKConfig): picked by want_small_k
-};
-
-// Small-K flavor (SmallKConfig, moe_kernel_instantiate.hpp): runs for K below kSmallKMaxK when its
-// experts run as Normal (`runs_normal`: the flavor's own kind for the uniform M) or under dynamic M.
-// Uniform Tiny experts stay on the family.
+// Named limits: kDecodeMaxRows (moe_api.hpp, the most rows an expert or a launch holds in
+// decode), the small-K flavor's K bound, the family's BLK_N, and the tile side of the host's
+// tile-count estimates.
 inline constexpr int kSmallKMaxK = 1024;
-inline bool want_small_k(int K, bool dynamic_m, bool runs_normal) {
-  return K < kSmallKMaxK && (dynamic_m || runs_normal);
+inline constexpr int kFamilyBlkN = 512;
+inline constexpr int kEstTile = MoeRowStats::kTileRows;
+
+// groups * ceil(M / tile_m) * ceil(N / tile_n).
+inline int64_t tile_count(int64_t groups, int64_t M, int N, int tile_m, int tile_n) {
+  return groups * cute::ceil_div(M, int64_t(tile_m)) * cute::ceil_div(int64_t(N), int64_t(tile_n));
 }
 
+// Whether a plan of `words` int32 fits in half the device's local memory.
+inline bool plan_fits(int64_t words, MoeDevice const &device) {
+  return words * int64_t(sizeof(int32_t)) <= device.local_mem_bytes / 2;
+}
+
+///////////////////////////////////////////////////////////////////////////////////////////////////
+// DEVICE FACTS: the memory configuration and device class the tuning is keyed by.
+///////////////////////////////////////////////////////////////////////////////////////////////////
 // The memory configuration of a CRI device: from the driver's memory channel count when it
 // reports one, else the device memory size against the midpoint of the two classes' nominal
 // sizes (the driver reports a little under nominal, so rounding the size down misclassifies).
@@ -133,30 +118,150 @@ inline constexpr bool variant1_tuning(MemoryConfig memory_config, DeviceClass de
   return device_class == DeviceClass::kVariant1 && memory_config == MemoryConfig::kLarge;
 }
 
-// MOE_MEMORY_CONFIG=small|large as a MoeOptions::memory_config value; unset or any other value
-// is kMemoryConfigDetect.
-inline int memory_config_from_env() {
-  const char *v = std::getenv("MOE_MEMORY_CONFIG");
-  if (v && std::strcmp(v, "small") == 0) return kMemoryConfigSmall;
-  if (v && std::strcmp(v, "large") == 0) return kMemoryConfigLarge;
-  return kMemoryConfigDetect;
+// g_memory_config_override if set, else `detected` (moe_pre_setup's MoeSetup::device::memory_config).
+inline MemoryConfig resolve_memory_config(MemoryConfig detected) {
+  if (g_memory_config_override == kMemoryConfigSmall) return MemoryConfig::kSmall;
+  if (g_memory_config_override == kMemoryConfigLarge) return MemoryConfig::kLarge;
+  return detected;
 }
 
-// g_memory_config_override or MOE_MEMORY_CONFIG wins over `detected` if set, else `detected` (the
-// device's MemoryConfig from moe_pre_setup, MoeSetup::device::memory_config). Checked fresh on
-// every call since the override can change from one moe_prepare_kernel call to the next.
-inline MemoryConfig resolve_memory_config(MemoryConfig detected) {
-  static const int env_config = memory_config_from_env();
-  const int config = g_memory_config_override != kMemoryConfigDetect ? g_memory_config_override : env_config;
-  if (config == kMemoryConfigSmall) return MemoryConfig::kSmall;
-  if (config == kMemoryConfigLarge) return MemoryConfig::kLarge;
-  return detected;
+// Whether the mid-mask MLP decides the mask: the default device class in the large memory configuration.
+inline constexpr bool mid_mlp_decides(MemoryConfig memory_config, DeviceClass device_class) {
+  return device_class == DeviceClass::kDefault && memory_config == MemoryConfig::kLarge;
+}
+
+///////////////////////////////////////////////////////////////////////////////////////////////////
+// 1. FLAVOR RULES: the conditions under which a flavor takes the problem (pick_flavor, below).
+///////////////////////////////////////////////////////////////////////////////////////////////////
+// One compiled flavor's geometry. `name` is for diagnostics only. blk_m/sml_m are the
+// LARGE/SMALL bucket M the on-device split peels normal experts between; blk_n is BLK_N.
+struct FlavorGeom {
+  int blk_m;
+  int blk_n;
+  int blk_k;
+  const char *name;
+  bool is_bigk = false;  // mxfp4 wider-K tiny-expert greedy variant (large-K)
+  int sml_m = 0;         // greedy SMALL bucket M (diagnostics only)
+  int mid_n = 256;       // mid-expert BLK_N (host picks a wider variant for some N)
+  // True when this kernel runs a uniform-M expert of M rows as a NORMAL expert (not Tiny, not Mid) at (N,K):
+  // the kernel's own classify_expert over its effective mid mask. nullptr = always Normal.
+  bool (*runs_normal_expert)(int M, int N, int K, int E, MoeDevice const &device) = nullptr;
+  bool is_small_k = false;  // small-K flavor (SmallKConfig): picked by want_small_k
+  bool is_half = false;     // half-width flavor (HalfWidthConfig): picked by want_half_width
+  bool is_whole_n = false;  // whole-N flavor (WholeNConfig): picked by want_whole_n
+};
+
+// Small-K flavor (SmallKConfig, moe_kernel_instantiate.hpp) of large tile blk_m x blk_k, for K below
+// kSmallKMaxK. A uniform M runs it when its experts run as Normal (`runs_normal`); uniform Tiny
+// experts stay on the family. Dynamic M runs it when K is one small-K block (blk_k / 4 < K <= blk_k),
+// or a whole number of blocks with at most blk_m rows per expert on average (`total_rows`, the
+// rows of A, or kPlanUnknownRows), or N is not a multiple of the family's kFamilyBlkN.
+inline bool want_small_k(int N, int K, int blk_m, int blk_k, int E, bool dynamic_m, bool runs_normal, int total_rows) {
+  if (K >= kSmallKMaxK) {
+    return false;
+  }
+  if (!dynamic_m) {
+    return runs_normal;
+  }
+  return N % kFamilyBlkN != 0 || (4 * K > blk_k && K <= blk_k) ||
+         (K % blk_k == 0 && total_rows != kPlanUnknownRows && int64_t(total_rows) <= int64_t(E) * blk_m);
+}
+
+// Half-width flavor (HalfWidthConfig): K up to max_k with at least min_rows rows an expert on
+// average, three (K, rows) steps; the long step only for N in (192, 1536) off SKU1, and its K
+// bound is padded_max_k when N is not a multiple of 512. mxfp8 at K <= 384 runs it at
+// every row count.
+struct HalfWidthRule {
+  int max_k, min_rows, mid_max_k, mid_min_rows, long_max_k, long_padded_max_k, long_min_rows;
+};
+inline constexpr HalfWidthRule kHalfWidthBf16{512, 24, 1024, 48, 2048, 4096, 256};
+inline constexpr HalfWidthRule kHalfWidthMxfp8{512, 16, 1024, 48, 4096, 4096, 256};
+inline constexpr HalfWidthRule kHalfWidthFp8Tensor{512, 1, 768, 48, 0, 0, 256};
+inline constexpr int kHalfWidthMxfp8ShortMaxK = 384;
+// mxfp4 runs it at K <= kHalfWidthMxfp4ShortMaxK, and at K <= kHalfWidthMxfp4PrefillMaxK with at
+// least kHalfWidthMxfp4PrefillMinRows rows an expert on average; not at N >= kHalfWidthMxfp4WideN
+// with K a multiple of the small-K flavor's BLK_K (256) and kHalfWidthMxfp4WideMinRows+ rows an expert.
+inline constexpr int kHalfWidthMxfp4ShortMaxK = 512;
+inline constexpr int kHalfWidthMxfp4PrefillMaxK = 1024;
+inline constexpr int kHalfWidthMxfp4PrefillMinRows = 128;
+inline constexpr int kHalfWidthMxfp4WideN = 4096;
+inline constexpr int kHalfWidthMxfp4WideMinRows = 64;
+// K > 1024: from kHalfWidthMxfp4LongKMinRows rows an expert.
+inline constexpr int kHalfWidthMxfp4LongKMinRows = 32;
+// Uniform M at K > 1024: none at kHalfWidthMxfp4LongKMaxExperts+ experts with N >=
+// kHalfWidthMxfp4LongKWideN.
+inline constexpr int kHalfWidthMxfp4LongKMaxExperts = 192;
+inline constexpr int kHalfWidthMxfp4LongKWideN = 1024;
+// Uniform M, bf16, mxfp8, fp8 tensor: none at K <= max_k with kHalfWidthShortKMaxRows+ rows an expert.
+inline constexpr int kHalfWidthShortKMaxRows = 128;
+// SKU1: none at kHalfWidthSku1MaxExperts+ experts with kHalfWidthSku1MaxRows+ rows an expert.
+inline constexpr int kHalfWidthSku1MaxExperts = 24;
+inline constexpr int kHalfWidthSku1MaxRows = 64;
+// mxfp4 half-width launches at K > 1024 run the 128-wide flavor at N not a multiple of 256 or
+// under kHalfWidthNarrowMaxRows rows an expert on average.
+inline constexpr int kHalfWidthNarrowBlkN = 128;
+inline constexpr int kHalfWidthNarrowMaxRows = 192;
+inline bool want_half_width_128(std::string_view dtype, int E, int N, int K, int64_t total_rows) {
+  return dtype == "mxfp4_moe" && K > kSmallKMaxK &&
+         (N % 256 != 0 || total_rows < int64_t(E) * kHalfWidthNarrowMaxRows);
+}
+
+inline bool want_half_width(std::string_view dtype, int E, int N, int K, int64_t total_rows, bool sku1,
+                            bool dynamic_m) {
+  if (dtype == "mxfp4_moe") {
+    if (N >= kHalfWidthMxfp4WideN && K % 256 == 0 && total_rows >= int64_t(E) * kHalfWidthMxfp4WideMinRows) {
+      return false;
+    }
+    if (!dynamic_m && K > kSmallKMaxK && E >= kHalfWidthMxfp4LongKMaxExperts && N >= kHalfWidthMxfp4LongKWideN) {
+      return false;
+    }
+    const int min_rows = K > kSmallKMaxK ? kHalfWidthMxfp4LongKMinRows : kHalfWidthMxfp4PrefillMinRows;
+    return E > 0 && (K <= kHalfWidthMxfp4ShortMaxK || total_rows >= int64_t(E) * min_rows);
+  }
+  const HalfWidthRule *rule = dtype == "bf16_moe"         ? &kHalfWidthBf16
+                              : dtype == "mxfp8_e4m3_moe" ? &kHalfWidthMxfp8
+                              : dtype == "fp8_tensor_moe" ? &kHalfWidthFp8Tensor
+                                                          : nullptr;
+  if (rule == nullptr || E <= 0) {
+    return false;
+  }
+  if (sku1 && E >= kHalfWidthSku1MaxExperts && total_rows >= int64_t(E) * kHalfWidthSku1MaxRows) {
+    return false;
+  }
+  if (!dynamic_m && K <= rule->max_k && total_rows >= int64_t(E) * kHalfWidthShortKMaxRows) {
+    return false;
+  }
+  const bool mxfp8 = rule == &kHalfWidthMxfp8;
+  if (mxfp8 && K <= kHalfWidthMxfp8ShortMaxK) {
+    return true;
+  }
+  if (K <= rule->max_k && total_rows >= int64_t(E) * rule->min_rows) {
+    return true;
+  }
+  if (K <= rule->mid_max_k && total_rows >= int64_t(E) * rule->mid_min_rows) {
+    return true;
+  }
+  if (!sku1 && N >= 1536) {
+    return false;
+  }
+  if (mxfp8 && sku1 && K >= 4096 && E <= 32) {
+    return false;
+  }
+  const int max_k = N % 512 ? rule->long_padded_max_k : rule->long_max_k;
+  return K <= max_k && N > 192 && total_rows >= int64_t(E) * rule->long_min_rows;
+}
+
+// Whole-N flavor (WholeNConfig): N in (320, 384], at most 160 experts, off SKU1, at least
+// 128 rows an expert on average (bf16: 256).
+inline bool want_whole_n(std::string_view dtype, int E, int N, int64_t total_rows, bool sku1) {
+  const int min_rows = dtype == "bf16_moe" ? 256 : (dtype == "mxfp8_e4m3_moe" || dtype == "fp8_tensor_moe") ? 128 : 0;
+  return min_rows > 0 && !sku1 && N > 320 && N <= 384 && E > 0 && E <= 160 &&
+         total_rows >= int64_t(E) * min_rows;
 }
 
 // NARROW-N flavors: separate compiled kernels whose every bucket is one BLK_N below the family's
 // 512, with no Mid kind. A narrow width runs only when it pads strictly less than 512; between
 // narrow widths a tie goes to the narrower one. Enabled only for N < kNarrowNMax and N == kNarrowNWide.
-inline constexpr int kFamilyBlkN = 512;   // the default family's BLK_N
 inline constexpr int kNarrowNMax = 1024;
 inline constexpr int kNarrowNWide = 1280;
 
@@ -206,229 +311,43 @@ static_assert(pick_narrow_n(1280, kW1, 1) == 256);
 static_assert(pick_narrow_n(1536, kW3, 3) == 0);
 }  // namespace detail
 
-// Index of the first flavor whose geometry satisfies `match`, or -1. `kernels` is
-// the registry's flavor list (read by reference, no copy) and `geom_of` projects a
-// flavor to its FlavorGeom. The scan is a handful of flavors, once per launch.
-template <class Entry, class GeomOf, class Match>
-inline int find_flavor(std::vector<Entry> const &kernels, GeomOf geom_of, Match match) {
-  for (size_t i = 0; i < kernels.size(); ++i)
-    if (match(geom_of(kernels[i]))) {
-      return int(i);
-    }
-  return -1;
+// Underfilled launch (bf16, mxfp8, fp8 tensor; N <= kNarrowUnderfilledMaxN, K >= kSmallKMaxK, over
+// kNarrowUnderfilledMinRows rows, fewer 256-row x 512-wide tiles than min(sm_count,
+// kNarrowUnderfilledMaxTiles)): the 256-wide narrow flavor even where it pads as much as 512.
+inline constexpr int kNarrowUnderfilledMaxN = 768;
+inline constexpr int kNarrowUnderfilledMaxTiles = 32;
+inline constexpr int64_t kNarrowUnderfilledMinRows = 128;
+inline constexpr int kNarrowUnderfilledN = 256;
+inline bool narrow_underfilled(std::string_view dtype, int N, int K, int64_t total_rows, int sm_count) {
+  return (dtype == "bf16_moe" || dtype == "mxfp8_e4m3_moe" || dtype == "fp8_tensor_moe") && N > 0 &&
+         N <= kNarrowUnderfilledMaxN && K >= kSmallKMaxK && total_rows != kPlanUnknownRows &&
+         total_rows > kNarrowUnderfilledMinRows &&
+         tile_count(1, total_rows, N, kEstTile, kFamilyBlkN) < std::min(sm_count, kNarrowUnderfilledMaxTiles);
 }
 
 // mxfp4 tiny-expert tile: BigK (N512 K256) or the base N256 K128, from the grid alone (no M).
 // Counted in N256 tiles (E * ceil(N/256)), BigK wins only while the grid's work is small,
 // tiles * K <= 2^18 (it halves the K-loop trips) and the tile count is enough to fill the card.
-// The small memory configuration additionally requires a short K loop (K <= kBigKNoPrefetchMaxK).
+// The small memory configuration additionally requires a short K loop (K <= kBigKMaxKSmallMemory).
 inline constexpr int64_t kBigKMinTiles = 48;
 inline constexpr int64_t kBigKMaxTilesTimesK = int64_t(1) << 18;
 inline constexpr int64_t kBigKMinTilesSmallMemory = 64;
 inline constexpr int kBigKMaxKSmallMemory = 768;
 inline bool want_mxfp4_bigk(int E, int N, int K, MemoryConfig memory_config = MemoryConfig::kLarge) {
-  const int64_t tiles = int64_t(E) * ((N + 255) / 256);
+  const int64_t tiles = tile_count(E, 1, N, 1, kEstTile);
   if (memory_config == MemoryConfig::kSmall) {
     return tiles >= kBigKMinTilesSmallMemory && tiles * K <= kBigKMaxTilesTimesK && K <= kBigKMaxKSmallMemory;
   }
   return tiles >= kBigKMinTiles && tiles * K <= kBigKMaxTilesTimesK;
 }
 
-// Pick the compiled flavor to run for this problem, as an index into `kernels`.
-// `geom_of(flavor) -> FlavorGeom const&` projects each flavor to its geometry.
-//
-// The small-K and narrow-N flavors depend on whether the uniform M runs as a Normal
-// expert; the family's variants on the mxfp4 BigK and mid-expert BLK_N choices. Falls
-// back to a nearby variant if the ideal one wasn't compiled in.
-template <class Entry, class GeomOf>
-inline int pick_flavor(std::vector<Entry> const &kernels, GeomOf geom_of,
-                       std::string_view dtype, int E, int N, int K, MoeRowStats const &rows,
-                       MoeDevice const &device) {
-  const MemoryConfig memory_config = device.memory_config;
-  const int M = rows.uniform_m;
-  const bool dynamic_m = rows.is_dynamic_m;
-  if (kernels.empty()) {
-    // No kernels registered for this dtype -- returning 0 indexes an empty list,
-    // so the caller must not dereference it. Should never happen (select_flavor
-    // already rejects empty registries), but flag it if it does.
-    std::cerr << "[MoE tile-select] ERROR: no compiled kernels for dtype='" << dtype
-              << "' (N=" << N << " K=" << K << ") -- cannot select a tile.\n";
-    return 0;
-  }
-
-  // The greedy kernel handles uniform + dynamic M and decides N per expert
-  // internally. The host picks between greedy variants by two discriminators:
-  //   * mxfp4 BigK (N512 K256 tiny tiles instead of N256 K128) on a small-work grid.
-  //   * mid-expert BLK_N: a wider mid variant for N that divide it evenly,
-  //     else the standard variant.
-  // Small-K flavor first, before narrow-N.
-  const int small_k = find_flavor(kernels, geom_of, [](FlavorGeom const &k) { return k.is_small_k; });
-  if (small_k >= 0) {
-    FlavorGeom const &geom = geom_of(kernels[small_k]);
-    if (want_small_k(K, dynamic_m, geom.runs_normal_expert(M, N, K, E, device))) {
-      #ifdef MOE_DEBUG_PRINT
-      if (!g_moe_quiet) {
-        std::cerr << "[MoE tile-select] dtype='" << dtype << "' M=" << M << " N=" << N << " K=" << K
-                  << " -> GREEDY small-K flavor BLK_K=" << geom.blk_k << " (no Mid)\n";
-      }
-      #endif
-      return small_k;
-    }
-  }
-  // Narrow-N flavor next: N in the narrow window where a narrower-BLK_N kernel pads less than 512.
-  int widths[8];
-  int count = 0;
-  for (size_t i = 0; i < kernels.size(); ++i) {
-    const int w = geom_of(kernels[i]).blk_n;
-    if (!geom_of(kernels[i]).is_small_k && w != kFamilyBlkN && count < 8 && std::find(widths, widths + count, w) == widths + count) {
-      widths[count++] = w;
-    }
-  }
-  // The narrow flavors only replace the family's 512-wide Normal tile: the family's Tiny and Mid
-  // kinds already run 256 wide, so a uniform M running as Tiny or Mid gains nothing from narrow-N.
-  // Dynamic M keeps the narrow flavor since its experts span every kind.
-  const int family = find_flavor(kernels, geom_of, [](FlavorGeom const &k) { return k.blk_n == kFamilyBlkN; });
-  const decltype(FlavorGeom::runs_normal_expert) family_normal = family >= 0 ? geom_of(kernels[family]).runs_normal_expert : nullptr;
-  const bool family_runs_normal = dynamic_m || !family_normal || family_normal(M, N, K, E, device);
-  const int want_narrow = family_runs_normal ? pick_narrow_n(N, widths, count) : 0;
-  if (want_narrow) {
-    const int idx = find_flavor(kernels, geom_of, [&](FlavorGeom const &k) { return !k.is_small_k && k.blk_n == want_narrow; });
-    if (idx >= 0) {
-      #ifdef MOE_DEBUG_PRINT
-      if (!g_moe_quiet) {
-        std::cerr << "[MoE tile-select] dtype='" << dtype << "' M=" << M << " N=" << N << " K=" << K
-                  << " -> GREEDY narrow-N flavor BLK_N=" << want_narrow << " (no Mid)\n";
-      }
-      #endif
-      return idx;
-    }
-  }
-  const bool want_bigk = (dtype == "mxfp4_moe") && want_mxfp4_bigk(E, N, K, memory_config);
-  // Mid-expert BLK_N (mid_tile_n). If the 384 variant isn't compiled in this binary, the
-  // match below falls back to bigk-only.
-  const int  want_mid_n = mid_tile_n(N);
-  int chosen = find_flavor(kernels, geom_of, [&](FlavorGeom const &k) {
-    return k.blk_n == kFamilyBlkN && k.is_bigk == want_bigk && k.mid_n == want_mid_n;
-  });
-  if (chosen < 0) {   // ideal mid-N variant not compiled: match on bigk only
-    chosen = find_flavor(kernels, geom_of, [&](FlavorGeom const &k) {
-      return k.blk_n == kFamilyBlkN && k.is_bigk == want_bigk;
-    });
-  }
-  // Neither the ideal variant nor its BigK-ness is compiled in (e.g. only the BigK
-  // tiles of a dtype). Run kernels[0] rather than fail the launch; say so in debug builds.
-  if (chosen < 0) {
-    #ifdef MOE_DEBUG_PRINT
-    std::cerr << "[MoE tile-select] WARNING: no kernel matched dtype='" << dtype
-              << "' M=" << M << " N=" << N << " K=" << K
-              << " dynamic_m=" << (dynamic_m ? 1 : 0) << " ("
-              << kernels.size() << " registered) -- falling back to kernels[0].\n";
-    #endif
-    chosen = 0;
-  }
-
-  #ifdef MOE_DEBUG_PRINT
-  if (!g_moe_quiet) {
-  FlavorGeom const &g = geom_of(kernels[chosen]);
-  std::cerr << "[MoE tile-select] dtype='" << dtype << "' M=" << M
-            << " N=" << N << " K=" << K << " dynamic_m=" << (dynamic_m ? 1 : 0)
-            << " -> ";
-  // Greedy classifies each expert (tiny/mid/normal) on device. The host fixes the
-  // variant: BigK-ness and the mid-expert BLK_N. tiny/normal tile at family width.
-  std::cerr << "GREEDY (" << (dynamic_m ? "dynamic-M" : "uniform-M")
-            << ", per-expert kind chosen in kernel; mid_n=" << g.mid_n
-            << (g.is_bigk ? ", BigK" : "") << ")\n";
-  }
-  #endif
-  return chosen;
-}
-
 ///////////////////////////////////////////////////////////////////////////////////////////////////
-// 2. KERNEL: which of the flavor's compiled kernels runs the launch, and its launch-time
-//    choices. The rules first, then select_kernel, which applies them.
+// 2. MID MASK: which uniform M/e run the Mid expert kind.
 ///////////////////////////////////////////////////////////////////////////////////////////////////
-
-// The mid-expert mask: which M/e run the Mid expert kind. In the large memory configuration
-// on the default device class the mid-mask MLP decides (moe_kernel_flavor_select_mid_mlp.hpp); elsewhere the
+// The mid-expert mask: which M/e run the Mid expert kind. In the large memory configuration off SKU1 the
+// mid-mask MLP decides (moe_kernel_flavor_select_mid_mlp.hpp); elsewhere the
 // layers below: the fitted formula, the (N,K) override tables, the generic sweep
-// table (moe_kernel_flavor_select_mid_tables.hpp) and device variant 1's own fit.
-struct MidMaskDefault {
-  ScaleKind scale_kind;
-  int elem_bits;
-  int weight_bits;
-  int min_k;           // K gate: below it mid's per-tile overhead does not amortize, mid OFF
-  deepklox::moe::kernel::MidMask mask;
-};
-// One bit of deepklox::moe::kernel::MidMask covers an 8-row M bucket starting at M=129 (kMidMaskFirstM,
-// kMidMaskRowsPerBit, greedy_tile_rules.hpp): bit b is set for M in [129 + 8*b, 129 + 8*(b+1)).
-// The masks below come from the mid-tiling tuning sweep; each row's trailing `// [a,b)`
-// comment is the M range the row's bits set.
-// The dtypes without a formula (kMidFormulas).
-inline constexpr MidMaskDefault kMidMaskDefaults[] = {
-    {ScaleKind::BlockFp8, 8, 8, 2048, {0x0000000000ffffff, 0}}, // [129,321), the pre-sweep window
-};
-struct MidMaskOverride {
-  ScaleKind scale_kind;
-  int elem_bits;
-  int N;
-  int K;
-  deepklox::moe::kernel::MidMask mask;   // the comment after each row says which M/e it covers
-};
-// One table per memory configuration: the masks do not carry over between the two.
-// Per (N,K) a window [min,max) is stored as a mask, one bit per 8 M/e, each bit taking the
-// window's answer at its last row.
-inline constexpr MidMaskOverride kMidMaskOverridesLargeMemory[] = {
-    // bf16
-    {ScaleKind::Plain, 16, 1536, 1536, {0xffffffffffffffff, 0x7fff}},   // [129,761)
-    {ScaleKind::Plain, 16, 1536, 4096, {0xffffffffffffffff, 0x7fff}},   // [129,761)
-    {ScaleKind::Plain, 16, 2048, 4096, {0xff807fffffffffff, 0x001f}},   // [129,681) minus [505,569)
-    {ScaleKind::Plain, 16, 2560, 3584, {0xffffffffffffffff, 0x001f}},   // [129,681)
-    {ScaleKind::Plain, 16, 3072, 1536, {0xff8000007fffffff, 0x7fff}},   // [129,761) minus [377,569)
-    {ScaleKind::Plain, 16, 3072, 4096, {0xffffff807fffffff, 0x7fff}},   // [129,761) minus [377,441)
-    {ScaleKind::Plain, 16, 3584, 1280, {0xffffffffffffffff, 0x007f}},   // [129,697)
-    {ScaleKind::Plain, 16, 4096, 1536, {0x7ffffffe7fffffff, 0x0000}},   // [129,633) minus [377,393)
-    {ScaleKind::Plain, 16, 4096, 2048, {0x7f807fffffffffff, 0x0000}},   // [129,633) minus [505,569)
-    {ScaleKind::Plain, 16, 4096, 4096, {0xff807fffffffffff, 0x001f}},   // [129,681) minus [505,569)
-    // fp8_tensor
-    {ScaleKind::Tensor, 8, 1536, 1536, {0x7fffffffffffffff, 0x7f80}},   // [129,761) minus [633,697)
-    {ScaleKind::Tensor, 8, 1536, 4096, {0xffffffffffffffff, 0x001f}},   // [129,681)
-    {ScaleKind::Tensor, 8, 2048, 4096, {0x7f807fffffffffff, 0x0000}},   // [129,633) minus [505,569)
-    {ScaleKind::Tensor, 8, 2560, 1536, {0xffffffffffffffff, 0x7fff}},   // [129,761)
-    {ScaleKind::Tensor, 8, 2560, 3584, {0xffffffffffffffff, 0x001f}},   // [129,681)
-    {ScaleKind::Tensor, 8, 2560, 4096, {0xffffffffff807fff, 0x001f}},   // [129,681) minus [249,313)
-    {ScaleKind::Tensor, 8, 3072, 1536, {0xff8000007fffffff, 0x7fff}},   // [129,761) minus [377,569)
-    {ScaleKind::Tensor, 8, 3072, 4096, {0xff8000007fffffff, 0x7fff}},   // [129,761) minus [377,569)
-    {ScaleKind::Tensor, 8, 3584, 1280, {0x7fffff9fffffffff, 0x0000}},   // [129,633) minus [425,441)
-    {ScaleKind::Tensor, 8, 4096, 1536, {0x7f8000007fffffff, 0x0000}},   // [129,633) minus [377,569)
-    {ScaleKind::Tensor, 8, 4096, 2048, {0x7fffffff7fffffff, 0x0000}},   // [129,633) minus [377,385)
-    {ScaleKind::Tensor, 8, 4096, 4096, {0x7f807fffffffffff, 0x0000}},   // [129,633) minus [505,569)
-};
-inline constexpr MidMaskOverride kMidMaskOverridesSmallMemory[] = {
-    // bf16
-    {ScaleKind::Plain, 16, 1536, 1536, {0x7fffffffffffffff, 0x7fc0}},   // [129,761) minus [633,689)
-    {ScaleKind::Plain, 16, 1536, 4096, {0xffffffff807fffff, 0x001f}},   // [129,681) minus [313,377)
-    {ScaleKind::Plain, 16, 2048, 4096, {0xffffffff7fffffff, 0x001f}},   // [129,681) minus [377,385)
-    {ScaleKind::Plain, 16, 2560, 3584, {0xffffffffffffffff, 0x7fff}},   // [129,761)
-    {ScaleKind::Plain, 16, 3072, 1536, {0xffff8000ffffffff, 0x7fff}},   // [129,761) minus [385,505)
-    {ScaleKind::Plain, 16, 3072, 4096, {0xffff8000ffffffff, 0x001f}},   // [129,681) minus [385,505)
-    {ScaleKind::Plain, 16, 3584, 1280, {0xffffffffffffffff, 0x001f}},   // [129,681)
-    {ScaleKind::Plain, 16, 4096, 1536, {0x7f807fffffffffff, 0x0000}},   // [129,633) minus [505,569)
-    {ScaleKind::Plain, 16, 4096, 2048, {0x7f807fffffffffff, 0x0000}},   // [129,633) minus [505,569)
-    {ScaleKind::Plain, 16, 4096, 4096, {0xff807fffffffffff, 0x001f}},   // [129,681) minus [505,569)
-    // fp8_tensor
-    {ScaleKind::Tensor, 8, 1536, 1536, {0x7fffffffffffffff, 0x7fc0}},   // [129,761) minus [633,689)
-    {ScaleKind::Tensor, 8, 1536, 4096, {0xffffffffffffffff, 0x001f}},   // [129,681)
-    {ScaleKind::Tensor, 8, 2048, 4096, {0x7fffffffffffffff, 0x0000}},   // [129,633)
-    {ScaleKind::Tensor, 8, 2560, 1536, {0x7fffffffffffffff, 0x7fc0}},   // [129,761) minus [633,689)
-    {ScaleKind::Tensor, 8, 2560, 3584, {0xffffffffffffffff, 0x001f}},   // [129,681)
-    {ScaleKind::Tensor, 8, 2560, 4096, {0xffffffffffffffff, 0x001f}},   // [129,681)
-    {ScaleKind::Tensor, 8, 3072, 1536, {0xffffffff807fffff, 0x7fff}},   // [129,761) minus [313,377)
-    {ScaleKind::Tensor, 8, 3072, 4096, {0xffff8000ffffffff, 0x7fff}},   // [129,761) minus [385,505)
-    {ScaleKind::Tensor, 8, 3584, 1280, {0x7fffffff807fffff, 0x0000}},   // [129,633) minus [313,377)
-    {ScaleKind::Tensor, 8, 4096, 1536, {0x7f8000007fffffff, 0x0000}},   // [129,633) minus [377,569)
-    {ScaleKind::Tensor, 8, 4096, 2048, {0x7f807fffffffffff, 0x0000}},   // [129,633) minus [505,569)
-    {ScaleKind::Tensor, 8, 4096, 4096, {0x7f807fffffffffff, 0x0000}},   // [129,633) minus [505,569)
-};
+// table and SKU1's own fit (moe_kernel_flavor_select_mid_tables.hpp).
 
 // The formula's terms at N with v = {log2 E, log2 N, log2 K}, in the order of the fitted coefficients.
 inline void mid_formula_terms(float (&term)[kMidFormulaTerms], int N, float const (&v)[3]) {
@@ -628,11 +547,6 @@ inline deepklox::moe::kernel::MidMask layered_mid_mask_for(int N, int K, int E, 
   }
 }
 
-// Whether the mid-mask MLP decides the mask: the default device class in the large memory configuration.
-inline constexpr bool mid_mlp_decides(MemoryConfig memory_config, DeviceClass device_class) {
-  return device_class == DeviceClass::kDefault && memory_config == MemoryConfig::kLarge;
-}
-
 // MidMlpConfigView::tiles for Config: its kernel's own NORMAL and MID tiles of one expert at M
 // rows in an E-expert launch at N, K (GreedyGrid::m_plan + tiles_from_plan, so the equal split and
 // the equal mid tail are the kernel's own).
@@ -671,79 +585,324 @@ inline MidMlpConfigView mid_mlp_view() {
                           static_cast<int>(get<1>(typename Config::MidLargeBucketTile{})), &mid_mlp_tiles<Config>};
 }
 
-// The mid mask for this Config at N, K and E experts on device: the MLP's mask (mid OFF for a
-// dtype it does not cover) where mid_mlp_decides, else layered_mid_mask_for.
-template <class Config>
-inline deepklox::moe::kernel::MidMask mid_mask_for(int N, int K, int E, MoeDevice const &device) {
-  if constexpr (Config::no_mid) {
-    return deepklox::moe::kernel::MidMask{};   // narrow-N flavor: no Mid kind
-  } else {
-    if (!mid_mlp_decides(device.memory_config, device.device_class)) {
-      return layered_mid_mask_for<Config>(N, K, E, device.memory_config, device.device_class);
-    }
-    deepklox::moe::kernel::MidMask mask{};
-    mid_mask_from_mlp(mask, MemoryConfig::kLarge, Config::scale_kind, cute::sizeof_bits_v<typename Config::Element>,
-                      cute::sizeof_bits_v<WeightFor<Config>>, mid_mlp_view<Config>(), device.sm_count, N, K, E);
-    return mask;
-  }
-}
-
 // --override_mid_expert_always: mid at every M/e in (128, 760], the width the mid sweeps probe.
 inline constexpr deepklox::moe::kernel::MidMask kMidMaskForced{0xffffffffffffffff, 0x7fff};
 
-// The mid mask a launch runs with: --disable_mid_expert forces mid OFF (baseline);
-// --override_mid_expert_always forces kMidMaskForced. --disable wins over
-// --override; else mid_mask_for.
+// Dynamic-M launches in the large memory configuration off SKU1, K > kSmallKMaxK: an (N,K) override row, else the dtype's
+// row from K >= min_k; no row (lower K, another dtype): the MLP. Same bit layout as
+// kMidMaskOverridesLargeMemory.
+inline constexpr MidMaskDefault kDynamicMidMasksLargeMemory[] = {
+    {ScaleKind::Plain, 16, 16, 0, {0xffffffffffffffff, 0x7fff}},      // [129,761)
+    {ScaleKind::Tensor, 8, 8, 1024, {0x7fffffffffffffff, 0}},         // [129,633)
+    {ScaleKind::Block, 4, 4, 1280, {0xffffffffffffffff, 0x7fff}},     // [129,761)
+};
+inline constexpr MidMaskOverride kDynamicMidMaskOverridesLargeMemory[] = {
+    {ScaleKind::Plain, 16, 1536, 1536, {0x007fffffffffffff, 0}},      // [129,569)
+    {ScaleKind::Tensor, 8, 1536, 1536, {0x007fffffffffffff, 0}},      // [129,569)
+    {ScaleKind::Block, 4, 1536, 1536, {0x007fffffffffffff, 0}},       // [129,569)
+};
+
 template <class Config>
-inline deepklox::moe::kernel::MidMask effective_mid_mask(int N, int K, int E, MoeDevice const &device) {
-  return (Config::no_mid || g_disable_mid_expert) ? deepklox::moe::kernel::MidMask{}
-         : g_force_mid_expert ? kMidMaskForced
-                              : mid_mask_for<Config>(N, K, E, device);
+inline std::optional<deepklox::moe::kernel::MidMask> dynamic_table_mask(int N, int K, MoeDevice const &device) {
+  constexpr ScaleKind sk = Config::scale_kind;
+  constexpr int bits = cute::sizeof_bits_v<typename Config::Element>;
+  constexpr int weight_bits = cute::sizeof_bits_v<WeightFor<Config>>;
+  if (std::is_integral_v<typename Config::Element> || K <= kSmallKMaxK ||
+      !mid_mlp_decides(device.memory_config, device.device_class)) {
+    return std::nullopt;
+  }
+  for (MidMaskOverride const &o : kDynamicMidMaskOverridesLargeMemory)
+    if (o.scale_kind == sk && o.elem_bits == bits && o.N == N && o.K == K) {
+      return o.mask;
+    }
+  for (MidMaskDefault const &d : kDynamicMidMasksLargeMemory)
+    if (d.scale_kind == sk && d.elem_bits == bits && d.weight_bits == weight_bits && K >= d.min_k) {
+      return d.mask;
+    }
+  return std::nullopt;
 }
 
-// Prefetch distance for the mxfp4 BigK tiny-expert tiles (BLK_K=256, the only K=256 tiles) is
-// compile-time (MoeScaledMainloop): 0 or 2. Only the two BigK Configs compile both variants;
-// every other config/bucket is only instantiated at the base distance (2). This picks which
-// compiled variant to launch, host-side: a wide grid or a short K loop is bandwidth-bound and
-// gains with no prefetch; a narrower, longer-K grid is latency-bound and needs it.
+// The mid mask of Config at N, K and E experts. Only the dynamic-M kernel reads it on the device;
+// a uniform M outside the mask's M/e range gets the empty mask (and skips the MLP). The probing
+// flags come first, then the dynamic-M tables, then the MLP where it decides, else the layers.
+template <class Config>
+inline deepklox::moe::kernel::MidMask mid_mask(int N, int K, int E, MoeRowStats const &rows, MoeDevice const &device) {
+  const int32_t M = rows.uniform_m;
+  if (Config::no_mid || g_disable_mid_expert ||
+      (!rows.is_dynamic_m && (M < deepklox::moe::kernel::kMidMaskFirstM || M >= deepklox::moe::kernel::kMidMaskEndM))) {
+    return {};
+  }
+  if (g_force_mid_expert) {
+    return kMidMaskForced;
+  }
+  if (rows.is_dynamic_m) {
+    if (const auto table = dynamic_table_mask<Config>(N, K, device)) {
+      return *table;
+    }
+  }
+  if (!mid_mlp_decides(device.memory_config, device.device_class)) {
+    return layered_mid_mask_for<Config>(N, K, E, device.memory_config, device.device_class);
+  }
+  deepklox::moe::kernel::MidMask mask{};
+  mid_mask_from_mlp(mask, MemoryConfig::kLarge, Config::scale_kind, cute::sizeof_bits_v<typename Config::Element>,
+                    cute::sizeof_bits_v<WeightFor<Config>>, mid_mlp_view<Config>(), device.sm_count, N, K, E);
+  return mask;
+}
+
+// The kind of a uniform-M launch's expert M: the kernel's own decision (classify_expert); an
+// empty launch (M 0) runs the Tiny kernel.
+template <class Config>
+inline deepklox::moe::kernel::GreedyKind uniform_kind(int32_t M, deepklox::moe::kernel::MidMask mask) {
+  using deepklox::moe::kernel::ExpertKind;
+  using deepklox::moe::kernel::GreedyKind;
+  static_assert(Config::SmallMBands::tiny_max < deepklox::moe::kernel::kMidMaskFirstM,
+                "mid_mask leaves out the M the kernel runs as Tiny");
+  switch (deepklox::moe::kernel::classify_expert(M, Config::SmallMBands::tiny_max, mask)) {
+  case ExpertKind::Empty:
+  case ExpertKind::Tiny: return GreedyKind::Tiny;
+  case ExpertKind::Mid:  return GreedyKind::Mid;
+  default:               return GreedyKind::Normal;
+  }
+}
+
+// FlavorGeom::runs_normal_expert for Config: whether a uniform M runs as a Normal expert.
+template <class Config>
+bool runs_normal_expert(int M, int N, int K, int E, MoeDevice const &device) {
+  MoeRowStats rows;
+  rows.uniform_m = M;
+  return uniform_kind<Config>(M, mid_mask<Config>(N, K, E, rows, device)) == deepklox::moe::kernel::GreedyKind::Normal;
+}
+
+///////////////////////////////////////////////////////////////////////////////////////////////////
+// 3. KERNEL: which of a flavor's compiled kernels runs the launch, and its launch-time choices.
+//    select_kernel: mid_mask, then schedule, kernel_kind, the k-loop barrier and store_policy.
+///////////////////////////////////////////////////////////////////////////////////////////////////
+// Which of a flavor's compiled kernels a launch runs, with its launch-time choices: the
+// output of select_kernel, the input of prepare_kernel and launch_prepared (moe_launch.hpp).
+struct GreedyKernel {
+  MoeDevice device;
+  // All: dynamic M, every expert classified on the device. Tiny, Mid, Normal: the kind of a
+  // uniform-M launch's one expert M, so only that kind's buckets compile into it.
+  deepklox::moe::kernel::GreedyKind kind = deepklox::moe::kernel::GreedyKind::Normal;
+  bool small_m_ladder = false;     // Tiny: the kernel on Config's small memory small-M ladder
+  int32_t prefetch_distance = 2;   // BigK Configs' Tiny and All kernels: 0 or 2
+  bool kloop_barrier = true;       // mxfp4 Normal: false runs the kernel without the k-loop barrier
+  int store_policy = 0;            // mxfp4 Normal (with the barrier), Tiny, Mid, and mxfp8
+                                   // Normal, Tiny, Mid: MxStorePolicies index
+  bool gate_up = false;            // the gate/up (activation) kernel: store_policy 0
+  deepklox::moe::kernel::MidMask mid_mask;           // the M/e that run as Mid experts (mid_mask_has)
+  bool use_decode_plan = false;     // All: the decode plan for the expert lookup
+  // All: the atomic tile handout (work stealing). select_kernel sets work_stealing; prepare_kernel
+  // points tile_counter at the caller's MoeSetup::tile_counter.
+  deepklox::moe::kernel::GreedySchedule schedule;
+};
+
+// Dynamic-M expert lookup: decode plan (deepklox::moe::kernel::build_greedy_decode_plan) vs the
+// serial scan over M_per_expert. The plan is used with at least kDecodePlanMinExperts experts
+// (below that the walk is cheaper than the plan build), a plan that fits (plan_fits), and either
+//   - decode: no expert above kDecodeMaxRows rows, or
+//   - N <= kDecodePlanSmallNMaxN and K <= kDecodePlanSmallNMaxK, in a kernel that compiles the
+//     plan with stealing (greedy_steals_with_decode_plan).
+// Uniform-M launches never build the plan. kPlanUnknownRows keeps it off.
+constexpr int kDecodePlanMinExperts = 32;
+constexpr int kDecodePlanSmallNMaxN = 1024;
+constexpr int kDecodePlanSmallNMaxK = 4096;
+
+inline bool is_decode_launch(int num_experts, int max_rows_per_expert) {
+  return num_experts >= kDecodePlanMinExperts && max_rows_per_expert <= kDecodeMaxRows;
+}
+
+inline bool want_decode_plan(int num_experts, int N, int K, MoeRowStats const &rows, bool steals_with_plan,
+                             MoeDevice const &device) {
+  if (!rows.is_dynamic_m || num_experts < kDecodePlanMinExperts) {
+    return false;
+  }
+  if (!is_decode_launch(num_experts, rows.max_rows) &&
+      (!steals_with_plan || N > kDecodePlanSmallNMaxN || K > kDecodePlanSmallNMaxK)) {
+    return false;
+  }
+  return plan_fits(deepklox::moe::kernel::greedy_decode_plan_words(num_experts), device);
+}
+
+// Dynamic-M atomic tile handout (work stealing, deepklox::moe::kernel::next_greedy_tile) vs the
+// grid stride. The handout pays when the static stride's tail is a large part of the launch (a
+// few tiles per Xe core) and the K loop hides the claim's atomic and barrier:
+// kWorkStealingMinTiles < tiles <= kWorkStealingMaxTiles and K > kWorkStealingMinK; from
+// kWorkStealingAnyTilesMinK at any tile count. Decode keeps the stride (nothing to steal), and
+// uniform M always (the mid-run core-ID flip needs it). short_k_steals: the handout at every
+// dynamic-M size at K <= kSmallKMaxK.
+constexpr int kWorkStealingMinTiles = 64;
+constexpr int kWorkStealingMaxTiles = 2048;
+constexpr int kWorkStealingMinK = 1536;
+constexpr int kWorkStealingAnyTilesMinK = 2048;
+
+inline bool want_work_stealing(MoeRowStats const &rows, int N, int K, bool decode_plan, bool short_k_steals) {
+  if (!rows.is_dynamic_m || decode_plan || rows.total_rows == kPlanUnknownRows) {
+    return false;
+  }
+  if (short_k_steals && K <= kSmallKMaxK) {
+    return true;
+  }
+  if (rows.total_rows <= kDecodeMaxRows) {
+    return false;
+  }
+  if (K > kWorkStealingAnyTilesMinK) {
+    return true;
+  }
+  const int64_t tiles = tile_count(rows.row_tiles, 1, N, 1, kEstTile);
+  return K > kWorkStealingMinK && tiles > kWorkStealingMinTiles &&
+         (tiles <= kWorkStealingMaxTiles || K >= kWorkStealingAnyTilesMinK);
+}
+
+// The mixed tile order on the half-width bf16 / mxfp8 (K >= 512) flavors: 128+ rows an expert
+// on average and an expert over kMixHotRows. It reads the decode plan.
+inline constexpr int kMixHotRows = 256;
+template <class Config>
+inline bool want_mixed_order(int num_experts, int K, MoeRowStats const &rows, MoeDevice const &device) {
+  constexpr bool kMx = Config::scale_kind == ScaleKind::Block;
+  constexpr bool kTakes = Config::half_width && (Config::scale_kind == ScaleKind::Plain || kMx);
+  const int64_t words = int64_t(deepklox::moe::kernel::greedy_decode_plan_words(num_experts)) +
+                        deepklox::moe::kernel::greedy_mix_plan_words(num_experts) +
+                        deepklox::moe::kernel::kGreedyClaimWords;
+  return kTakes && rows.is_dynamic_m && rows.total_rows != kPlanUnknownRows && rows.max_rows > kMixHotRows &&
+         (!kMx || K >= 512) && int64_t(rows.total_rows) >= int64_t(num_experts) * 128 && plan_fits(words, device);
+}
+
+// The decode plan, the tile handout and the mixed tile order of a launch.
+template <class Config>
+inline void schedule(GreedyKernel &kernel, int num_experts, int N, int K, MoeRowStats const &rows) {
+  constexpr ScaleKind sk = Config::scale_kind;
+  constexpr bool kHalf = Config::half_width;
+  kernel.use_decode_plan = want_decode_plan(
+      num_experts, N, K, rows, deepklox::moe::kernel::greedy_steals_with_decode_plan(kIsScaled<Config>), kernel.device);
+  // mxfp4 half-width: the handout only from kMxfp4HalfStealMinRowsPerExpert rows an expert.
+  constexpr int kMxfp4HalfStealMinRowsPerExpert = 64;
+  const bool short_k_steals =
+      sk == ScaleKind::Plain || sk == ScaleKind::Tensor || (kHasMxfp8StoreVariants<Config> && kHalf) ||
+      (kHasMxfp4Variants<Config> && kHalf &&
+       int64_t(rows.total_rows) >= int64_t(kMxfp4HalfStealMinRowsPerExpert) * num_experts);
+  // A decode launch's plan keeps the grid stride; the small-N plan of a prefill launch can steal.
+  kernel.schedule.work_stealing = want_work_stealing(
+      rows, N, K, kernel.use_decode_plan && is_decode_launch(num_experts, rows.max_rows), short_k_steals);
+  if (want_mixed_order<Config>(num_experts, K, rows, kernel.device)) {
+    kernel.use_decode_plan = true;
+    kernel.schedule.mix_hot_rows = kMixHotRows;
+    return;
+  }
+  // Full-width bf16 and half-width mxfp8 / fp8 tensor under the handout, many experts, short K:
+  // the plan finds a tile's expert.
+  constexpr bool kPlanFindsExpert =
+      (!kHalf && sk == ScaleKind::Plain) || (kHalf && sk == ScaleKind::Tensor) ||
+      (kHalf && sk == ScaleKind::Block && cute::is_same_v<typename Config::Element, cutlass::float_e4m3_t>);
+  if (kPlanFindsExpert && kernel.schedule.work_stealing && !kernel.use_decode_plan && num_experts >= 128 && K <= 512 &&
+      plan_fits(deepklox::moe::kernel::greedy_decode_plan_words(num_experts) + deepklox::moe::kernel::kGreedyClaimWords,
+                kernel.device)) {
+    kernel.use_decode_plan = true;
+  }
+}
+
+// Prefetch distance of the mxfp4 BigK tiny-expert tiles (BLK_K=256): 0 or 2, compile-time
+// (MoeScaledMainloop); only the BigK Configs compile both. A wide grid or a short K loop is
+// bandwidth-bound and gains with no prefetch; a narrower, longer-K grid needs it.
 inline constexpr int kBigKNoPrefetchMinTiles = 96;
 inline constexpr int kBigKNoPrefetchMaxK = 768;
-inline bool want_bigk_zero_prefetch(int num_experts, int N, int K, int tiny_blk_n) {
-  const int tiny_tiles = num_experts * cute::ceil_div(N, tiny_blk_n);
-  return tiny_tiles >= kBigKNoPrefetchMinTiles || K <= kBigKNoPrefetchMaxK;
+template <class Config>
+inline bool bigk_zero_prefetch(int num_experts, int N, int K) {
+  if constexpr (kHasBigKTinyTile<Config>) {
+    const int tiny_n = get<1>(typename Config::TinyExpertLargeBucketTile{});
+    return tile_count(num_experts, 1, N, 1, tiny_n) >= kBigKNoPrefetchMinTiles || K <= kBigKNoPrefetchMaxK;
+  } else {
+    return false;
+  }
+}
+
+// A uniform M in the small memory configuration runs Config's small-M ladder, if it has one, above Config's Small
+// tile and up to the ladder's tiny cut; every other launch runs Config's own one-tile tiny
+// schedule (which runs the Small tile faster than the ladder does).
+template <class Config>
+inline bool runs_small_m_ladder(int32_t M, MoeDevice const &device) {
+  if constexpr (kHasSmallMemoryLadder<Config>) {
+    using Ladder = typename Config::SmallMemoryLadder;
+    static_assert(cute::is_same_v<typename Ladder::TinyExpertTinyBucketTile,
+                                  typename Config::TinyExpertTinyBucketTile> &&
+                  cute::is_same_v<typename Ladder::TinyExpertSmallBucketTile,
+                                  typename Config::TinyExpertSmallBucketTile> &&
+                  cute::is_same_v<typename Ladder::TinyExpertTinySGLayout,
+                                  typename Config::TinyExpertTinySGLayout> &&
+                  cute::is_same_v<typename Ladder::TinyExpertSmallSGLayout,
+                                  typename Config::TinyExpertSmallSGLayout>,
+                  "a ladder keeps Config's Tiny and Small tiles, which Config's Tiny kernel runs");
+    constexpr int32_t kLadderMinM = get<0>(typename Config::TinyExpertSmallBucketTile{}) + 1;
+    return device.memory_config == MemoryConfig::kSmall && M >= kLadderMinM && M <= Ladder::SmallMBands::tiny_max;
+  } else {
+    return false;
+  }
+}
+
+// The kernel's kind, small-M ladder and prefetch distance. Dynamic M runs the all-buckets kernel
+// (All); a uniform M the single kind of its M, so only that kind's buckets compile into it.
+template <class Config>
+inline void kernel_kind(GreedyKernel &kernel, int num_experts, int N, int K, MoeRowStats const &rows) {
+  using deepklox::moe::kernel::GreedyKind;
+  kernel.prefetch_distance = bigk_zero_prefetch<Config>(num_experts, N, K) ? 0 : 2;
+  if (rows.is_dynamic_m) {
+    kernel.kind = GreedyKind::All;
+    return;
+  }
+  if (runs_small_m_ladder<Config>(rows.uniform_m, kernel.device)) {
+    kernel.kind = GreedyKind::Tiny;
+    kernel.small_m_ladder = true;
+    kernel.prefetch_distance = 2;
+    return;
+  }
+  kernel.kind = uniform_kind<Config>(rows.uniform_m, kernel.mid_mask);
+  if (kernel.kind != GreedyKind::Tiny) {
+    kernel.prefetch_distance = 2;
+  }
 }
 
 // The mxfp4 per-k-tile WG barrier keeps a WG's subgroups in lockstep so their A/B loads
-// coalesce in L1. Without it, uniform-M experts with 768 < M <= 2048, K >= 2048 and at most
-// 12 large tiles per Xe core run faster; shorter K or more waves lose. Those launches use a
-// compile-time no-barrier kernel; every other launch, and every small-memory launch, keeps the
-// barrier.
+// coalesce in L1. Without it, uniform-M Normal experts with 768 < M <= 2048, K >= 2048 and at
+// most 12 large tiles per Xe core run faster. Every other launch, every small memory launch and every
+// other dtype but fp8 block (fp8_block_kloop_barrier) keeps the barrier.
 inline constexpr int kMxfp4NoBarrierMinM = 768;
 inline constexpr int kMxfp4NoBarrierMaxM = 2048;
 inline constexpr int kMxfp4NoBarrierMinK = 2048;
 inline constexpr long kMxfp4NoBarrierMaxWaves = 12;
-
-// The all-large-tile count these mxfp4 thresholds were fit to (uniform M, every tile
-// large_m x large_n), deliberately not GreedyGrid::tile_count.
-inline long uniform_large_tile_count(int num_experts, int uniform_m, int N, int large_m,
-                                     int large_n) {
-  return long(num_experts) * cute::ceil_div(uniform_m, large_m) *
-         cute::ceil_div(N, large_n);
+template <class Config>
+inline bool mxfp4_kloop_barrier(deepklox::moe::kernel::GreedyKind kind, int num_experts, int N, int K, int32_t M,
+                                MoeDevice const &device) {
+  if constexpr (kHasMxfp4Variants<Config>) {
+    using Large = typename Config::LargeBucketTile;
+    if (kind != deepklox::moe::kernel::GreedyKind::Normal || device.memory_config == MemoryConfig::kSmall ||
+        M <= kMxfp4NoBarrierMinM || M > kMxfp4NoBarrierMaxM || K < kMxfp4NoBarrierMinK) {
+      return true;
+    }
+    return tile_count(num_experts, M, N, get<0>(Large{}), get<1>(Large{})) > kMxfp4NoBarrierMaxWaves * device.sm_count;
+  } else {
+    return true;
+  }
 }
 
-inline bool want_mxfp4_kloop_barrier(int num_experts, int N, int K, int uniform_m,
-                                     bool is_dynamic_m, int sm_count,
-                                     int large_m, int large_n,
-                                     MemoryConfig memory_config = MemoryConfig::kLarge) {
-  if (memory_config == MemoryConfig::kSmall) {
+// fp8 block (not INT4 x INT8, which shares its scale kind).
+template <class Config>
+inline constexpr bool kIsFp8Block =
+    Config::scale_kind == ScaleKind::BlockFp8 && !std::is_integral_v<typename Config::Element>;
+
+// fp8 block Normal and dynamic-M launches run the kernel whose 128-row tiles drop the k-loop barrier,
+// except over kFp8BlockBarrierMinWork multiply-adds (total rows x N x K) with known rows.
+inline constexpr int64_t kFp8BlockBarrierMinWork = 500'000'000'000;
+template <class Config>
+inline bool fp8_block_kloop_barrier(deepklox::moe::kernel::GreedyKind kind, int N, int K, MoeRowStats const &rows) {
+  using deepklox::moe::kernel::GreedyKind;
+  if constexpr (kIsFp8Block<Config> && !Config::small_k) {
+    if (kind != GreedyKind::Normal && kind != GreedyKind::All) {
+      return true;
+    }
+    return rows.total_rows != kPlanUnknownRows && int64_t(rows.total_rows) * N * K > kFp8BlockBarrierMinWork;
+  } else {
     return true;
   }
-  if (is_dynamic_m || uniform_m <= kMxfp4NoBarrierMinM || uniform_m > kMxfp4NoBarrierMaxM ||
-      K < kMxfp4NoBarrierMinK) {
-    return true;
-  }
-  const long tiles = uniform_large_tile_count(num_experts, uniform_m, N, large_m, large_n);
-  return tiles > kMxfp4NoBarrierMaxWaves * sm_count;
 }
 
 // D store policies of the mxfp4 Normal kernel with the k-loop barrier, of the mxfp4 Tiny and
@@ -756,13 +915,11 @@ using MxStorePolicies = std::tuple<
     MoeStorePolicy<false, true, true>>;   // 2: 1 with the block scales one K-tile ahead
 inline constexpr int kMxStorePolicies = std::tuple_size_v<MxStorePolicies>;
 
-// The policy of a launch on the barrier kernel. At K <= 2048, in place (1) is faster than the
-// deferred store when the experts have a partial-M tile or the launch is under 32 waves of
-// the grid, except at N < 4096 with fewer than 4 full-M tiles per expert, where it runs in
-// place with the scales one K-tile ahead (2) instead. Every other launch, and every small-memory
-// launch, keeps the deferred store.
-// Device variant 1 in the large memory configuration runs in place with the scales one K-tile
-// ahead (2) at N 2560-3584, K 1024; every other shape and device class keeps the rule above.
+// The policy of an mxfp4 Normal launch on the barrier kernel. At K <= 2048, in place (1) is
+// faster than the deferred store when the experts have a partial-M tile or the launch is under 32
+// waves of the grid, except at N < 4096 with fewer than 4 full-M tiles per expert, where it runs
+// in place with the scales one K-tile ahead (2) instead. SKU1 in the large memory configuration runs 2 at N 2560-3584,
+// K 1024. Every other launch, and every small memory launch, keeps the deferred store.
 inline constexpr int kMxfp4InPlaceMaxK = 2048;
 inline constexpr int kMxfp4InPlaceMinN = 4096;
 inline constexpr int kMxfp4InPlaceMinFullTiles = 4;
@@ -771,55 +928,60 @@ inline constexpr int kMxfp4Variant1ScalesAheadMinN = 2560;
 inline constexpr int kMxfp4Variant1ScalesAheadMaxN = 3584;
 inline constexpr int kMxfp4Variant1ScalesAheadMinK = 1024;
 inline constexpr int kMxfp4Variant1ScalesAheadMaxK = 1024;
-inline int want_mxfp4_normal_store(int num_experts, int N, int K, int uniform_m, int sm_count,
-                                   int large_m, int large_n,
-                                   MemoryConfig memory_config = MemoryConfig::kLarge,
-                                   DeviceClass device_class = DeviceClass::kDefault) {
-  if (memory_config != MemoryConfig::kLarge) {
+template <class Config>
+inline int mxfp4_normal_store(int num_experts, int N, int K, int32_t M, MoeDevice const &device) {
+  constexpr int large_m = get<0>(typename Config::LargeBucketTile{});
+  constexpr int large_n = get<1>(typename Config::LargeBucketTile{});
+  if (device.memory_config != MemoryConfig::kLarge) {
     return 0;
   }
-  if (variant1_tuning(memory_config, device_class) && N >= kMxfp4Variant1ScalesAheadMinN &&
+  if (variant1_tuning(device.memory_config, device.device_class) && N >= kMxfp4Variant1ScalesAheadMinN &&
       N <= kMxfp4Variant1ScalesAheadMaxN && K >= kMxfp4Variant1ScalesAheadMinK && K <= kMxfp4Variant1ScalesAheadMaxK) {
     return 2;
   }
-  const bool partial_m = uniform_m % large_m != 0;
-  const bool few_full = uniform_m < kMxfp4InPlaceMinFullTiles * large_m;
-  const long tiles = uniform_large_tile_count(num_experts, uniform_m, N, large_m, large_n);
+  const bool partial_m = M % large_m != 0;
+  const bool few_full = M < kMxfp4InPlaceMinFullTiles * large_m;
+  const int64_t tiles = tile_count(num_experts, M, N, large_m, large_n);
   if (K <= kMxfp4InPlaceMaxK && (N >= kMxfp4InPlaceMinN || !few_full) &&
-      (partial_m || tiles < kMxfp4InPlaceMaxWaves * sm_count)) {
+      (partial_m || tiles < kMxfp4InPlaceMaxWaves * device.sm_count)) {
     return 1;
   }
   return partial_m && few_full ? 2 : 0;
 }
 
-// The policy of a Tiny or Mid launch, in the large memory configuration only (the small one keeps
-// the epilogue store). The small-memory small-M ladder's Tiny kernel (small_m_ladder_tiles: the expert's band tile
-// count, 0 for every other kernel) is its own case: a one-tile band runs in place with the
-// scales ahead, a two-tile band in place without.
+// The policy of an mxfp4 Tiny or Mid launch, in the large memory configuration only (the small one keeps the epilogue store).
+// The small memory small-M ladder's Tiny kernel is its own case: a one-tile band runs in place with
+// the scales ahead, a two-tile band in place without.
 inline constexpr int kMxfp4TinyScalesAheadMinK = 4096;
 inline constexpr int kMxfp4MidScalesAheadMinN = 384;
 inline constexpr int kMxfp4MidInPlaceMinK = 2048;
-inline int want_mxfp4_tiny_mid_store(bool mid_kind, int K, int uniform_m, bool big_k_tiny_tile,
-                                     int tiny_small_m, int tiny_medium_m, int mid_medium_m,
-                                     int mid_n, int small_m_ladder_tiles,
-                                     MemoryConfig memory_config = MemoryConfig::kLarge) {
-  if (small_m_ladder_tiles > 0) {
-    return small_m_ladder_tiles == 1 ? 2 : 1;
+template <class Config>
+inline int mxfp4_tiny_mid_store(GreedyKernel const &kernel, int num_experts, int N, int K, int32_t M) {
+  using deepklox::moe::kernel::GreedyKind;
+  if constexpr (kHasSmallMemoryLadder<Config>) {
+    if (kernel.small_m_ladder) {
+      using Tiles = GreedyTilesFor<Config, typename Config::SmallMemoryLadder>;
+      const int band_tiles =
+          GreedyGridFor<GreedyKind::Tiny, Tiles, Config>(num_experts, N, K, kernel.mid_mask).band_tile(M).m_tiles;
+      return band_tiles == 1 ? 2 : 1;
+    }
   }
-  if (memory_config != MemoryConfig::kLarge) {
+  if (kernel.device.memory_config != MemoryConfig::kLarge) {
     return 0;
   }
-  if (mid_kind) {
-    if (uniform_m < mid_medium_m || mid_n >= kMxfp4MidScalesAheadMinN) {
+  if (kernel.kind == GreedyKind::Mid) {
+    constexpr int mid_medium_m = get<0>(typename Config::MidMediumBucketTile{});
+    constexpr int mid_n = get<1>(typename Config::MidLargeBucketTile{});
+    if (M < mid_medium_m || mid_n >= kMxfp4MidScalesAheadMinN) {
       return 2;
     }
-    return uniform_m == mid_medium_m && K < kMxfp4MidInPlaceMinK ? 0 : 1;
+    return M == mid_medium_m && K < kMxfp4MidInPlaceMinK ? 0 : 1;
   }
-  if (uniform_m <= tiny_small_m) {
+  if (M <= get<0>(typename Config::TinyExpertSmallBucketTile{})) {
     return 0;
   }
-  if (big_k_tiny_tile) {
-    return uniform_m > tiny_medium_m ? 1 : 0;
+  if constexpr (kHasBigKTinyTile<Config>) {
+    return M > get<0>(typename Config::TinyExpertMediumBucketTile{}) ? 1 : 0;
   }
   return K >= kMxfp4TinyScalesAheadMinK ? 2 : 1;
 }
@@ -836,33 +998,47 @@ inline constexpr int kMxfp8Variant1ScalesAheadMinExperts = 160;
 inline constexpr int kMxfp8Variant1ScalesAheadMinN = 1536;
 inline constexpr int kMxfp8Variant1MidScalesAheadMinN = 4608;
 inline constexpr int kMxfp8Variant1TinyScalesAheadMinK = 7168;
-inline int want_mxfp8_store(deepklox::moe::kernel::GreedyKind kind, int num_experts, int N, int K,
-                            MemoryConfig memory_config = MemoryConfig::kLarge,
-                            DeviceClass device_class = DeviceClass::kDefault) {
-  if (!variant1_tuning(memory_config, device_class)) {
+inline int mxfp8_store(deepklox::moe::kernel::GreedyKind kind, int num_experts, int N, int K, MoeDevice const &device) {
+  using deepklox::moe::kernel::GreedyKind;
+  if (!variant1_tuning(device.memory_config, device.device_class)) {
     return 0;
   }
-  const bool normal_kind = kind == deepklox::moe::kernel::GreedyKind::Normal;
-  if (normal_kind) {
+  switch (kind) {
+  case GreedyKind::Normal:
     if (K <= kMxfp8Variant1InPlaceMaxK) {
       return 1;
     }
     return num_experts >= kMxfp8Variant1ScalesAheadMinExperts && N >= kMxfp8Variant1ScalesAheadMinN ? 2 : 0;
+  case GreedyKind::Mid:  return N >= kMxfp8Variant1MidScalesAheadMinN ? 2 : 0;
+  case GreedyKind::Tiny: return K >= kMxfp8Variant1TinyScalesAheadMinK ? 2 : 0;
+  default:               return 0;
   }
-  if (kind == deepklox::moe::kernel::GreedyKind::Mid) {
-    return N >= kMxfp8Variant1MidScalesAheadMinN ? 2 : 0;
+}
+
+// The one place that sets a no-bias launch's D store policy (MxStorePolicies index). The
+// dynamic-M kernel and every dtype without store variants run policy 0.
+template <class Config>
+inline int store_policy(GreedyKernel const &kernel, int num_experts, int N, int K, int32_t M) {
+  using deepklox::moe::kernel::GreedyKind;
+  if (kernel.kind == GreedyKind::All) {
+    return 0;
   }
-  if (kind == deepklox::moe::kernel::GreedyKind::Tiny) {
-    return K >= kMxfp8Variant1TinyScalesAheadMinK ? 2 : 0;
+  if constexpr (kHasMxfp8StoreVariants<Config>) {
+    return mxfp8_store(kernel.kind, num_experts, N, K, kernel.device);
+  } else if constexpr (kHasMxfp4Variants<Config>) {
+    if (kernel.kind == GreedyKind::Normal) {
+      return kernel.kloop_barrier ? mxfp4_normal_store<Config>(num_experts, N, K, M, kernel.device) : 0;
+    }
+    return mxfp4_tiny_mid_store<Config>(kernel, num_experts, N, K, M);
+  } else {
+    return 0;
   }
-  return 0;   // All: the dynamic-M kernel compiles policy 0 only
 }
 
 // Whether Config compiles its kind kernel (ladder: on its small-memory small-M ladder) for D store
 // policy: a non-mx Config compiles only policy 0; mxfp4 and mxfp8 compile every policy
-// want_mxfp4_tiny_mid_store / want_mxfp4_normal_store / want_mxfp8_store can return for that
-// kind on that Config (asserts below). kernel_compiled, below, is the one list of a Config's compiled
-// kernels; this function is its store-policy axis.
+// store_policy can return for that kind on that Config (asserts below). kernel_compiled, below,
+// is the one list of a Config's compiled kernels; this function is its store-policy axis.
 template <class Config>
 inline constexpr bool store_policy_compiled(deepklox::moe::kernel::GreedyKind kind, bool ladder, int policy) {
   using deepklox::moe::kernel::GreedyKind;
@@ -908,8 +1084,7 @@ inline constexpr bool store_policy_compiled(deepklox::moe::kernel::GreedyKind ki
 
 // The single list of which kernels Config compiles: launch_kernel_kind's `if constexpr`
 // guards and prepare_kernel's reject both read this instead of re-deriving the same rule.
-// Must exactly match visit_kernel's dispatch (moe_launch.hpp): the kernel visit_kernel maps
-// any GreedyKernel to is always one this returns true for.
+// visit_kernel (moe_launch.hpp) dispatches exactly the kernels this returns true for.
 template <class Config>
 inline constexpr bool kernel_compiled(deepklox::moe::kernel::GreedyKind kind, bool ladder, int prefetch_distance,
                                bool work_stealing, bool kloop_barrier, int store_policy, bool bias) {
@@ -926,9 +1101,8 @@ inline constexpr bool kernel_compiled(deepklox::moe::kernel::GreedyKind kind, bo
       !(kHasBigKTinyTile<Config> && (kind == GreedyKind::All || (kind == GreedyKind::Tiny && !ladder)))) {
     return false;
   }
-  // The tile handout is dynamic-M only, and never on the small-K flavor (its K is below
-  // kWorkStealingMinK).
-  if (work_stealing && !(kind == GreedyKind::All && !Config::small_k)) {
+  // The tile handout is dynamic-M only.
+  if (work_stealing && kind != GreedyKind::All) {
     return false;
   }
   // A no_mid Config (narrow-N, small-K) never runs Tiny or Mid for a uniform M (the
@@ -937,9 +1111,12 @@ inline constexpr bool kernel_compiled(deepklox::moe::kernel::GreedyKind kind, bo
   if ((kind == GreedyKind::Mid || kind == GreedyKind::Tiny) && Config::no_mid) {
     return false;
   }
-  // The no-k-loop-barrier kernel exists only for mxfp4 Normal, never small-K, at store policy 0.
-  if (!kloop_barrier &&
-      !(kHasMxfp4Variants<Config> && kind == GreedyKind::Normal && !Config::small_k && store_policy == 0)) {
+  // The no-k-loop-barrier kernel exists only for mxfp4 Normal and fp8 block Normal and All, never
+  // small-K or the ladder, at store policy 0.
+  const bool no_barrier_kind =
+      kind == GreedyKind::Normal || (kIsFp8Block<Config> && kind == GreedyKind::All);
+  if (!kloop_barrier && !((kHasMxfp4Variants<Config> || kIsFp8Block<Config>) &&
+                          no_barrier_kind && !ladder && !Config::small_k && store_policy == 0)) {
     return false;
   }
   // Every kernel above also has an epilogue-bias twin and a gate/up twin, at store policy 0
@@ -957,7 +1134,7 @@ inline constexpr bool no_mid384_from(int min_n) {
 template <class Config>
 inline constexpr int kTinyMax = Config::SmallMBands::tiny_max;
 }  // namespace detail
-// want_mxfp8_store returns only policies the selected Config compiles: the small-memory ladder and All
+// mxfp8_store returns only policies the selected Config compiles: the small memory ladder and All
 // get 0, no_mid Configs (narrow-N, small-K) never run Tiny or Mid, and the asserts below cover
 // Normal 1, Normal 2 and Mid 2. prepare_kernel rejects any other (kernel_compiled).
 static_assert(kMxfp8Variant1InPlaceMaxK < kSmallKMaxK &&
@@ -1007,159 +1184,18 @@ static_assert(detail::kTinyMax<MxFp4Greedy_Narrow256> <= detail::kTinyMax<MxFp4G
                   detail::kTinyMax<MxFp4Greedy_Narrow384> <= detail::kTinyMax<MxFp4GreedyBigK_Mid384>,
               "mxfp4 narrow-N runs no Tiny expert for a uniform M");
 
-// Dynamic-M expert lookup: decode plan (deepklox::moe::kernel::build_greedy_decode_plan) vs the serial scan over
-// M_per_expert. The plan is used with at least kDecodePlanMinExperts experts (below that the walk
-// is cheaper than the plan build), a plan that fits in half the device's SLM, and either
-//   - decode: no expert above kDecodePlanMaxRows (moe_api.hpp) rows, or
-//   - N <= kDecodePlanSmallNMaxN and K <= kDecodePlanSmallNMaxK, in a kernel that compiles the
-//     plan with stealing (greedy_steals_with_decode_plan).
-// Uniform-M launches never build the plan, so they do not reserve its SLM either. Callers that
-// do not know the per-expert row counts pass kPlanUnknownRows, which keeps the plan off.
-constexpr int kDecodePlanMinExperts = 32;
-constexpr int kDecodePlanSmallNMaxN = 1024;
-constexpr int kDecodePlanSmallNMaxK = 4096;
-
-inline bool is_decode_launch(int num_experts, int max_rows_per_expert) {
-  return num_experts >= kDecodePlanMinExperts && max_rows_per_expert <= kDecodePlanMaxRows;
-}
-
-inline bool want_decode_plan(int num_experts, int N, int K, int max_rows_per_expert, bool is_dynamic_m,
-                              bool steals_with_plan, int64_t local_mem_bytes) {
-  if (!is_dynamic_m || num_experts < kDecodePlanMinExperts) {
-    return false;
-  }
-  if (!is_decode_launch(num_experts, max_rows_per_expert) &&
-      (!steals_with_plan || N > kDecodePlanSmallNMaxN || K > kDecodePlanSmallNMaxK)) {
-    return false;
-  }
-  return int64_t(deepklox::moe::kernel::greedy_decode_plan_words(num_experts)) * int64_t(sizeof(int32_t)) <=
-         local_mem_bytes / 2;
-}
-
-// Dynamic-M atomic tile handout (work stealing, deepklox::moe::kernel::next_greedy_tile) vs the grid stride.
-// The handout pays when the static stride's tail (cores idle while one finishes its heavy
-// experts) is a large part of the launch, i.e. a few tiles per Xe core, and the K loop is
-// long enough to hide the claim's atomic and barrier: kWorkStealingMinTiles < tiles <=
-// kWorkStealingMaxTiles and K > kWorkStealingMinK. Decode keeps the stride too (<=
-// kDecodePlanMaxRows rows, or a decode launch's plan: nothing to steal), and uniform M always
-// (the mid-run core-ID flip needs it).
-constexpr int kWorkStealingMinTiles = 64;
-constexpr int kWorkStealingMaxTiles = 2048;
-constexpr int kWorkStealingMinK = 1536;
-
-// The small-K flavor's K range sits entirely below the thresholds that gate the dynamic-M
-// work-stealing kernel and the mxfp4 no-k-loop-barrier kernel, so kernel_compiled never needs
-// to compile either on the small-K Config.
-static_assert(kSmallKMaxK <= kWorkStealingMinK, "small-K never runs the work-stealing kernel");
+// The small-K flavor's K range sits entirely below the mxfp4 no-k-loop-barrier kernel's K, so
+// kernel_compiled never needs to compile it on the small-K Config.
 static_assert(kSmallKMaxK <= kMxfp4NoBarrierMinK, "small-K never runs the mxfp4 no-barrier kernel");
 
-inline int64_t greedy_tile_estimate(MoeRowStats const &rows, int N) {
-  return int64_t(rows.row_tiles) * cute::ceil_div(N, MoeRowStats::kTileRows);
-}
-
-inline bool want_work_stealing(MoeRowStats const &rows, int N, int K, bool decode_plan) {
-  if (!rows.is_dynamic_m) {
-    return false;
-  }
-  if (decode_plan || rows.total_rows == kPlanUnknownRows ||
-      rows.total_rows <= kDecodePlanMaxRows) {
-    return false;
-  }
-  const int64_t tiles = greedy_tile_estimate(rows, N);
-  return K > kWorkStealingMinK && tiles > kWorkStealingMinTiles && tiles <= kWorkStealingMaxTiles;
-}
-
-// Which of a flavor's compiled kernels a launch runs, with its launch-time choices: the
-// output of select_kernel, the input of prepare_kernel and launch_prepared (moe_launch.hpp).
-struct GreedyKernel {
-  MoeDevice device;
-  // All: dynamic M, every expert classified on the device. Tiny, Mid, Normal: the kind of a
-  // uniform-M launch's one expert M, so only that kind's buckets compile into it.
-  deepklox::moe::kernel::GreedyKind kind = deepklox::moe::kernel::GreedyKind::Normal;
-  bool small_m_ladder = false;     // Tiny: the kernel on Config's small-memory small-M ladder
-  int32_t prefetch_distance = 2;   // BigK Configs' Tiny and All kernels: 0 or 2
-  bool kloop_barrier = true;       // mxfp4 Normal: false runs the kernel without the k-loop barrier
-  int store_policy = 0;            // mxfp4 Normal (with the barrier), Tiny, Mid, and mxfp8
-                                   // Normal, Tiny, Mid: MxStorePolicies index
-  bool gate_up = false;            // the gate/up (activation) kernel: store_policy 0
-  deepklox::moe::kernel::MidMask mid_mask;           // the M/e that run as Mid experts (mid_mask_has)
-  bool use_decode_plan = false;     // All: the decode plan for the expert lookup
-  // All: the atomic tile handout (work stealing). select_kernel sets work_stealing; prepare_kernel
-  // points tile_counter at the caller's MoeSetup::tile_counter.
-  deepklox::moe::kernel::GreedySchedule schedule;
-};
-
-// kernel_compiled's runtime form (the template above takes kernel's fields apart): maps a
-// GreedyKernel's fields the same way visit_kernel does; bias is whether the launch has one
-// (PreparedKernel::bias).
+// kernel_compiled's runtime form: maps a GreedyKernel's fields the same way visit_kernel does;
+// bias is whether the launch has one (PreparedKernel::bias).
 template <class Config>
 inline bool kernel_compiled(GreedyKernel const &kernel, bool bias) {
   const bool work_stealing = kernel.schedule.work_stealing && kernel.schedule.tile_counter != nullptr;
   return kernel_compiled<Config>(kernel.kind, kernel.small_m_ladder, kernel.prefetch_distance,
                                  work_stealing, kernel.kloop_barrier, kernel.store_policy,
                                  bias || kernel.gate_up);
-}
-
-// The kind of a uniform-M launch's expert M: the kernel's own decision (deepklox::moe::kernel::classify_expert);
-// an empty launch (M 0) runs the Tiny kernel, and a flavor without a Mid kind never runs Mid.
-template <class Config>
-inline deepklox::moe::kernel::GreedyKind uniform_expert_kind(int32_t M, deepklox::moe::kernel::MidMask mid_mask) {
-  switch (deepklox::moe::kernel::classify_expert(M, Config::SmallMBands::tiny_max, Config::no_mid ? deepklox::moe::kernel::MidMask{} : mid_mask)) {
-  case deepklox::moe::kernel::ExpertKind::Empty:
-  case deepklox::moe::kernel::ExpertKind::Tiny: return deepklox::moe::kernel::GreedyKind::Tiny;
-  case deepklox::moe::kernel::ExpertKind::Mid:  return Config::no_mid ? deepklox::moe::kernel::GreedyKind::Normal : deepklox::moe::kernel::GreedyKind::Mid;
-  default:                    return deepklox::moe::kernel::GreedyKind::Normal;
-  }
-}
-
-// The mid mask a uniform-M launch at M needs. Only the dynamic-M kernel reads the mask on device
-// (GreedyGrid::kReadsMidMask); a uniform launch uses it only to classify M, so an M that is Tiny or
-// outside the mask's M/e range skips mid_mask_for (and its MLP) and gets the empty mask.
-template <class Config>
-inline deepklox::moe::kernel::MidMask uniform_mid_mask(int32_t M, int N, int K, int E, MoeDevice const &device) {
-  const bool can_be_mid = M > Config::SmallMBands::tiny_max && M >= deepklox::moe::kernel::kMidMaskFirstM &&
-                          M < deepklox::moe::kernel::kMidMaskEndM;
-  return can_be_mid ? effective_mid_mask<Config>(N, K, E, device)
-                    : deepklox::moe::kernel::MidMask{};
-}
-
-// FlavorGeom::runs_normal_expert for Config: whether a uniform M runs as a Normal expert.
-template <class Config>
-bool runs_normal_expert(int M, int N, int K, int E, MoeDevice const &device) {
-  return uniform_expert_kind<Config>(M, uniform_mid_mask<Config>(M, N, K, E, device)) ==
-         deepklox::moe::kernel::GreedyKind::Normal;
-}
-
-// True when this launch runs a BigK Config's distance-0 kernel (want_bigk_zero_prefetch
-// at the tiny tile's BLK_N); always false for every other Config.
-template <class Config>
-inline bool bigk_zero_prefetch_for(int num_experts, int N, int K) {
-  if constexpr (kHasBigKTinyTile<Config>) {
-    return want_bigk_zero_prefetch(num_experts, N, K,
-                                   get<1>(typename Config::TinyExpertLargeBucketTile{}));
-  } else {
-    return false;
-  }
-}
-
-// The D store policy of an mxfp4 Tiny or Mid kernel (want_mxfp4_tiny_mid_store), on Config's
-// tiny tiles or its small-M ladder's (TinyTiles).
-template <class Config, class TinyTiles>
-inline int mxfp4_tiny_mid_store(deepklox::moe::kernel::GreedyKind kind, int num_experts, int N, int K, int32_t M,
-                                deepklox::moe::kernel::MidMask mid_mask, MemoryConfig memory_config) {
-  int small_m_ladder_tiles = 0;
-  if constexpr (!cute::is_same_v<TinyTiles, Config>) {
-    small_m_ladder_tiles =
-        GreedyGridFor<deepklox::moe::kernel::GreedyKind::Tiny, GreedyTilesFor<Config, TinyTiles>, Config>(num_experts, N, K, mid_mask)
-            .band_tile(M)
-            .m_tiles;
-  }
-  return want_mxfp4_tiny_mid_store(kind == deepklox::moe::kernel::GreedyKind::Mid, K, M, kHasBigKTinyTile<Config>,
-                                   get<0>(typename TinyTiles::TinyExpertSmallBucketTile{}),
-                                   get<0>(typename TinyTiles::TinyExpertMediumBucketTile{}),
-                                   get<0>(typename Config::MidMediumBucketTile{}),
-                                   get<1>(typename Config::MidLargeBucketTile{}), small_m_ladder_tiles,
-                                   memory_config);
 }
 
 #ifdef MOE_DEBUG_PRINT
@@ -1179,116 +1215,39 @@ inline void print_mid_mask(int N, int K, int E, deepklox::moe::kernel::MidMask m
 }
 #endif
 
-// The no-bias kernel of flavor Config that runs E experts of rows (moe_row_stats) at N, K on device.
-// COMPILE-TIME expert-kind split: dynamic M runs the all-buckets kernel (GreedyKind::All); a
-// uniform-M launch the single kind of its M (uniform_expert_kind), so only that kind's
-// buckets compile into it. A BigK Config's Tiny/All kernels exist at prefetch distance 0 and 2
-// (bigk_zero_prefetch_for picks); every other kernel only at 2.
-template <class Config>
-GreedyKernel select_no_bias_kernel(int num_experts, int N, int K, MoeRowStats const &rows, MoeDevice device) {
-  using deepklox::moe::kernel::GreedyKind;
-  const MemoryConfig memory_config = device.memory_config;
-  const int32_t M = rows.uniform_m;
-  GreedyKernel kernel;
-  kernel.device = device;
-  kernel.mid_mask = rows.is_dynamic_m
-                        ? effective_mid_mask<Config>(N, K, num_experts, device)
-                        : uniform_mid_mask<Config>(M, N, K, num_experts, device);
-  kernel.prefetch_distance = bigk_zero_prefetch_for<Config>(num_experts, N, K) ? 0 : 2;
-  // A decode launch's plan keeps the grid stride; the small-N plan of a prefill launch can steal.
-  kernel.use_decode_plan = want_decode_plan(
-      num_experts, N, K, rows.max_rows, rows.is_dynamic_m,
-      deepklox::moe::kernel::greedy_steals_with_decode_plan(kIsScaled<Config>),
-      device.local_mem_bytes);
-  kernel.schedule.work_stealing = want_work_stealing(
-      rows, N, K, kernel.use_decode_plan && is_decode_launch(num_experts, rows.max_rows));
-#ifdef MOE_DEBUG_PRINT
-  print_mid_mask(N, K, num_experts, effective_mid_mask<Config>(N, K, num_experts, device));
-  if (!g_moe_quiet) {
-    std::cerr << "[MoE schedule] "
-              << (kernel.schedule.work_stealing ? "work stealing" : "grid stride") << " tiles~"
-              << greedy_tile_estimate(rows, N) << " K=" << K << " sm_count=" << device.sm_count << "\n";
-    if constexpr (kIsScaled<Config>) {
-      std::cerr << "[MoE prefetch] E=" << num_experts << " N=" << N
-                << " -> BigK (BLK_K=" << deepklox::moe::kernel::kMoeBigKBlockK << ") tile: " << (kHasBigKTinyTile<Config> ? "yes" : "no")
-                << ", prefetch_dist " << kernel.prefetch_distance << "\n";
-    }
-  }
-#endif
-  if (rows.is_dynamic_m) {
-    kernel.kind = GreedyKind::All;
-    return kernel;
-  }
-  // A uniform-M launch on a small-memory device runs the Config's small-M ladder, if it has one, above
-  // Config's Small tile and up to the ladder's tiny cut; every other launch runs Config's own
-  // one-tile tiny schedule (which runs the Small tile faster than the ladder does).
-  if constexpr (kHasSmallMemoryLadder<Config>) {
-    using Ladder = typename Config::SmallMemoryLadder;
-    static_assert(cute::is_same_v<typename Ladder::TinyExpertTinyBucketTile,
-                                  typename Config::TinyExpertTinyBucketTile> &&
-                  cute::is_same_v<typename Ladder::TinyExpertSmallBucketTile,
-                                  typename Config::TinyExpertSmallBucketTile> &&
-                  cute::is_same_v<typename Ladder::TinyExpertTinySGLayout,
-                                  typename Config::TinyExpertTinySGLayout> &&
-                  cute::is_same_v<typename Ladder::TinyExpertSmallSGLayout,
-                                  typename Config::TinyExpertSmallSGLayout>,
-                  "a ladder keeps Config's Tiny and Small tiles, which Config's Tiny kernel runs");
-    constexpr int32_t kLadderMinM = get<0>(typename Config::TinyExpertSmallBucketTile{}) + 1;
-    if (memory_config == MemoryConfig::kSmall && M >= kLadderMinM && M <= Ladder::SmallMBands::tiny_max) {
-      kernel.kind = GreedyKind::Tiny;
-      kernel.small_m_ladder = true;
-      kernel.prefetch_distance = 2;
-      if constexpr (kHasMxfp4Variants<Config>) {
-        kernel.store_policy = mxfp4_tiny_mid_store<Config, Ladder>(kernel.kind, num_experts, N, K, M,
-                                                                   kernel.mid_mask, memory_config);
-      }
-      if constexpr (kHasMxfp8StoreVariants<Config>) {
-        kernel.store_policy = want_mxfp8_store(kernel.kind, num_experts, N, K, memory_config, device.device_class);
-      }
-      return kernel;
-    }
-  }
-  kernel.kind = uniform_expert_kind<Config>(M, kernel.mid_mask);
-  if (kernel.kind != GreedyKind::Tiny) {
-    kernel.prefetch_distance = 2;
-  }
-  if constexpr (kHasMxfp4Variants<Config>) {
-    using LargeBucketTile = typename Config::LargeBucketTile;
-    if (kernel.kind == GreedyKind::Normal) {
-      kernel.kloop_barrier = want_mxfp4_kloop_barrier(num_experts, N, K, M, /*is_dynamic_m=*/false,
-                                                      device.sm_count, get<0>(LargeBucketTile{}),
-                                                      get<1>(LargeBucketTile{}), memory_config);
-      if (kernel.kloop_barrier) {
-        kernel.store_policy = want_mxfp4_normal_store(num_experts, N, K, M, device.sm_count,
-                                                      get<0>(LargeBucketTile{}), get<1>(LargeBucketTile{}),
-                                                      memory_config, device.device_class);
-      }
-    } else {
-      kernel.store_policy = mxfp4_tiny_mid_store<Config, Config>(kernel.kind, num_experts, N, K, M,
-                                                                 kernel.mid_mask, memory_config);
-    }
-  }
-  if constexpr (kHasMxfp8StoreVariants<Config>) {
-    kernel.store_policy = want_mxfp8_store(kernel.kind, num_experts, N, K, memory_config, device.device_class);
-  }
-  return kernel;
-}
-
-// The kernel of flavor Config that runs E experts of rows (moe_row_stats) at N, K on device,
-// with the epilogue bias when bias is set. A bias launch runs the no-bias launch's kernel at D
-// store policy 0: policies 1 and 2 store bf16 from the last K-tile, with no fp32 epilogue to
-// add the bias in. This is the one place a bias sets the store policy; kernel_compiled builds
-// the bias kernels at policy 0 only, and launch_kernel_kind runs them as MoeDeferStoreOff. A
-// gate/up launch (gate_up) runs at store policy 0 for the same reason, on the same kernels.
+// The kernel of flavor Config that runs E experts of rows (moe_row_stats) at N, K on device. A
+// bias or gate/up launch runs at D store policy 0: policies 1 and 2 store bf16 from the last
+// K-tile, with no fp32 epilogue to add the bias or the activation in.
 template <class Config>
 GreedyKernel select_kernel(int num_experts, int N, int K, MoeRowStats const &rows, MoeDevice device,
                            bool bias = false, bool gate_up = false) {
-  GreedyKernel kernel = select_no_bias_kernel<Config>(num_experts, N, K, rows, device);
+  GreedyKernel kernel;
+  kernel.device = device;
+  kernel.mid_mask = mid_mask<Config>(N, K, num_experts, rows, device);
+  schedule<Config>(kernel, num_experts, N, K, rows);
+  kernel_kind<Config>(kernel, num_experts, N, K, rows);
+  kernel.kloop_barrier = mxfp4_kloop_barrier<Config>(kernel.kind, num_experts, N, K, rows.uniform_m, device) &&
+                         fp8_block_kloop_barrier<Config>(kernel.kind, N, K, rows);
   kernel.gate_up = gate_up;
-  if (bias || gate_up) {
-    kernel.store_policy = 0;
+  kernel.store_policy = bias || gate_up ? 0 : store_policy<Config>(kernel, num_experts, N, K, rows.uniform_m);
+#ifdef MOE_DEBUG_PRINT
+  print_mid_mask(N, K, num_experts, kernel.mid_mask);
+  if (!g_moe_quiet) {
+    std::cerr << "[MoE schedule] " << (kernel.schedule.work_stealing ? "work stealing" : "grid stride")
+              << " K=" << K << " sm_count=" << device.sm_count << " prefetch_dist " << kernel.prefetch_distance << "\n";
   }
+#endif
   return kernel;
+}
+
+// FlavorSelectFn for Config: select_kernel, and whether Config compiles the kernel it picked.
+template <class Config, bool GateUp>
+bool select_compiled_kernel(int E, int N, int K, MoeRowStats const &rows, MoeDevice const &device, bool bias,
+                            GreedyKernel *kernel) {
+  *kernel = select_kernel<Config>(E, N, K, rows, device, bias, GateUp);
+  return kernel_compiled<Config>(kernel->kind, kernel->small_m_ladder, kernel->prefetch_distance,
+                                 kernel->schedule.work_stealing, kernel->kloop_barrier, kernel->store_policy,
+                                 bias || GateUp);
 }
 
 ///////////////////////////////////////////////////////////////////////////////////////////////////
@@ -1299,13 +1258,17 @@ GreedyKernel select_kernel(int num_experts, int N, int K, MoeRowStats const &row
 // first by find_decode. Prepare fns are type-erased, so no Config type crosses into the runner.
 ///////////////////////////////////////////////////////////////////////////////////////////////////
 
-// Per-flavor prepare fn (prepare_kernel<Config>, moe_launch.hpp): selects the flavor's
-// kernel, builds its arguments (no device access), and returns false with *error set on
-// failure. The exact Config is baked in at registration: it can't be recovered from the
-// dtype string.
+// Per-flavor prepare fn (prepare_kernel<Config>, moe_launch.hpp): builds the arguments of the
+// flavor's kernel (no device access), and returns false with *error set on failure. The exact
+// Config is baked in at registration: it can't be recovered from the dtype string.
 using FlavorPrepareFn = bool (*)(MoeSetup const &setup, const void *vendor_tm,
-                                 MoeRowStats const &rows, MoeDevice device,
+                                 MoeRowStats const &rows, GreedyKernel const &kernel,
                                  MoePreparedKernel *prepared, std::string *error);
+
+// Per-flavor select fn (select_compiled_kernel<Config, GateUp>): sets *kernel to the flavor's
+// kernel for the problem and returns whether that kernel is compiled.
+using FlavorSelectFn = bool (*)(int E, int N, int K, MoeRowStats const &rows, MoeDevice const &device,
+                                bool bias, GreedyKernel *kernel);
 
 // Decode prepare fn (prepare_decode_kernel<Config>, moe_launch.hpp): same inputs as
 // FlavorPrepareFn, minus the error (a decode decline is routine: the flavor path runs the
@@ -1316,6 +1279,7 @@ using DecodePrepareFn = bool (*)(MoeSetup const &setup, const void *vendor_tm, M
 struct Flavor {
   FlavorGeom      geom;
   FlavorPrepareFn prepare;
+  FlavorSelectFn  select;
 };
 
 // One dtype's registered kernels: every flavor (pushed one at a time, as its TU registers) and
@@ -1334,16 +1298,144 @@ inline std::map<std::string, DtypeKernels, std::less<>> &moe_flavor_registry() {
 }
 
 // Called at static-init time by the per-flavor device TUs (one per compiled flavor).
-inline void moe_register_flavor(const char *dtype, FlavorGeom geom, FlavorPrepareFn prepare) {
-  moe_flavor_registry()[std::string(dtype)].flavors.push_back({geom, prepare});
+inline void moe_register_flavor(const char *dtype, FlavorGeom geom, FlavorPrepareFn prepare, FlavorSelectFn select) {
+  moe_flavor_registry()[std::string(dtype)].flavors.push_back({geom, prepare, select});
 }
 
-// Registry lookup + pick_flavor() for `dtype`, this problem shape and device: its memory
-// configuration (query_memory_config + resolve_memory_config), device class
-// (moe_pre_setup) and Xe-core count. Returns the chosen Flavor, or nullptr if the
-// dtype has no registered flavors (sets *error).
+// What the flavor rules read about one problem.
+struct FlavorProblem {
+  std::vector<Flavor> const &flavors;
+  std::string_view dtype;
+  int E, N, K;
+  MoeRowStats const &rows;
+  MoeDevice const &device;
+
+  // Index of the first flavor whose geometry satisfies match, or -1.
+  template <class Match>
+  int find(Match match) const {
+    for (size_t i = 0; i < flavors.size(); ++i)
+      if (match(flavors[i].geom)) {
+        return int(i);
+      }
+    return -1;
+  }
+  // Whether flavor i runs the experts as Normal: always under dynamic M or with no flavor (-1).
+  bool runs_normal(int i) const {
+    auto const runs = i >= 0 ? flavors[i].geom.runs_normal_expert : nullptr;
+    return rows.is_dynamic_m || runs == nullptr || runs(rows.uniform_m, N, K, E, device);
+  }
+  bool rows_known() const { return rows.total_rows != kPlanUnknownRows; }
+  bool sku1() const { return device.device_class == DeviceClass::kVariant1; }
+};
+
+// The rules: each returns the index of the flavor it takes the problem to, or -1.
+inline int rule_whole_n(FlavorProblem const &p) {
+  const int i = p.find([](FlavorGeom const &g) { return g.is_whole_n; });
+  return i >= 0 && p.rows_known() && want_whole_n(p.dtype, p.E, p.N, p.rows.total_rows, p.sku1()) &&
+                 p.runs_normal(i)
+             ? i
+             : -1;
+}
+
+inline int rule_half(FlavorProblem const &p) {
+  int i = -1;
+  if (want_half_width_128(p.dtype, p.E, p.N, p.K, p.rows.total_rows)) {
+    i = p.find([](FlavorGeom const &g) { return g.is_half && g.blk_n == kHalfWidthNarrowBlkN; });
+  }
+  if (i < 0) {
+    i = p.find([](FlavorGeom const &g) { return g.is_half && g.blk_n != kHalfWidthNarrowBlkN; });
+  }
+  return i >= 0 && p.rows_known() &&
+                 want_half_width(p.dtype, p.E, p.N, p.K, p.rows.total_rows, p.sku1(), p.rows.is_dynamic_m) &&
+                 p.runs_normal(i)
+             ? i
+             : -1;
+}
+
+inline int rule_small_k(FlavorProblem const &p) {
+  const int i = p.find([](FlavorGeom const &g) { return g.is_small_k; });
+  if (i < 0) {
+    return -1;
+  }
+  FlavorGeom const &g = p.flavors[i].geom;
+  const bool take =
+      want_small_k(p.N, p.K, g.blk_m, g.blk_k, p.E, p.rows.is_dynamic_m, p.runs_normal(i), p.rows.total_rows);
+  return take ? i : -1;
+}
+
+inline bool is_narrow_flavor(FlavorGeom const &g) {
+  return !g.is_small_k && !g.is_half && !g.is_whole_n && g.blk_n != kFamilyBlkN;
+}
+
+// The narrow flavor's BLK_N for the problem, or 0. They only replace the family's 512-wide Normal
+// tile (the family's Tiny and Mid kinds already run 256 wide), so a uniform M the family runs as
+// Tiny or Mid keeps the family. fp8 block: 256 wide, except at N >= 2048, K <= 1024 and 64+ rows
+// an expert, and over kFp8BlockNarrowMaxWork multiply-adds (total rows x N x K).
+inline constexpr int64_t kFp8BlockNarrowMaxWork = 250'000'000'000;
+inline int narrow_width(FlavorProblem const &p) {
+  if (p.dtype == "fp8_block_moe") {
+    const bool known = p.rows_known();
+    const bool wide = (p.N >= 2048 && p.K <= 1024 && known && p.rows.total_rows >= int64_t(p.E) * 64) ||
+                      (known && p.rows.total_rows * int64_t(p.N) * p.K > kFp8BlockNarrowMaxWork);
+    return wide ? 0 : kNarrowUnderfilledN;
+  }
+  if (!p.runs_normal(p.find([](FlavorGeom const &g) { return g.blk_n == kFamilyBlkN; }))) {
+    return 0;
+  }
+  int widths[8];
+  int count = 0;
+  for (Flavor const &f : p.flavors)
+    if (is_narrow_flavor(f.geom) && count < 8 && std::find(widths, widths + count, f.geom.blk_n) == widths + count) {
+      widths[count++] = f.geom.blk_n;
+    }
+  const int width = pick_narrow_n(p.N, widths, count);
+  if (width == 0 && narrow_underfilled(p.dtype, p.N, p.K, p.rows.total_rows, p.device.sm_count)) {
+    return kNarrowUnderfilledN;
+  }
+  return width;
+}
+
+inline int rule_narrow(FlavorProblem const &p) {
+  const int width = narrow_width(p);
+  return width ? p.find([&](FlavorGeom const &g) { return is_narrow_flavor(g) && g.blk_n == width; }) : -1;
+}
+
+using FlavorRule = int (*)(FlavorProblem const &);
+inline constexpr FlavorRule kFlavorRules[] = {rule_whole_n, rule_half, rule_small_k, rule_narrow};
+
+// The 512-wide family: the mxfp4 BigK variant on a small-work grid, and the mid BLK_N
+// (mid_tile_n) when compiled; else the first flavor.
+inline int family_flavor(FlavorProblem const &p) {
+  const bool bigk = p.dtype == "mxfp4_moe" && want_mxfp4_bigk(p.E, p.N, p.K, p.device.memory_config);
+  const int mid_n = mid_tile_n(p.N);
+  int i = p.find([&](FlavorGeom const &g) { return g.blk_n == kFamilyBlkN && g.is_bigk == bigk && g.mid_n == mid_n; });
+  if (i < 0) {
+    i = p.find([&](FlavorGeom const &g) { return g.blk_n == kFamilyBlkN && g.is_bigk == bigk; });
+  }
+  return std::max(i, 0);
+}
+
+// The flavor for this problem, as an index into a non-empty `flavors`, with its kernel in *kernel:
+// the first rule's flavor whose kernel is compiled, else the family's (prepare_kernel rejects it
+// if not compiled).
+inline int pick_flavor(std::vector<Flavor> const &flavors, std::string_view dtype, int E, int N, int K,
+                       MoeRowStats const &rows, MoeDevice const &device, bool bias, GreedyKernel *kernel) {
+  const FlavorProblem p{flavors, dtype, E, N, K, rows, device};
+  for (FlavorRule rule : kFlavorRules) {
+    if (const int i = rule(p); i >= 0 && flavors[i].select(E, N, K, rows, device, bias, kernel)) {
+      return i;
+    }
+  }
+  const int i = family_flavor(p);
+  flavors[i].select(E, N, K, rows, device, bias, kernel);
+  return i;
+}
+
+// Registry lookup + pick_flavor for `dtype`, this problem shape, device and bias. Returns the
+// chosen Flavor with its kernel in *kernel, or nullptr if the dtype has no registered flavors
+// (sets *error).
 inline const Flavor *select_flavor(const char *dtype, int E, int N, int K, MoeRowStats const &rows,
-                                   MoeDevice const &device, std::string *error) {
+                                   MoeDevice const &device, bool bias, GreedyKernel *kernel, std::string *error) {
   auto &registry = moe_flavor_registry();
   auto it = registry.find(std::string_view(dtype));
   if (it == registry.end() || it->second.flavors.empty()) {
@@ -1353,33 +1445,45 @@ inline const Flavor *select_flavor(const char *dtype, int E, int N, int K, MoeRo
     return nullptr;
   }
   auto const &flavors = it->second.flavors;
-  // Read the flavors in place; project each to its geom (no copy of the list).
-  const int index = pick_flavor(
-      flavors, [](Flavor const &f) -> FlavorGeom const & { return f.geom; },
-      dtype, E, N, K, rows, device);
-  return &flavors[index];
+  return &flavors[pick_flavor(flavors, dtype, E, N, K, rows, device, bias, kernel)];
 }
 
 ///////////////////////////////////////////////////////////////////////////////////////////////////
-// DECODE GATE. The decode kernel's launch choice (xe_moe_gemm_decode.hpp, moe_launch.hpp),
-// host-only: vLLM's try_launch_decode_tile (xe_moe_gemm_greedy.hpp) decision tree, minus its
-// MXFP4 shared-plan read-in and dynamic scheduler, which this repository has neither of.
+// 4. DECODE GATE. Whether a launch takes the decode kernel (xe_moe_gemm_decode.hpp,
+// moe_launch.hpp) and with which grid, tile width and K split; decided on the host.
 ///////////////////////////////////////////////////////////////////////////////////////////////////
 
-// The per-dtype constants of the choice (vLLM GreedyTraits' Decode* members).
+// The decode dtypes with rules of their own (kDecodeRules). W4A8 (mxfp4 x mxfp8) is kOther.
+enum class DecodeDtype { kTensor, kMxfp8, kMxfp4, kFp8Block, kOther };
+
+// One decode dtype's numbers.
+struct DecodeRule {
+  int long_k_min_tiles;          // DecodeRotateMinKTiles: the long-K grid's minimum K-tile count
+  int64_t narrow_max_rows_320;   // DecodeNarrowMaxRows320: direct grid, N in (256, 320]
+  int64_t narrow_max_rows_384;   // DecodeNarrowMaxRows384: direct grid, N in (320, 384]
+  int64_t narrow_tail_max_rows;  // DecodeNarrowTailMaxRows: direct grid, ragged last tile
+  int min_per_core;              // workgroups a core the packed grid keeps over a spilled LLC
+  int short_k_max_k;             // the short-K rule's largest K
+};
+inline constexpr DecodeRule kDecodeRules[] = {
+    {32, std::numeric_limits<int64_t>::max(), 80, 0, 1, 1024},   // kTensor
+    {16, 160, 80, 0, 1, 384},                                    // kMxfp8
+    {16, 0, 0, 320, 1, 1024},                                    // kMxfp4
+    {16, 0, 0, 0, 2, 384},                                       // kFp8Block
+    {16, 0, 0, 0, 1, 1024},                                      // kOther
+};
+
+// A Config's decode facts (decode_traits_for, moe_launch.hpp).
 struct MoeDecodeTraits {
-  int k_tile = 0;                     // DecodeK: the dtype's tile K
-  int b_bits = 0;                     // bits of one B element
-  bool mx = false;                    // MX block scales (mxfp8, mxfp4): one ue8m0 per 32 B elements
-  bool mxfp4 = false;
-  bool mx_wide = false;               // the MX one-tile-a-core grid (mxfp8, mxfp4)
-  bool long_k_eligible = true;        // the long-K pack rule (block FP8 and INT4 x INT8 skip it)
-  int long_k_min_tiles = 16;          // DecodeRotateMinKTiles: the long-K grid's minimum K-tile count
-  int64_t narrow_max_rows_320 = 0;    // DecodeNarrowMaxRows320: direct grid, N in (256, 320]
-  int64_t narrow_max_rows_384 = 0;    // DecodeNarrowMaxRows384: direct grid, N in (320, 384]
-  int64_t narrow_tail_max_rows = 0;   // DecodeNarrowTailMaxRows: direct grid, ragged last tile
-  int min_per_core = 1;                // workgroups a core the packed grid keeps over a spilled LLC
-  int short_k_max_k = 1024;           // the short-K rule's largest K
+  DecodeDtype dtype = DecodeDtype::kOther;
+  int k_tile = 0;                // DecodeK: the dtype's tile K
+  int b_bits = 0;                // bits of one B element
+  bool mx = false;               // MX block scales: one ue8m0 per 32 B elements
+  bool long_k_eligible = true;   // the long-K pack rule (block FP8 and INT4 x INT8 skip it)
+  constexpr DecodeRule const &rule() const { return kDecodeRules[int(dtype)]; }
+  constexpr bool is(DecodeDtype d) const { return dtype == d; }
+  // The MX one-tile-a-core grid.
+  constexpr bool mx_wide() const { return is(DecodeDtype::kMxfp4) || is(DecodeDtype::kMxfp8); }
 };
 
 // One decode launch: tile width, grid kind, prefetch distance, workgroups.
@@ -1388,6 +1492,10 @@ struct MoeDecodeChoice {
   bool direct = false;
   int prefetch = 0;    // K tiles: kMoeDecodePrefetch, kMoeDecodeNarrowPrefetch or kMoeDecodeWidePrefetch
   int64_t grid = 0;
+  bool chunked = false;  // direct grid of (kMoeDecodeChunkRows-row chunk, N tile) workgroups
+  bool wide = false;  // packed grid of kMoeDecodeWideN tiles, at most kMoeDecodeWideMaxRows rows
+  int k_groups = 1;    // subgroup groups splitting the K loop (kMxfp4KSplitGroups)
+  bool steal = false;  // packed persistent grid: tiles past the grid from the atomic tile counter
 };
 
 inline constexpr int kMoeDecodeN = 256;
@@ -1396,10 +1504,38 @@ inline constexpr int kMoeDecodePrefetch = 2;
 inline constexpr int kMoeDecodeNarrowPrefetch = 4;   // the half-width tile keeps the full tile's bytes in flight
 inline constexpr int kMoeDecodeWidePrefetch = 1;     // the MX one-tile-a-core grid
 inline constexpr int kMoeDecodeMinKTiles = 16;
-inline constexpr int64_t kMoeDecodeMaxRows = 128;    // is_decode_shape
 inline constexpr int kMxfp4GenericMaxExperts = 8;
+// MXFP4 over many experts and a short K loop: the half-width tile, kMoeDecodeN * 2 / kMoeDecodeNarrowN
+// workgroups a core, where the one-workgroup-a-core grid declines.
+inline constexpr int kMxfp4ShortKDecodeMinExperts = 256;
+inline constexpr int kMxfp4ShortKDecodeMaxKTiles = 4;
+
+// The chunked short-K grid: up to 128 experts and 128 rows, K a multiple of 64 up to 256, or up
+// to 768 at 16 rows and 16 x 768 row-K elements.
+inline constexpr int kMoeDecodeChunkRows = 32;
+inline constexpr int kMoeDecodeChunkSubgroups = 4;
+inline constexpr int kMoeDecodeChunkMaxExperts = 128;
+inline constexpr int kMoeDecodeChunkMaxK = 256;
+inline constexpr int kMoeDecodeChunkMidMaxK = 768;
+inline constexpr int64_t kMoeDecodeChunkMidMaxRows = 16;
+
+// MXFP4 at most 32 rows, K a multiple of 128 up to 4 K tiles, N a multiple of 512 and at least 64
+// 512-wide tiles: a persistent packed grid of 512-wide tiles, two workgroups a core.
+inline constexpr int kMoeDecodeWideN = 512;
+inline constexpr int kMoeDecodeWideSubgroups = 16;
+inline constexpr int kMoeDecodeWideMaxRows = 32;
+inline constexpr int kMoeDecodeWideMaxKTiles = 4;
+inline constexpr int64_t kMoeDecodeWideMinTiles = 64;
+
+// MXFP4 K split: at most 16 rows over at most 128 experts, a K loop of 32+ tiles splitting evenly,
+// N a multiple of the 128-wide tile up to 1024. Two groups of 8 subgroups each run half the K loop.
+inline constexpr int kMxfp4KSplitGroups = 2;
+inline constexpr int64_t kMxfp4KSplitMaxRows = 16;
+inline constexpr int kMxfp4KSplitMaxExperts = 128;
+inline constexpr int kMxfp4KSplitMinKTiles = 32;
+inline constexpr int kMxfp4KSplitMaxN = 1024;
 // Short K (k <= short_k_max_k) over many experts: the half-width planned tile, when no expert can
-// hold more than kMoeDecodeMaxRows rows (max_rows).
+// hold more than kDecodeMaxRows rows (max_rows).
 inline constexpr int kMoeDecodeShortKMinExperts = 128;
 
 // Plan-free decode: more than kNoPlanMinRows rows, at most kNoPlanRowsPerExpert a group.
@@ -1412,10 +1548,6 @@ inline constexpr int kNoPlanPackMinRows = 32;
 inline constexpr int kNoPlanShortGridMinPerWorker = 2;
 inline constexpr int kNoPlanShortGridPerWorker = 8;
 inline constexpr int64_t kNoPlanHeavyTileBytes = int64_t(3) << 19;
-// Over kMoeDecodeMaxRows rows, each workgroup of the plan-free grid streams one expert's whole K
-// for its columns. Past 2 KiB of weight per column that is plain weight streaming, which the
-// generic kernel's one-workgroup-a-core grid reads faster.
-inline constexpr int64_t kNoPlanMaxColumnBytes = 2048;
 
 constexpr bool is_noplan_decode(int64_t total_rows, int groups, int64_t n_tiles, int64_t k_tiles) {
   return total_rows > kNoPlanMinRows && total_rows <= int64_t(groups) * kNoPlanRowsPerExpert &&
@@ -1437,92 +1569,199 @@ constexpr int decode_workers(int cores, int64_t tiles, int per_core) {
   return int(std::min<int64_t>(int64_t(cores) * per_core, std::max<int64_t>(1, tiles)));
 }
 
-// The launch for `groups` experts holding `total_rows` rows (`uniform_m`: the same count each) of an N x K GEMM on `cores` Xe cores
-// with an `llc_bytes` LLC, or none: the generic kernel runs it. `max_rows`: the most rows one expert
-// can hold (MoeRowStats::max_rows), -1 when unknown.
-inline std::optional<MoeDecodeChoice> moe_decode_choice(MoeDecodeTraits const &t, int groups,
-                                                        int64_t total_rows, bool uniform_m, int n, int k,
-                                                        int cores, int64_t llc_bytes, int64_t max_rows = -1) {
-  const int64_t k_tiles = (k + t.k_tile - 1) / t.k_tile;
-  const int64_t n_tiles = (n + kMoeDecodeN - 1) / kMoeDecodeN;
-  const int64_t live = std::min<int64_t>(groups, total_rows);
-  const int64_t weight_bytes = decode_weight_bytes(t, groups, total_rows, n, k);
-  const bool spills = weight_bytes > llc_bytes;
-  const bool long_k = t.long_k_eligible && k_tiles >= t.long_k_min_tiles;
-  if (total_rows <= 0) {
-    return std::nullopt;
-  }
-  // Even M only: a K loop shorter than the prefetch, or MXFP4 over few experts, runs faster on the
-  // generic kernel. With uneven M the decode kernel skips the empty experts and wins.
-  if (uniform_m && (k < kMoeDecodePrefetch * t.k_tile || (t.mxfp4 && groups <= kMxfp4GenericMaxExperts))) {
-    return std::nullopt;
-  }
+// One decode launch's sizes: `groups` experts holding `total_rows` rows of an n x k GEMM on `cores`
+// Xe cores with an `llc_bytes` LLC.
+struct DecodeProblem {
+  int groups;
+  int64_t total_rows;
+  int n, k, cores;
+  int64_t llc_bytes;
+  int64_t live = 0, k_tiles = 0, n_tiles = 0, weight_bytes = 0;
+  bool spills = false;
+};
 
-  if (is_noplan_decode(total_rows, groups, n_tiles, k_tiles)) {
-    if (total_rows > kMoeDecodeMaxRows && decode_weight_bytes(t, 1, 1, 1, k) > kNoPlanMaxColumnBytes) {
-      return std::nullopt;
-    }
-    // A long, spilled K loop favors a tighter K-tile pack (fewer tiles grouped together) over
-    // doubling it.
-    const bool long_spilling_k = long_k && spills;
-    const int64_t pack_k_tiles =
-        !long_spilling_k && t.k_tile >= 64 && total_rows >= kNoPlanPackMinRows ? 2 * k_tiles : k_tiles;
-    if (groups * n_tiles > kNoPlanPackTilesPerKTile * pack_k_tiles) {
-      const int tail = n % kMoeDecodeN;
-      const int64_t narrow_max_rows = n <= 256 ? 0
-                                      : n <= 320 ? t.narrow_max_rows_320
-                                      : n <= 384 ? t.narrow_max_rows_384
-                                                 : 0;
-      const bool narrow = (total_rows <= t.narrow_tail_max_rows && n > 2 * kMoeDecodeN && tail > 0 &&
-                           tail <= kMoeDecodeN / 2) ||
-                          total_rows <= narrow_max_rows;
-      const int tile_n = narrow ? kMoeDecodeNarrowN : kMoeDecodeN;
-      return MoeDecodeChoice{tile_n, true, kMoeDecodePrefetch, int64_t(groups) * ((n + tile_n - 1) / tile_n)};
-    }
-    // Heavy tiles over a spilled LLC: one persistent workgroup a core.
-    const int64_t packed = live * n_tiles;
-    const bool short_heavy = packed >= int64_t(kNoPlanShortGridMinPerWorker) * cores &&
-                             packed <= int64_t(kNoPlanShortGridPerWorker) * cores &&
-                             weight_bytes >= kNoPlanHeavyTileBytes * packed;
-    const bool persistent = short_heavy && decode_per_core(llc_bytes, weight_bytes, kMoeDecodeN) == 1;
+inline DecodeProblem decode_problem(MoeDecodeTraits const &t, int groups, int64_t total_rows, int n, int k, int cores,
+                                    int64_t llc_bytes) {
+  DecodeProblem p{groups, total_rows, n, k, cores, llc_bytes};
+  p.live = std::min<int64_t>(groups, total_rows);
+  p.k_tiles = (k + t.k_tile - 1) / t.k_tile;
+  p.n_tiles = (n + kMoeDecodeN - 1) / kMoeDecodeN;
+  p.weight_bytes = decode_weight_bytes(t, groups, total_rows, n, k);
+  p.spills = p.weight_bytes > llc_bytes;
+  return p;
+}
+
+// The half-width packed grid over the live experts, per_core workgroups a core.
+inline MoeDecodeChoice decode_narrow_grid(DecodeProblem const &p, int per_core) {
+  const int64_t tiles = p.live * ((p.n + kMoeDecodeNarrowN - 1) / kMoeDecodeNarrowN);
+  return MoeDecodeChoice{kMoeDecodeNarrowN, false, kMoeDecodeNarrowPrefetch, decode_workers(p.cores, tiles, per_core)};
+}
+
+// mxfp8's chunked direct grid and mxfp4's 512-wide grid.
+inline std::optional<MoeDecodeChoice> decode_short_k(MoeDecodeTraits const &t, DecodeProblem const &p) {
+  const int n = p.n, k = p.k;
+  const int64_t total_rows = p.total_rows;
+  if (t.is(DecodeDtype::kMxfp8) && p.groups <= kMoeDecodeChunkMaxExperts && k % 64 == 0 && n % kMoeDecodeN == 0 &&
+      total_rows <= kDecodeMaxRows &&
+      (k <= kMoeDecodeChunkMaxK || (k <= kMoeDecodeChunkMidMaxK && total_rows <= kMoeDecodeChunkMidMaxRows &&
+                                    total_rows * k <= kMoeDecodeChunkMidMaxRows * kMoeDecodeChunkMidMaxK))) {
+    // live experts hold at most live + (total_rows - live) / kMoeDecodeChunkRows chunks
+    const int64_t slots = p.live + (total_rows - p.live) / kMoeDecodeChunkRows;
+    return MoeDecodeChoice{kMoeDecodeN, true, kMoeDecodePrefetch, slots * p.n_tiles, true};
+  }
+  if (t.is(DecodeDtype::kMxfp4) && total_rows <= kMoeDecodeWideMaxRows && k % t.k_tile == 0 &&
+      p.k_tiles <= kMoeDecodeWideMaxKTiles && n % kMoeDecodeWideN == 0 &&
+      p.live * (n / kMoeDecodeWideN) >= kMoeDecodeWideMinTiles) {
+    return MoeDecodeChoice{kMoeDecodeWideN, false, kMoeDecodePrefetch, 2 * int64_t(p.cores), false, true};
+  }
+  return std::nullopt;
+}
+
+// The mxfp4 K split: the packed grid over the live experts while they are at most an eighth of
+// the experts, else the direct grid over all of them. It has no bias epilogue.
+inline std::optional<MoeDecodeChoice> decode_k_split(MoeDecodeTraits const &t, DecodeProblem const &p) {
+  if (!t.is(DecodeDtype::kMxfp4) || p.total_rows > kMxfp4KSplitMaxRows || p.groups > kMxfp4KSplitMaxExperts ||
+      p.k % (kMxfp4KSplitGroups * t.k_tile) != 0 || p.k_tiles < kMxfp4KSplitMinKTiles ||
+      p.n % kMoeDecodeNarrowN != 0 || p.n > kMxfp4KSplitMaxN) {
+    return std::nullopt;
+  }
+  const bool packed = 8 * p.live <= p.groups;
+  return MoeDecodeChoice{kMoeDecodeNarrowN, !packed, kMoeDecodePrefetch,
+                         (packed ? p.live : p.groups) * (p.n / kMoeDecodeNarrowN), false, false, kMxfp4KSplitGroups};
+}
+
+// The plan-free grid (is_noplan_decode).
+inline MoeDecodeChoice decode_no_plan(MoeDecodeTraits const &t, DecodeProblem const &p) {
+  const DecodeRule &r = t.rule();
+  const int n = p.n;
+  // A long, spilled K loop favors a tighter K-tile pack (fewer tiles grouped together) over
+  // doubling it.
+  const bool long_spilling_k = t.long_k_eligible && p.k_tiles >= r.long_k_min_tiles && p.spills;
+  const int64_t pack_k_tiles =
+      !long_spilling_k && t.k_tile >= 64 && p.total_rows >= kNoPlanPackMinRows ? 2 * p.k_tiles : p.k_tiles;
+  if (p.groups * p.n_tiles > kNoPlanPackTilesPerKTile * pack_k_tiles) {
+    const int tail = n % kMoeDecodeN;
+    const int64_t narrow_max_rows = n <= 256   ? 0
+                                    : n <= 320 ? r.narrow_max_rows_320
+                                    : n <= 384 ? r.narrow_max_rows_384
+                                               : 0;
+    const bool narrow = (p.total_rows <= r.narrow_tail_max_rows && n > 2 * kMoeDecodeN && tail > 0 &&
+                         tail <= kMoeDecodeN / 2) ||
+                        p.total_rows <= narrow_max_rows;
+    const int tile_n = narrow ? kMoeDecodeNarrowN : kMoeDecodeN;
+    return MoeDecodeChoice{tile_n, true, kMoeDecodePrefetch, int64_t(p.groups) * ((n + tile_n - 1) / tile_n)};
+  }
+  // fp8 block: the half-width tile, twice the workgroups (the 256-wide tile underfills the cores).
+  if (t.is(DecodeDtype::kFp8Block)) {
+    return MoeDecodeChoice{kMoeDecodeNarrowN, false, kMoeDecodeNarrowPrefetch,
+                           p.live * ((n + kMoeDecodeNarrowN - 1) / kMoeDecodeNarrowN)};
+  }
+  // Heavy tiles, or an expert that may hold many more rows than the rest, over a spilled LLC:
+  // one persistent workgroup a core, the tiles past the grid handed out by the tile counter.
+  const int64_t packed = p.live * p.n_tiles;
+  const bool short_heavy = packed >= int64_t(kNoPlanShortGridMinPerWorker) * p.cores &&
+                           packed <= int64_t(kNoPlanShortGridPerWorker) * p.cores &&
+                           p.weight_bytes >= kNoPlanHeavyTileBytes * packed;
+  const bool heavy_expert = p.total_rows > 64 && p.total_rows > int64_t(p.groups) * 4;
+  const bool persistent =
+      (short_heavy || heavy_expert) && decode_per_core(p.llc_bytes, p.weight_bytes, kMoeDecodeN) == 1;
+  const int64_t grid = persistent ? std::min<int64_t>(p.cores, packed) : packed;
+  return MoeDecodeChoice{kMoeDecodeN, false, kMoeDecodePrefetch, grid, false, false, 1, grid < packed};
+}
+
+// A dynamic-M launch over kDecodeMaxRows rows whose experts hold at most kDecodeMaxRows rows each
+// (MoeRowStats::max_rows): the packed kernel over the live experts' N tiles. mxfp4 / mxfp8 at
+// K <= kBoundedDecodeMxNoneMaxK with one workgroup a core and a K loop under kMoeDecodeMinKTiles
+// take the half-width tile at short K over many experts, else none.
+inline constexpr int kBoundedDecodeMxNoneMaxK = 512;
+// Two workgroups a core at K <= this: bf16 / fp16 to 256, fp8 tensor to 512.
+inline constexpr int kBoundedDecodeTwoPerCoreMaxK16 = 256;
+inline constexpr int kBoundedDecodeTwoPerCoreMaxK8 = 512;
+inline std::optional<MoeDecodeChoice> decode_bounded(MoeDecodeTraits const &t, DecodeProblem const &p) {
+  const int two_per_core_max_k = t.b_bits == 16            ? kBoundedDecodeTwoPerCoreMaxK16
+                                 : !t.mx && t.b_bits == 8 ? kBoundedDecodeTwoPerCoreMaxK8
+                                                          : 0;
+  const int per_core = std::max({decode_per_core(p.llc_bytes, p.weight_bytes, kMoeDecodeN), t.rule().min_per_core,
+                                 p.k <= two_per_core_max_k ? 2 : 1});
+  if (!(t.mx_wide() && p.k <= kBoundedDecodeMxNoneMaxK && per_core == 1 && p.k < kMoeDecodeMinKTiles * t.k_tile)) {
     return MoeDecodeChoice{kMoeDecodeN, false, kMoeDecodePrefetch,
-                           persistent ? std::min<int64_t>(cores, packed) : packed};
+                           decode_workers(p.cores, p.live * p.n_tiles, per_core)};
   }
-  if (total_rows > kMoeDecodeMaxRows) {
-    if (!uniform_m && k <= t.short_k_max_k && groups >= kMoeDecodeShortKMinExperts &&
-        max_rows >= 0 && max_rows <= kMoeDecodeMaxRows) {
-      const int64_t narrow_tiles = live * ((n + kMoeDecodeNarrowN - 1) / kMoeDecodeNarrowN);
-      return MoeDecodeChoice{kMoeDecodeNarrowN, false, kMoeDecodeNarrowPrefetch,
-                             int64_t(decode_workers(cores, narrow_tiles, 512 / kMoeDecodeNarrowN))};
-    }
-    return std::nullopt;
+  if (p.k <= t.rule().short_k_max_k && p.groups >= kMoeDecodeShortKMinExperts) {
+    return decode_narrow_grid(p, 512 / kMoeDecodeNarrowN);
   }
+  return std::nullopt;
+}
 
-  const int64_t tiles = live * n_tiles;
+// At most kDecodeMaxRows rows: the packed grid over the live experts' N tiles.
+inline std::optional<MoeDecodeChoice> decode_packed(MoeDecodeTraits const &t, DecodeProblem const &p) {
+  const int n = p.n, k = p.k, cores = p.cores;
+  const bool mxfp4 = t.is(DecodeDtype::kMxfp4);
+  const int64_t tiles = p.live * p.n_tiles;
   // MX: a grid of one full-width tile a core, one K tile of prefetch.
-  if (t.mx_wide && n % kMoeDecodeN == 0 && (t.mxfp4 || k >= 4096) &&
-      k_tiles >= t.long_k_min_tiles) {
-    const bool fills = t.mxfp4 ? tiles == cores : 4 * tiles >= 3 * int64_t(cores);
-    const bool prefers_heavy_tile_grid = tiles == cores && spills && weight_bytes >= kNoPlanHeavyTileBytes * tiles;
+  if (t.mx_wide() && n % kMoeDecodeN == 0 && (mxfp4 || k >= 4096) && p.k_tiles >= t.rule().long_k_min_tiles) {
+    const bool fills = mxfp4 ? tiles == cores : 4 * tiles >= 3 * int64_t(cores);
+    const bool prefers_heavy_tile_grid =
+        tiles == cores && p.spills && p.weight_bytes >= kNoPlanHeavyTileBytes * tiles;
     if (tiles <= cores && fills && !prefers_heavy_tile_grid) {
       return MoeDecodeChoice{kMoeDecodeN, false, kMoeDecodeWidePrefetch, tiles};
     }
   }
-  const int per_core = decode_per_core(llc_bytes, weight_bytes, kMoeDecodeN);
-  const int workers = decode_workers(cores, tiles, std::max(per_core, t.min_per_core));
+  // bf16 / fp8 tensor at K <= 512: two workgroups a core.
+  const int per_core = std::max(decode_per_core(p.llc_bytes, p.weight_bytes, kMoeDecodeN),
+                                !t.mx && t.b_bits >= 8 && k <= 512 ? 2 : 1);
   // One workgroup a core: the decode tile has to earn the half-empty core with a long enough K loop.
   if (per_core == 1 && k < kMoeDecodeMinKTiles * t.k_tile) {
+    if (mxfp4 && p.groups >= kMxfp4ShortKDecodeMinExperts && p.k_tiles <= kMxfp4ShortKDecodeMaxKTiles) {
+      return decode_narrow_grid(p, 2 * kMoeDecodeN / kMoeDecodeNarrowN);
+    }
     return std::nullopt;
   }
   // Fewer tiles than cores: the half-width tile spreads the same subgroups over twice the cores
   // (weights read once a launch come from DRAM).
   if (tiles < cores) {
-    const int64_t narrow_tiles = live * ((n + kMoeDecodeNarrowN - 1) / kMoeDecodeNarrowN);
-    const int narrow_workers =
-        decode_workers(cores, narrow_tiles, decode_per_core(llc_bytes, weight_bytes, kMoeDecodeNarrowN));
-    return MoeDecodeChoice{kMoeDecodeNarrowN, false, kMoeDecodeNarrowPrefetch, narrow_workers};
+    return decode_narrow_grid(p, decode_per_core(p.llc_bytes, p.weight_bytes, kMoeDecodeNarrowN));
   }
-  return MoeDecodeChoice{kMoeDecodeN, false, kMoeDecodePrefetch, workers};
+  return MoeDecodeChoice{kMoeDecodeN, false, kMoeDecodePrefetch,
+                         decode_workers(cores, tiles, std::max(per_core, t.rule().min_per_core))};
+}
+
+// The launch for `groups` experts holding `total_rows` rows (`uniform_m`: the same count each) of
+// an N x K GEMM on `cores` Xe cores with an `llc_bytes` LLC, or none: the generic kernel runs it.
+// `bias`: the launch adds an epilogue bias. `max_rows`: the most rows one expert can hold
+// (MoeRowStats::max_rows), -1 when unknown.
+inline std::optional<MoeDecodeChoice> moe_decode_choice(MoeDecodeTraits const &t, int groups,
+                                                        int64_t total_rows, bool uniform_m, int n, int k,
+                                                        int cores, int64_t llc_bytes, bool bias,
+                                                        int64_t max_rows = -1) {
+  if (total_rows <= 0) {
+    return std::nullopt;
+  }
+  const DecodeProblem p = decode_problem(t, groups, total_rows, n, k, cores, llc_bytes);
+  if (auto choice = decode_short_k(t, p)) {
+    return choice;
+  }
+  // Even M only: a K loop shorter than the prefetch, or MXFP4 over few experts, runs faster on the
+  // generic kernel. With uneven M the decode kernel skips the empty experts and wins.
+  if (uniform_m &&
+      (k < kMoeDecodePrefetch * t.k_tile || (t.is(DecodeDtype::kMxfp4) && groups <= kMxfp4GenericMaxExperts))) {
+    return std::nullopt;
+  }
+  if (!bias) {
+    if (auto choice = decode_k_split(t, p)) {
+      return choice;
+    }
+  }
+  if (is_noplan_decode(total_rows, groups, p.n_tiles, p.k_tiles)) {
+    return decode_no_plan(t, p);
+  }
+  if (total_rows > kDecodeMaxRows) {
+    if (uniform_m || max_rows < 0 || max_rows > kDecodeMaxRows) {
+      return std::nullopt;
+    }
+    return decode_bounded(t, p);
+  }
+  return decode_packed(t, p);
 }
 
 // DECODE REGISTRY. One decode prepare fn per dtype (CUTLASS_MOE_REGISTER_DECODE, moe_launch.hpp),

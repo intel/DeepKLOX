@@ -19,8 +19,14 @@ bool aligned64(const at::Tensor &t) {
 template <int HeadDim>
 void dispatch_fp8(int64_t ratio, const QsaFp8Params &params) {
   DISPATCH_QSA_HEAD_GROUP_NUM(ratio, HEAD_GROUP_NUM, [&] {
-    run_qsa_fp8_sparse_prefill<QsaSparseAttnTraits<HeadDim, HEAD_GROUP_NUM>>(
-        params);
+    if constexpr (HEAD_GROUP_NUM == 3 || HEAD_GROUP_NUM == 6 ||
+                  HEAD_GROUP_NUM == 12 || HEAD_GROUP_NUM == 16) {
+      run_qsa_fp8_sparse_prefill<QsaSparseAttnTraits<HeadDim, HEAD_GROUP_NUM>>(
+          params);
+    } else {
+      TORCH_CHECK(false, "qsa_fp8_sparse_prefill does not support head group ",
+                  HEAD_GROUP_NUM);
+    }
   });
 }
 } // namespace

@@ -19,7 +19,7 @@ from .mha_test_utils import (
     skip_if_head_dim_unsupported,
     skip_if_page_size_unsupported,
 )
-from .utils import get_scope_params
+from .utils import get_scope_params, get_test_scope
 
 FULL_SCOPE_PARAMS = {
     "default": {
@@ -75,7 +75,16 @@ def mode_id(mode):
 
 
 def _run_decode_shape(
-    kind, head_size, mode, shape, kv_layout="nhd", q_layout="nhd"
+    kind,
+    head_size,
+    mode,
+    shape,
+    kv_layout="nhd",
+    q_layout="nhd",
+    *,
+    replay=False,
+    spare_pages=3,
+    tail_sentinel=False,
 ) -> None:
     query_len, num_splits = mode
     batch, num_query_heads, num_kv_heads, kv_len, page_size = shape
@@ -88,6 +97,10 @@ def _run_decode_shape(
     q = torch.randn(batch, query_len, num_query_heads, head_size) / 5
     k = torch.randn(batch, kv_len, num_kv_heads, head_size) / 5
     v = torch.randn(batch, kv_len, num_kv_heads, head_size) / 5
+    if tail_sentinel:
+        # Offset softmax dilution in one channel: dropping the tail gives 0 instead of ~1.
+        v[..., 0] = 0
+        v[:, -1, :, 0] = kv_len
     data = QuantizedMha(kind, q, k, v)
     q_in = data.q
     if q_layout == "hnd":
@@ -98,7 +111,17 @@ def _run_decode_shape(
         data.v.reshape(-1, num_kv_heads, data.v.shape[-1]),
         [kv_len] * batch,
         page_size=page_size,
+        spare_pages=spare_pages,
     )
+    if kv_layout == "padded_hnd":
+
+        def padded_pool(cache):
+            pages, rows, heads, dim = cache.shape
+            pool = cache.new_empty((heads, pages * rows + 256, dim))
+            view = pool[:, :-256].unflatten(1, (pages, rows)).permute(1, 2, 0, 3)
+            return view.copy_(cache)
+
+        k_cache, v_cache = padded_pool(k_cache), padded_pool(v_cache)
     out = torch.empty(
         batch, query_len, num_query_heads, head_size, dtype=torch.bfloat16
     )
@@ -111,7 +134,7 @@ def _run_decode_shape(
         intermediate_dtype=data.intermediate_dtype,
     )
 
-    with skip_if_page_size_unsupported():
+    def run():
         output, _, _, _ = _flash_attn_forward(
             q_in,
             k_cache,
@@ -125,10 +148,30 @@ def _run_decode_shape(
             num_splits=num_splits,
             **data.kwargs,
         )
+        return output
 
+    with skip_if_page_size_unsupported():
+        output = run()
     torch.testing.assert_close(
         output.float().cpu(), expected.float(), atol=data.atol, rtol=data.rtol
     )
+    if replay:
+        side = torch.xpu.Stream()
+        side.wait_stream(torch.xpu.current_stream())
+        with torch.xpu.stream(side):
+            run()
+        torch.xpu.current_stream().wait_stream(side)
+        graph = torch.xpu.XPUGraph()
+        with torch.xpu.graph(graph, stream=side):
+            static_out = run()
+        # Negating V leaves the attention weights unchanged and negates the reference.
+        v_cache.neg_()
+        static_out.fill_(float("nan"))
+        graph.replay()
+        torch.xpu.synchronize()
+        torch.testing.assert_close(
+            static_out.float().cpu(), -expected.float(), atol=data.atol, rtol=data.rtol
+        )
     torch.xpu.empty_cache()
 
 
@@ -139,6 +182,50 @@ def _run_decode_shape(
 @torch.inference_mode()
 def test_flash_mha_decode_shapes(kind, head_size, mode, shape) -> None:
     _run_decode_shape(kind, head_size, mode, shape)
+
+
+_PACKED_GQA_CASES = [
+    ((16, 32, 4, 513, 512), "nhd"),
+    ((16, 32, 4, 513, 512), "padded_hnd"),
+    ((16, 32, 4, 1024, 512), "nhd"),
+    ((16, 32, 4, 1024, 512), "hnd"),
+    ((16, 32, 4, 1024, 512), "padded_hnd"),
+    ((16, 32, 4, 1025, 512), "padded_hnd"),
+    ((16, 128, 8, 512, 512), "padded_hnd"),
+    ((16, 128, 8, 513, 512), "padded_hnd"),
+    ((16, 128, 8, 1024, 256), "nhd"),
+    ((16, 128, 8, 1025, 256), "nhd"),
+]
+if get_test_scope() == "full":
+    _PACKED_GQA_CASES += [
+        ((16, 32, 4, 2048, 256), "nhd"),
+        ((16, 32, 4, 2049, 256), "nhd"),
+        ((15, 32, 4, 384, 512), "padded_hnd"),
+        ((15, 128, 8, 512, 512), "padded_hnd"),
+        ((16, 128, 8, 513, 512), "hnd"),
+        ((16, 128, 8, 512, 512), "nhd"),
+    ]
+
+
+@pytest.mark.parametrize(
+    "shape,layout",
+    _PACKED_GQA_CASES,
+    ids=[f"{shape_id(shape)}_{layout}" for shape, layout in _PACKED_GQA_CASES],
+)
+@torch.inference_mode()
+def test_flash_mha_decode_bf16_packed_gqa(shape, layout) -> None:
+    _run_decode_shape(
+        "bf16",
+        128,
+        (1, 1),
+        shape,
+        kv_layout=layout,
+        q_layout="nhd" if layout == "nhd" else "hnd",
+        replay=hasattr(torch.xpu, "XPUGraph"),
+        tail_sentinel=True,
+        # Keep the tight HND pitch a multiple of 256 KiB before adding any gap.
+        spare_pages=0,
+    )
 
 
 # Small bf16 Q + fp8 KV split-KV decode cases that also run in CI scope (hdim 128 is built there):

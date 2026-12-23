@@ -14,8 +14,23 @@
 // Namespace the MHA kernels are compiled into; keeps symbols distinct from other copies.
 #define MHA_NAMESPACE deepklox::mha
 
-// Set GRF size of kernel launch property(maximum_registers from DPC++ 2026.3, grf_size before).
-#define MHA_GRF_SIZE(N) DEEPKLOX_GRF_PROP(N)
+// Keep fixed GRF size and maximum-register launch properties distinct where supported.
+#define MHA_GRF_SIZE(N) sycl::ext::intel::experimental::grf_size<N>
+#if defined(__INTEL_LLVM_COMPILER) && __INTEL_LLVM_COMPILER >= 20260300
+#define MHA_MAX_REGISTERS(N) sycl::ext::intel::experimental::maximum_registers<N>
+#else
+#define MHA_MAX_REGISTERS(N) MHA_GRF_SIZE(N)
+#endif
+
+// Optimizer hint that `cond` holds; a no-op on host compilers without __builtin_assume (e.g. g++).
+#if defined(__has_builtin)
+#  if __has_builtin(__builtin_assume)
+#    define MHA_ASSUME(cond) __builtin_assume(cond)
+#  endif
+#endif
+#ifndef MHA_ASSUME
+#  define MHA_ASSUME(cond) ((void)0)
+#endif
 
 namespace MHA_NAMESPACE {
 

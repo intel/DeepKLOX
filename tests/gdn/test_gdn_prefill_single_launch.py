@@ -33,9 +33,9 @@ from .reference_delta_rule import (
     verify_delta_rule,
     verify_delta_rule_varlen,
 )
-from .test_gdn_prefill import _checkpoint_cu_starts, _state_ref_atol
+from .test_gdn_prefill import _checkpoint_cu_starts, _known_max_seqlen, _state_ref_atol
 from .test_gdn_prefill_exact_path import _rel_rmse
-from ..utils import get_scope_params
+from ..utils import get_scope_params, get_test_scope
 from deepklox import _C
 from deepklox.gdn_interface import _prefill_backend, chunk_gated_delta_rule
 
@@ -52,7 +52,13 @@ HEAD = 128  # K = V, the only head size the single launch covers
 # a longer one (RAGGED_LONG).
 RAGGED = [1, 63, 64, 65, 0, 128, 1700]
 RAGGED_LONG = [1, 65, 0, 4100]
-_LENS = {"ragged": RAGGED, "long": RAGGED_LONG}
+# A mean of at most kShortSeqTokens (256): at G = 3 in at most
+# kL1ReadMaxRounds (4) rounds, prefill_l1_reads takes the instance that reads
+# the initial state and v L1-only; in one round, a mean of at most
+# kL1ReadOneRoundTokens (1024, ONE_ROUND).
+SHORT = [1, 63, 64, 65, 0, 128, 256]
+ONE_ROUND = [64, 1000, 1700, 1]
+_LENS = {"ragged": RAGGED, "long": RAGGED_LONG, "short": SHORT}
 
 
 def _units(batch: int, hk: int, hv: int) -> int:
@@ -154,6 +160,18 @@ def _one_seq(xe: int) -> list[int]:
     if not _fills_device(1, 8, 32, xe):
         pytest.skip(f"1 sequence does not fill {xe} Xe-cores")
     return [1024]
+
+
+def _part_wave(length: int, seqs: int = 1):
+    """``lens`` for a Route at Hk 8, ratio 3: ``seqs`` sequences of ``length``
+    tokens. Skips where they are not a partial G = 1 wave."""
+
+    def lens(xe: int) -> list[int]:
+        if _select_g(seqs, 8, 24, xe) != 1 or 24 * seqs >= xe:
+            pytest.skip(f"Hk 8, ratio 3 is not a partial G = 1 wave on {xe} Xe-cores")
+        return [length] * seqs
+
+    return lens
 
 
 # max_very_short_rounds and max_short_rounds of the bf16 Hk 8, ratio 3
@@ -291,15 +309,22 @@ ROUTES = [
     Route("g1-bf16-hk8-kv3-precomputed", 8, 3, [512], SINGLE,
           "partial-wave G = 1 at Hk 8, ratio 3, bf16 state, precomputed gates",
           torch.bfloat16, gating="precomputed"),
-    Route("g1-hk8-kv3-part-wave-cap", 8, 3,
-          lambda xe: (
-              [1537]
-              if _select_g(1, 8, 24, xe) == 1 and 24 < xe
-              else pytest.skip(
-                  f"Hk 8, ratio 3 is not a partial G = 1 wave on {xe} Xe-cores"
-              )
-          ),
+    Route("g1-hk8-kv3-part-wave-cap", 8, 3, _part_wave(1537),
           TWO, "partial-wave G = 1 at Hk 8, ratio 3, past kG1PartWaveMaxTokens"),
+    Route("g1-hk8-kv3-precomputed-part-wave-edge", 8, 3, _part_wave(8192),
+          SINGLE, "partial-wave G = 1 at Hk 8, ratio 3, precomputed gates, at "
+          "the family's g1_part_wave_max_tokens", gating="precomputed"),
+    Route("g1-hk8-kv3-precomputed-part-wave-cap", 8, 3, _part_wave(8193),
+          TWO, "partial-wave G = 1 at Hk 8, ratio 3, precomputed gates, past "
+          "the family's g1_part_wave_max_tokens", gating="precomputed"),
+    Route("g1-hk8-kv3-precomputed-part-wave-two-seqs", 8, 3,
+          _part_wave(4096, 2), TWO, "partial-wave G = 1 at Hk 8, ratio 3, "
+          "precomputed gates, two sequences keep kG1PartWaveMaxTokens",
+          gating="precomputed"),
+    Route("g1-bf16-hk8-kv3-precomputed-part-wave-cap", 8, 3, _part_wave(1537),
+          TWO, "partial-wave G = 1 at Hk 8, ratio 3, bf16 state, precomputed "
+          "gates, past kG1PartWaveMaxTokens", torch.bfloat16,
+          gating="precomputed"),
     Route("g1-hk4-kv3-part-wave", 4, 3, [256, 256], SINGLE,
           "partial-wave G = 1 at Hk 4, ratio 3, fp32 state"),
     Route("g1-bf16-hk4-kv3-part-wave", 4, 3, [256, 256], SINGLE,
@@ -465,6 +490,9 @@ CI_ROUTES = [
     "fp32-hk16-kv2",
     "fp32-hk16-kv8",
     "fp32-hk8-kv3-precomputed",
+    "g1-hk8-kv3-precomputed-part-wave-edge",
+    "g1-hk8-kv3-precomputed-part-wave-two-seqs",
+    "g1-bf16-hk8-kv3-precomputed-part-wave-cap",
     "fp32-hk8-kv3-fused",
     "bf16-hk8-kv3-fused",
     "bf16-hk8-very-short",
@@ -511,6 +539,18 @@ ROUTED = [
 ]
 _ROUTES = {r.name: r for r in ROUTES}
 assert len(_ROUTES) == len(ROUTES), "two ROUTES rows share a name"
+
+# ROUTES rows that launch_mode forces both ways: auto takes the single launch
+# on the first two and the two launches on the rest (the fill rule, no initial
+# state, an unmeasured family, and a bf16 state outside the measured classes).
+FORCED_ROUTES = [
+    "fp32-hk16-kv2",
+    "bf16-hk16-kv3",
+    "fewer-units-than-xe-cores",
+    "no-initial-state",
+    "fp32-hk16-kv4",
+    "bf16-precomputed-short",
+]
 
 FULL_SCOPE_PARAMS = {
     "test_single_launch_auto_route": {"route": list(_ROUTES)},
@@ -600,6 +640,9 @@ FULL_SCOPE_PARAMS = {
                 (8, 24, "fused", "ragged"),
                 (8, 32, "precomputed", "long"),
                 (8, 32, "fused", "long"),
+                (16, 48, "fused", "short"),
+                (8, 24, "precomputed", "short"),
+                (4, 12, "fused", "short"),
             ]
             for state_dtype in [torch.float32, torch.bfloat16]
             for every in [64, 192]
@@ -612,6 +655,23 @@ FULL_SCOPE_PARAMS = {
             "no-rows",
             "short-buffer",
             "decreasing-starts",
+        ],
+    },
+    "test_launch_mode_forces_the_path": {
+        "route": FORCED_ROUTES,
+        "launch_mode": ["single", "two"],
+    },
+    "test_launch_mode_single_rejects_uncovered": {
+        "case": ["kv_5", "head_64", "state_other_stride"],
+    },
+    # Ratios 2 and 8 run the single launch's bf16-row instance; ratio 3 and
+    # rows off a 64 B line run launch 2's.
+    "test_single_launch_bf16_checkpoint_rows": {
+        "hk, hv, off_line": [
+            (16, 32, False),
+            (16, 128, False),
+            (8, 24, False),
+            (16, 32, True),
         ],
     },
 }
@@ -681,12 +741,26 @@ CI_SCOPE_PARAMS = {
             (16, 32, "fused", "ragged", torch.bfloat16, 192),
             (8, 24, "fused", "ragged", torch.float32, 192),
             (8, 24, "fused", "ragged", torch.bfloat16, 64),
+            # Without checkpoints these take the kL1 instances.
+            (16, 48, "fused", "short", torch.float32, 64),
+            (8, 24, "precomputed", "short", torch.bfloat16, 192),
         ],
     },
     # Rows off either end of the buffer; both kernels bound rows with
     # checkpoint_rows_end and checkpoint_stored.
     "test_single_launch_checkpoint_row_bounds": {
         "case": ["negative-start", "short-buffer"],
+    },
+    "test_launch_mode_forces_the_path": {
+        "route": ["fp32-hk16-kv2", "fewer-units-than-xe-cores", "fp32-hk16-kv4"],
+        "launch_mode": ["single", "two"],
+    },
+    "test_launch_mode_single_rejects_uncovered": {
+        "case": ["kv_5", "state_other_stride"],
+    },
+    # The single launch's bf16-row instance, and launch 2's at ratio 3.
+    "test_single_launch_bf16_checkpoint_rows": {
+        "hk, hv, off_line": [(16, 32, False), (8, 24, False)],
     },
 }
 SP = {
@@ -695,9 +769,20 @@ SP = {
 }
 
 
-def _xe_cores() -> int:
+def _require_xe3p() -> None:
     if not torch.xpu.is_available() or _prefill_backend(torch.device("xpu")) != "xe3p":
         pytest.skip("the single-launch prefill is an Xe3p kernel")
+
+
+@pytest.fixture
+def xe3p():
+    """Skips the test unless the XPU runs the Xe3p prefill, before it
+    allocates anything."""
+    _require_xe3p()
+
+
+def _xe_cores() -> int:
+    _require_xe3p()
     props = torch.xpu.get_device_properties()
     if not hasattr(props, "gpu_subslice_count"):
         pytest.skip("this torch build does not report the Xe-core count")
@@ -706,8 +791,7 @@ def _xe_cores() -> int:
 
 # kAutoFamilies in xe35_single_launch_prefill.hpp: (bf16 state, K heads, V/K
 # ratio, fused gating) -> (shortest, longest mean routed; 0: no bound[, few_seqs,
-# few_seqs_max_mean_tokens, min_seqs]). The round caps and kBf16WideRatio* are
-# left out: no test length set below reaches them.
+# few_seqs_max_mean_tokens, min_seqs]); the round caps are ROUND_CAPS.
 AUTO_FAMILIES = {
     (False, 16, 2, True): (0, 0),
     (False, 16, 3, True): (0, 0),
@@ -732,17 +816,50 @@ def _family(bf16: bool, hk: int, hv: int, gating: str):
     return AUTO_FAMILIES.get((bf16, hk, hv // hk, gating == "fused"))
 
 
+# max_very_short_rounds, max_short_rounds of kAutoFamilies (0: no cap): the most
+# rounds routed below a mean of 128 and of 256 tokens.
+ROUND_CAPS = {(True, 8, 3, True): (3, 8), (True, 8, 3, False): (3, 8)}
+MAX_SHORT_SEQS = 64  # kMaxShortSeqs: below a mean of 256, at most this many sequences
+FP32_BAND = (32, 16)  # kFp32ShortBandMinTokens, kFp32ShortBandMaxSeqs
+
+
+def _rounds(batch: int, hk: int, hv: int, xe: int) -> int:
+    """prefill_rounds: rounds of Xe-cores the call's units fill, at the G the
+    call selects."""
+    return -(-batch * (hv // _select_g(batch, hk, hv, xe)) // xe)
+
+
 def _routed(bf16: bool, hk: int, hv: int, gating: str, lens: list[int]) -> bool:
-    """Whether the cell's family routes a mean of ``lens`` (total / count, as
-    prefill_pays_off) to the single launch."""
+    """Whether the automatic route sends ``lens`` to the single launch on this
+    device: the family's mean bounds, the short-sequence exclusions and the
+    round caps of prefill_pays_off (the balance rule is left out: the tests pass
+    no cu_seqlens_cpu, so the longest sequence is unknown)."""
     f = _family(bf16, hk, hv, gating)
     if f is None:
         return False
-    mean = sum(lens) // len(lens)
-    few, few_max, min_seqs = f[2:] if len(f) > 2 else (0, 0, 0)
-    if len(lens) < min_seqs or (few and len(lens) <= few and mean > few_max):
+    xe = _xe_cores()
+    n = len(lens)
+    mean = sum(lens) // n
+    if not _fills_device(n, hk, hv, xe):
         return False
-    return mean >= f[0] and (f[1] == 0 or mean <= f[1])
+    few, few_max, min_seqs = f[2:] if len(f) > 2 else (0, 0, 0)
+    if n < min_seqs or (few and n <= few and mean > few_max):
+        return False
+    if mean < f[0] or (f[1] and mean > f[1]):
+        return False
+    if mean < 256 and n > MAX_SHORT_SEQS:
+        return False
+    very_short, short = ROUND_CAPS.get((bf16, hk, hv // hk, gating == "fused"), (0, 0))
+    rounds = _rounds(n, hk, hv, xe)
+    if (very_short and mean < 128 and rounds > very_short) or (
+        short and mean < 256 and rounds > short
+    ):
+        return False
+    if not bf16 and n > FP32_BAND[1] and FP32_BAND[0] < mean < 256:
+        return False
+    if hv // hk == 8 and bf16 and n > 8 and mean > 384:
+        return False
+    return True
 
 
 def _filled(lens: list[int], hk: int, hv: int) -> list[int]:
@@ -761,7 +878,7 @@ def _lens_for(hk: int, hv: int, gating: str) -> list[int]:
     starts past RAGGED's mean."""
     for bf16 in (True, False):
         f = _family(bf16, hk, hv, gating)
-        if f is not None and not _routed(bf16, hk, hv, gating, RAGGED):
+        if f is not None and not _routed(bf16, hk, hv, gating, _filled(RAGGED, hk, hv)):
             return RAGGED_LONG
     return RAGGED
 
@@ -815,17 +932,24 @@ def _max_row_err(got: torch.Tensor, ref: torch.Tensor, head_dim: int) -> torch.T
 
 
 _SINGLE_KERNEL = "SingleLaunchPrefillKernel"
+_V2_PREFILL_KERNELS = (
+    "GdnPrefillFullChipKernel",
+    "GdnPrefillMidBatchKernel",
+    "GdnPrefillSmallBatchP1Kernel",
+)
 _TWO_LAUNCH_KERNELS = ("ChunkComputeAO2InvKernel", "ChunkFwdOKernel")
-# RecurrentGdnKernel, or RecurrentGdnMtpChunkKernel for a bf16 state at K=128.
-_RECURRENT_KERNEL = "RecurrentGdn"
+# RecurrentGdnKernel, RecurrentGdnMtpChunkKernel, or v2 Decode/StepDpas.
+_RECURRENT_KERNELS = ("RecurrentGdn", "GdnDecodeSlmRmwKernel", "GdnStepDpasKernel")
+V2 = "v2 prefill"
 
 
 def _path(names: list[str]) -> str:
     """The prefill path the profiled kernel ``names`` show; exactly one ran."""
     ran = {
         SINGLE: any(_SINGLE_KERNEL in n for n in names),
+        V2: any(k in n for n in names for k in _V2_PREFILL_KERNELS),
         TWO: any(k in n for n in names for k in _TWO_LAUNCH_KERNELS),
-        RECURRENT: any(_RECURRENT_KERNEL in n for n in names),
+        RECURRENT: any(k in n for n in names for k in _RECURRENT_KERNELS),
     }
     paths = [path for path, seen in ran.items() if seen]
     assert len(paths) == 1, (
@@ -838,7 +962,9 @@ def _path(names: list[str]) -> str:
 class Run(NamedTuple):
     out: torch.Tensor
     state: torch.Tensor
-    path: str  # SINGLE, TWO or RECURRENT, from the profiled kernel names
+    path: str  # SINGLE, V2, TWO or RECURRENT, from the profiled kernel names
+    names: tuple[str, ...] = ()  # every profiled kernel name, one per launch
+    v2_gate: bool = False  # the v2 prefill gate's mirror for this call
 
 
 def _run(
@@ -852,6 +978,7 @@ def _run(
     l2norm=True,
     state_dtype=torch.float32,
     host_offsets=False,
+    launch_mode="auto",
     copy=True,
     checkpoints=None,
 ):
@@ -897,13 +1024,40 @@ def _run(
             use_qk_l2norm_in_kernel=l2norm,
             output=out,
             output_state=output_state,
+            launch_mode=launch_mode,
             **extra,
             **(checkpoints or {}),
         )
         torch.xpu.synchronize()
     if copy:
         o, s = o.clone(), s.clone()
-    return Run(o, s, _path([e.name for e in prof.events()]))
+    names = tuple(e.name for e in prof.events())
+    v2_gate = (
+        launch_mode == "auto"
+        and checkpoints is None
+        and q.size(2) == HEAD
+        and v.size(2) == HEAD
+        and all(t.data_ptr() % 64 == 0 for t in (q, x["k"], v, output_state))
+        and (output_state.stride(0) * output_state.element_size()) % 64 == 0
+        and out.data_ptr() % 16 == 0
+        # The kernels read the initial state in place only on output_state's
+        # leading stride (another stride is copied into output_state first);
+        # a pool read through indices reaches them as the op's own copy.
+        and (
+            initial_state is None
+            or initial_state_indices is not None
+            or initial_state.stride(0) != output_state.stride(0)
+            or initial_state.data_ptr() % 64 == 0
+        )
+        and _prefill_backend(q.device) == "xe3p"
+        and not (
+            host_offsets
+            and output_state.dtype != torch.bfloat16
+            and _ragged_split_takes(x["lens"], q.size(1), hv)
+        )
+        and _v2_takes(x["lens"], q.size(1), hv, host_offsets)
+    )
+    return Run(o, s, _path(list(names)), names, v2_gate)
 
 
 def _same(a, b) -> bool:
@@ -912,6 +1066,12 @@ def _same(a, b) -> bool:
 
 
 def _expect(got: Run, path: str, why: str = "") -> None:
+    """``got`` ran ``path``. The v2 prefill kernels sit ahead of the single
+    launch and the two launches in the router, so a call inside their gate
+    (Run.v2_gate, the mirror of gdn_prefill_xe3.cpp) must show them, and a
+    call outside it must not."""
+    if path in (SINGLE, TWO) and got.v2_gate:
+        path, why = V2, " (inside the v2 prefill gate)"
     assert got.path == path, (
         f"expected the {path}{why}; the profiled kernels show the {got.path}"
     )
@@ -1069,6 +1229,267 @@ def _assert_runs_close(got: Run, ref: Run) -> None:
             got.out[rows].float(), ref.out[rows].float(), **REF_TOL
         )
     torch.testing.assert_close(got.state.float(), ref.state.float(), **REF_TOL)
+
+
+def _v2_takes(lens: list[int], hk: int, hv: int, host_offsets: bool) -> bool:
+    """The size gate of the v2 prefill kernels (gdn_prefill_xe3.cpp) for
+    aligned inputs, K = V = 128 and no checkpoints: G = 3 (Hv = 3 Hk), or the
+    even-G form when Hv is a multiple of 2 Hk. The length it reads is the
+    longest sequence when the op has the host offsets and no sequence is
+    empty, else the call's token count (the G = 3 gates: the mean length,
+    rounded up)."""
+    is_g3 = hv == 3 * hk
+    if not is_g3 and hv % (2 * hk) != 0:
+        return False
+    xe = _xe_cores()
+    known = len(lens) == 1 or (host_offsets and min(lens) >= 1)
+    n = max(lens) if known else sum(lens)
+    if not is_g3:
+        u = len(lens) * (hv // 2)
+        return (
+            (2 * u > xe and n >= 128)
+            or (8 * u >= 3 * xe and 2 * u <= xe and n >= 128)
+            or (4 * u >= xe and 8 * u < 3 * xe and 128 <= n <= 1024)
+        )
+    bh = len(lens) * hk
+    if not known:
+        n = -(-sum(lens) // len(lens))
+    return (
+        (4 * bh >= 3 * xe and n >= 1024)
+        or (2 * bh >= xe and 4 * bh < 3 * xe and n >= 256)
+        or (4 * bh >= 3 * xe and 64 <= n < 1024 and (n >= 256 or bh <= xe))
+        or (2 * bh <= xe and n >= 256)
+    )
+
+
+def _ragged_split_takes(lens: list[int], hk: int, hv: int) -> bool:
+    """find_ragged_split and its head layout (gdn_prefill_xe3.cpp), for an
+    eager call with host offsets, an fp32 state and no checkpoints: one long
+    sequence at either end and a rest of shorter ones. The v2 prefill kernels
+    leave such a call to the router's later rules."""
+    if (hk, hv) != (8, 24) or len(lens) < 2 or min(lens) < 1:
+        return False
+    for long, rest in ((lens[0], lens[1:]), (lens[-1], lens[:-1])):
+        tokens = sum(rest)
+        if (
+            16384 <= long <= 32768
+            and tokens <= 2 * long
+            and long <= 2 * tokens
+            and tokens >= 14336
+            and 7 <= len(rest) <= 31
+            and 512 <= tokens // len(rest) <= 2048
+        ):
+            return True
+    return False
+
+
+def _past_one_round(hk: int, hv: int) -> list[int] | None:
+    """Sequences of 200 and 255 tokens that fill two rounds of Xe-cores: with
+    the host offsets the router keeps such a G = 3 call on the single launch
+    (shorter than 256 tokens past one round), inside the kL1 gate."""
+    lens = _lens_in_rounds(2, 228, hk, hv, _xe_cores())
+    return None if lens is None else [255 if i % 2 else 200 for i in range(len(lens))]
+
+
+def _assert_kl1(got: Run, kl1: bool = True) -> None:
+    """The single launch ran its kL1 instance (the kernel name's last template
+    argument) when ``kl1``, the default one otherwise."""
+    assert got.path == SINGLE, (
+        f"expected the {SINGLE}; the profiled kernels show the {got.path}"
+    )
+    ran = [n for n in got.names if _SINGLE_KERNEL in n]
+    assert ran and all(n.rstrip().endswith(_KL1_SUFFIX) == kl1 for n in ran), ran
+
+
+def _l1_reads(lens: list[int], hk: int, hv: int) -> bool:
+    """prefill_l1_reads in xe35_single_launch_prefill.hpp (no checkpoints):
+    G = 3, a mean of at most 256 tokens in at most 4 rounds or of at most 1024
+    in one round."""
+    xe = _xe_cores()
+    g = _select_g(len(lens), hk, hv, xe)
+    rounds = -(-(len(lens) * (hv // g)) // xe)
+    max_mean = 1024 if rounds <= 1 else 256
+    return g == 3 and rounds <= 4 and sum(lens) <= max_mean * len(lens)
+
+
+# The kL1 instance's kernel name: kL1 true, then InitFlags false (the last two
+# template arguments).
+_KL1_SUFFIX = ", true, false>"
+
+
+@pytest.mark.parametrize("state_dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize(
+    "hk, hv, gating, lens",
+    [
+        (16, 48, "fused", "short"),
+        (8, 24, "fused", "short"),
+        (8, 24, "precomputed", "short"),
+        (4, 12, "fused", "short"),
+        (8, 24, "precomputed", "one_round"),
+        (4, 12, "fused", "one_round"),
+        (16, 48, "fused", "past_one_round"),
+        (8, 24, "precomputed", "past_one_round"),
+        (4, 12, "fused", "past_one_round"),
+    ],
+)
+def test_single_launch_l1_reads(hk, hv, gating, lens, state_dtype):
+    """Short sequences in few rounds, or longer ones in one round: the G = 3
+    instance that reads the initial state and v L1-only (kL1) runs the call
+    and matches the reference."""
+    host = lens == "past_one_round"
+    if host:
+        lens = _past_one_round(hk, hv)
+    else:
+        lens = _filled(SHORT if lens == "short" else ONE_ROUND, hk, hv)
+    bf16 = state_dtype == torch.bfloat16
+    if lens is None or not (
+        _l1_reads(lens, hk, hv) and _routed(bf16, hk, hv, gating, lens)
+    ):
+        pytest.skip("these sequences do not take the kL1 instance here")
+    if _v2_takes(lens, hk, hv, host):
+        pytest.skip("the v2 prefill kernels take this call")
+    x = _inputs(lens, hk, hv, seed=41)
+    scale = HEAD**-0.5
+    args, start = _initial_state("batch", lens, hv, x["q"].device, state_dtype)
+    got = _run(x, gating=gating, scale=scale, host_offsets=host, **args)
+    _assert_kl1(got)
+    _check(got, _reference(x, scale, start))
+
+
+def _lens_in_rounds(rounds: int, mean: int, hk: int, hv: int, xe: int):
+    """The most sequences of ``mean`` tokens that fill ``rounds`` rounds of
+    ``xe`` Xe-cores at the G the call selects, or None when no count does."""
+    for n in range(rounds * xe, 0, -1):
+        if _rounds(n, hk, hv, xe) == rounds:
+            return [mean] * n
+    return None
+
+
+@pytest.mark.parametrize("state_dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize(
+    "hk, hv, gating", [(16, 48, "fused"), (8, 24, "precomputed"), (4, 12, "fused")]
+)
+@pytest.mark.parametrize(
+    "rounds, mean, kl1",
+    [
+        (1, 1024, True),  # kL1ReadOneRoundTokens
+        (1, 1025, False),
+        (2, 256, True),  # kShortSeqTokens, kL1ReadMaxRounds
+        (2, 257, False),
+        (4, 256, True),
+        (4, 257, False),
+        (5, 192, False),  # one round past kL1ReadMaxRounds
+    ],
+)
+def test_single_launch_l1_reads_gate(hk, hv, gating, rounds, mean, kl1, state_dtype):
+    """The kL1 gate of prefill_l1_reads at its edges: a mean of 256 tokens in
+    2 and 4 rounds and 1024 in one round take the kL1 instance, one token more
+    or the fifth round does not; a call outside the gate stays on the default
+    single-launch instance (the kernel name's last template argument)."""
+    xe = _xe_cores()
+    lens = _lens_in_rounds(rounds, mean, hk, hv, xe)
+    bf16 = state_dtype == torch.bfloat16
+    if lens is None or not _routed(bf16, hk, hv, gating, lens):
+        pytest.skip(f"{rounds} rounds of {mean} tokens are not routed here")
+    if _select_g(len(lens), hk, hv, xe) != 3:
+        pytest.skip(f"{len(lens)} sequences do not select G = 3 on {xe} Xe-cores")
+    assert _l1_reads(lens, hk, hv) == kl1, "the test's gate mirror disagrees"
+    if _v2_takes(lens, hk, hv, False):
+        pytest.skip("the v2 prefill kernels take this call")
+    x = _inputs(lens, hk, hv, seed=59)
+    args, _ = _initial_state("batch", lens, hv, x["q"].device, state_dtype)
+    got = _run(x, gating=gating, scale=HEAD**-0.5, **args)
+    _assert_kl1(got, kl1)
+
+
+@pytest.mark.skipif(
+    not hasattr(torch.xpu, "XPUGraph"), reason="torch.xpu graph capture unavailable"
+)
+@pytest.mark.parametrize("state_dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("hk, hv, gating", [(16, 48, "fused"), (8, 24, "precomputed")])
+def test_single_launch_l1_reads_graph_replay(hk, hv, gating, state_dtype, monkeypatch):
+    """A call that takes the kL1 instance (no checkpoints, G = 3, sequences
+    under 256 tokens past one round, the host offsets given) captures in an
+    XPU graph. After v, the initial state and the
+    sequence offsets are rewritten in place (same shapes), a replay matches an
+    eager call bit for bit, in the output and the final state."""
+    lens = _past_one_round(hk, hv)
+    bf16 = state_dtype == torch.bfloat16
+    if lens is None or not (
+        _l1_reads(lens, hk, hv) and _routed(bf16, hk, hv, gating, lens)
+    ):
+        pytest.skip("these sequences do not take the kL1 instance here")
+    if _v2_takes(lens, hk, hv, True):
+        pytest.skip("the v2 prefill kernels take this call")
+    # The validate switch reads the offsets back, which capture rejects.
+    monkeypatch.delenv("DEEPKLOX_GDN_VALIDATE", raising=False)
+    x = _inputs(lens, hk, hv, seed=61)
+    # The route reads the longest sequence from the host offsets; the
+    # reversed lengths of the replays keep it.
+    cu_cpu = x["cu"].cpu()
+    args, _ = _initial_state("batch", lens, hv, x["q"].device, state_dtype)
+    first = _run(
+        x, gating=gating, scale=HEAD**-0.5, copy=False, host_offsets=True, **args
+    )
+    _assert_kl1(first)
+    g, beta = (x["a"], x["b"]) if gating == "fused" else _gates(x)
+    extra = (
+        dict(use_fused_gdn_gating=True, A_log=x["A_log"], dt_bias=x["dt_bias"])
+        if gating == "fused"
+        else {}
+    )
+
+    def call(out, state):
+        out.fill_(float("nan"))
+        state.fill_(float("nan"))
+        chunk_gated_delta_rule(
+            x["q"],
+            x["k"],
+            x["v"],
+            g=g,
+            beta=beta,
+            scale=HEAD**-0.5,
+            initial_state=args["initial_state"],
+            output_final_state=True,
+            cu_seqlens=x["cu"],
+            cu_seqlens_cpu=cu_cpu,
+            use_qk_l2norm_in_kernel=True,
+            output=out,
+            output_state=state,
+            **extra,
+        )
+
+    graph_out = torch.empty_like(x["v"])
+    graph_state = torch.empty_like(args["initial_state"])
+    side = torch.xpu.Stream()
+    side.wait_stream(torch.xpu.current_stream())
+    with torch.xpu.stream(side):
+        call(graph_out, graph_state)
+    torch.xpu.current_stream().wait_stream(side)
+    graph = torch.xpu.XPUGraph()
+    with torch.xpu.graph(graph, stream=side):
+        call(graph_out, graph_state)
+
+    eager_out = torch.empty_like(graph_out)
+    eager_state = torch.empty_like(graph_state)
+    gen = torch.Generator(x["q"].device).manual_seed(67)
+    for replay in range(2):
+        if replay:
+            x["v"].normal_(generator=gen)
+            args["initial_state"].copy_(
+                torch.randn(
+                    args["initial_state"].shape, generator=gen, device=x["q"].device
+                )
+                * 0.1
+            )
+            # The same sequence count and tokens, the lengths reversed.
+            cu_cpu.copy_(torch.tensor(exclusive_cumsum(lens[::-1])))
+            x["cu"].copy_(cu_cpu.to(x["cu"].device))
+        graph.replay()
+        call(eager_out, eager_state)
+        torch.xpu.synchronize()
+        assert torch.equal(graph_out, eager_out), f"replay {replay}: output differs"
+        assert torch.equal(graph_state, eager_state), f"replay {replay}: state differs"
 
 
 def test_single_launch_wide_ratio_large_call_route():
@@ -1442,6 +1863,31 @@ def test_single_launch_tiny_prefill_takes_the_recurrent_route(
         _check(got, ref)
 
 
+@pytest.mark.parametrize(
+    "lens, host_offsets",
+    [
+        ([2], False),
+        ([2, 1, 1, 2] * 4, True),
+        ([2, 1, 1, 2] * 4, False),
+        ([2, 0, 1, 2] * 4, True),
+    ],
+)
+def test_tiny_route_needs_a_known_longest_sequence(lens, host_offsets, xe3p):
+    """The recurrent route runs only where the longest sequence is known
+    (_known_max_seqlen), and every route matches the reference."""
+    if os.environ.get("DEEPKLOX_GDN_PREFILL_RECURRENT_MAX_T"):
+        pytest.skip("the tiny-route cutoff is overridden")
+    hk, hv = 16, 32
+    x = _inputs(lens, hk, hv, seed=41)
+    device = x["q"].device
+    scale = HEAD**-0.5
+    args, start = _initial_state("batch", lens, hv, device)
+    got = _run(x, scale=scale, host_offsets=host_offsets, **args)
+    known = _known_max_seqlen(lens, host_offsets) is not None
+    assert (got.path == RECURRENT) == known, got.path
+    _check(got, _reference(x, scale, start))
+
+
 _SP = SP["test_single_launch_repeats_bit_identical"]
 
 
@@ -1523,6 +1969,153 @@ def test_single_launch_steep_decay(log_decay, hv):
         assert torch.isfinite(val).all(), what
         err = _rel_rmse(val.float().cpu(), ref, head_dim=1)
         assert (err < 2e-2).all(), f"{what} relative RMSE per v-head: {err}"
+
+
+_FORCED_PATH = {"single": SINGLE, "two": TWO}
+
+
+@pytest.mark.parametrize(
+    "launch_mode", SP["test_launch_mode_forces_the_path"]["launch_mode"]
+)
+@pytest.mark.parametrize("route", SP["test_launch_mode_forces_the_path"]["route"])
+@pytest.mark.usefixtures("xe3p")
+def test_launch_mode_forces_the_path(route, launch_mode):
+    """A ROUTES row under launch_mode "single" or "two": that path runs,
+    whichever path auto takes for the row, and matches the reference."""
+    r = _ROUTES[route]
+    lens = r.lens(_xe_cores()) if callable(r.lens) else r.lens
+    hv = r.hk * r.kv
+    x = _inputs(lens, r.hk, hv, seed=43)
+    scale = HEAD**-0.5
+    args, start = _initial_state(r.initial_state, lens, hv, x["q"].device, r.state)
+    got = _run(
+        x,
+        gating=r.gating,
+        scale=scale,
+        state_dtype=r.state,
+        host_offsets=r.host_offsets,
+        launch_mode=launch_mode,
+        **args,
+    )
+    _expect(got, _FORCED_PATH[launch_mode], f" under launch_mode={launch_mode!r}")
+    _check(got, _reference(x, scale, start))
+
+
+@pytest.mark.skipif(get_test_scope() == "ci", reason="16k-token reference; full scope only")
+@pytest.mark.usefixtures("xe3p")
+def test_launch_mode_two_is_two_launches_on_a_long_small_grid():
+    """A long sequence on few heads, where auto splits the output launch by
+    context-parallel segments: launch_mode="two" runs exactly the two chunk
+    kernels and matches the reference."""
+    lens = [16384]
+    x = _inputs(lens, 4, 8, seed=47, on_device=True)
+    scale = HEAD**-0.5
+    auto = _run(x, scale=scale)
+    if len([n for n in auto.names if any(k in n for k in _TWO_LAUNCH_KERNELS)]) != 3:
+        pytest.skip("auto does not split this grid on this card")
+    got = _run(x, scale=scale, launch_mode="two")
+    _expect(got, TWO, " under launch_mode='two'")
+    kernels = [n for n in got.names if any(k in n for k in _TWO_LAUNCH_KERNELS)]
+    assert len(kernels) == 2, kernels
+    _check(got, _reference(x, scale, None))
+
+
+@pytest.mark.parametrize("launch_mode", ["single", "two"])
+@pytest.mark.usefixtures("xe3p")
+def test_launch_mode_skips_the_recurrent_route(launch_mode):
+    """A tiny batch with host offsets, which auto sends to the recurrent route
+    (test_single_launch_tiny_prefill_takes_the_recurrent_route), runs the
+    forced path instead and matches the reference."""
+    if os.environ.get("DEEPKLOX_GDN_PREFILL_RECURRENT_MAX_T") == "0":
+        pytest.skip("the tiny route is disabled")
+    hk, hv = 16, 32
+    lens = [4, 3, 1, 4] * 4
+    x = _inputs(lens, hk, hv, seed=37)
+    device = x["q"].device
+    scale = HEAD**-0.5
+    args, start = _initial_state("batch", lens, hv, device)
+    got = _run(x, scale=scale, host_offsets=True, launch_mode=launch_mode, **args)
+    _expect(got, _FORCED_PATH[launch_mode], f" under launch_mode={launch_mode!r}")
+    _check(got, _reference(x, scale, start))
+
+
+@pytest.mark.parametrize(
+    "case", SP["test_launch_mode_single_rejects_uncovered"]["case"]
+)
+@pytest.mark.usefixtures("xe3p")
+def test_launch_mode_single_rejects_uncovered(case):
+    """launch_mode "single" on a problem the kernel does not cover raises
+    before any kernel runs: V/K ratio 5, K = V = 64, or an initial_state
+    whose stride(0) differs from output_state's (aligning them is one more
+    launch). Ratio 2 on RAGGED lengths with an fp32 state,
+    Hk 16, fused gating and an initial state otherwise."""
+    hk, hv, head, dtype, lens = 16, 32, HEAD, torch.float32, _filled(RAGGED, 16, 32)
+    if case == "kv_5":
+        hv = 5 * hk
+    elif case == "head_64":
+        head = 64
+    x = _inputs(lens, hk, hv, head=head, seed=45)
+    args, _ = _initial_state("batch", lens, hv, x["q"].device, dtype, head=head)
+    match = "does not cover"
+    if case == "state_other_stride":
+        lens = [65]
+        x = _inputs(lens, hk, hv, seed=45)
+        slot = hv * head * head
+        base = torch.zeros(slot + 16, dtype=dtype, device=x["q"].device)
+        args = dict(
+            initial_state=base.as_strided(
+                (1, hv, head, head), (slot + 16, head * head, head, 1)
+            )
+        )
+        match = "same stride"
+    with pytest.raises(RuntimeError, match=match):
+        _run(x, scale=head**-0.5, launch_mode="single", **args)
+
+
+@pytest.mark.usefixtures("xe3p")
+def test_launch_mode_rejects_unknown_names():
+    """A launch_mode other than "auto", "single" or "two" raises ValueError."""
+    lens = [65]
+    x = _inputs(lens, 16, 32, seed=47)
+    with pytest.raises(ValueError, match="launch_mode"):
+        _run(x, launch_mode="one")
+
+
+@pytest.mark.parametrize("launch_mode", ["auto", "single", "two"])
+@pytest.mark.usefixtures("xe3p")
+def test_launch_mode_empty_batch_launches_nothing(launch_mode):
+    """T = 0 launches no GDN kernel in any mode; output_state is the initial
+    state."""
+    hk, hv = 16, 32
+    lens = [0, 0]
+    x = _inputs(lens, hk, hv, seed=49)
+    args, start = _initial_state("batch", lens, hv, x["q"].device)
+    q, v = x["q"], x["v"]
+    out = torch.empty((0, hv, HEAD), dtype=torch.bfloat16, device=q.device)
+    with profile(activities=[ProfilerActivity.XPU]) as prof:
+        _, state = chunk_gated_delta_rule(
+            q,
+            x["k"],
+            v,
+            g=x["a"],
+            beta=x["b"],
+            initial_state=args["initial_state"],
+            output_final_state=True,
+            cu_seqlens=x["cu"],
+            use_qk_l2norm_in_kernel=True,
+            output=out,
+            use_fused_gdn_gating=True,
+            A_log=x["A_log"],
+            dt_bias=x["dt_bias"],
+            launch_mode=launch_mode,
+        )
+        torch.xpu.synchronize()
+    names = [e.name for e in prof.events()]
+    kernels = (
+        (_SINGLE_KERNEL,) + _RECURRENT_KERNELS + _V2_PREFILL_KERNELS + _TWO_LAUNCH_KERNELS
+    )
+    assert not any(k in n for n in names for k in kernels), sorted(set(names))[:20]
+    torch.testing.assert_close(state, start, rtol=0, atol=0)
 
 
 @pytest.mark.parametrize("hv", SP["test_single_launch_factored_mask_extremes"]["hv"])
@@ -1634,6 +2227,14 @@ def test_single_launch_factored_mask_extremes(case, hv):
             # within that form's error; a 32-nat rise in the factored form
             # would be e^32 too large.
             bound = 0.1 if case == "prefix_round" else 0.2
+            if case == "prefix_round" and got.path == V2:
+                # Another code flow: each v2 lane sums its four tokens before the
+                # sub-group scan, so the cumsums round to -2^30, -2^30,
+                # -2^30 - 128, -2^30 - 128 with no rise, not as the single
+                # launch's scan above. Both lose the small decays; with the
+                # other rounding the v2 error reached 0.116 (Hv 32). Still far
+                # from the e^32 a rise in the factored form would give.
+                bound = 0.15
             assert (err < bound).all(), f"{what} relative RMSE per v-head: {err}"
             continue
         assert (err < 2e-2).all(), f"{what} relative RMSE per v-head: {err}"
@@ -1651,9 +2252,9 @@ def _checkpoint_args(rows, starts, every, device):
     )
 
 
-def _sentinel_rows(n, hv, device):
+def _sentinel_rows(n, hv, device, dtype=torch.float32):
     """n checkpoint rows with a sentinel row on either side, all NaN."""
-    return torch.full((n + 2, hv, HEAD, HEAD), float("nan"), device=device)
+    return torch.full((n + 2, hv, HEAD, HEAD), float("nan"), dtype=dtype, device=device)
 
 
 _SP = SP["test_single_launch_checkpoints"]
@@ -1683,8 +2284,8 @@ def test_single_launch_checkpoints(hk, hv, gating, lens, state_dtype, every):
         lens = _filled(_LENS[lens], hk, hv)
     if state_dtype == torch.bfloat16 and not _routed(True, hk, hv, gating, lens):
         pytest.skip("the single launch does not take this bf16-state shape")
-    if state_dtype == torch.float32 and _family(False, hk, hv, gating) is None:
-        pytest.skip("the single launch takes this cell with a bf16 state only")
+    if state_dtype == torch.float32 and not _routed(False, hk, hv, gating, lens):
+        pytest.skip("the single launch does not take this fp32-state shape")
     x = _inputs(lens, hk, hv, seed=43)
     device = x["q"].device
     scale = HEAD**-0.5
@@ -1705,6 +2306,22 @@ def test_single_launch_checkpoints(hk, hv, gating, lens, state_dtype, every):
         **args,
     )
     _expect(got, SINGLE)
+    if plain.path == V2:
+        # Another kernel ran the call without checkpoints, so the two results
+        # differ in summation order: that call is held to the fp32 reference,
+        # and the bit-exact check runs on the single launch with a checkpoint
+        # buffer of no rows, which stores no checkpoint.
+        _check(plain, _reference(x, scale, start))
+        no_rows = _sentinel_rows(0, hv, device)
+        plain = _run(
+            x,
+            gating=gating,
+            scale=scale,
+            checkpoints=_checkpoint_args(no_rows[1:-1], starts, every, device),
+            **state_args()[0],
+        )
+        _expect(plain, SINGLE, " with a checkpoint buffer of no rows")
+        assert no_rows.isnan().all(), "a sentinel was written"
     assert _same(got, plain), "checkpoints changed the output or the final state"
     assert rows[0].isnan().all() and rows[-1].isnan().all(), "a sentinel was written"
     assert not rows[1:-1].isnan().any(), "a checkpoint row was not written"
@@ -1815,6 +2432,71 @@ def test_single_launch_checkpoints_off_a_line_take_the_two_launches():
                 rtol=0,
                 msg=f"sequence {s}, checkpoint {j}",
             )
+
+
+@pytest.mark.parametrize(
+    "hk, hv, off_line",
+    SP["test_single_launch_bf16_checkpoint_rows"]["hk, hv, off_line"],
+)
+def test_single_launch_bf16_checkpoint_rows(hk, hv, off_line):
+    """With a bf16 state, bf16 rows are the fp32 rows of the same path rounded
+    once, bit for bit, with the same rows written and the output and final
+    state unchanged. The single launch stores them at ratios 2, 4 and 8 on a
+    64 B line; ratio 3 or rows off a line take the two launches."""
+    lens = _filled(RAGGED, hk, hv)
+    x = _inputs(lens, hk, hv, seed=17)
+    device = x["q"].device
+    every = 64
+    starts = _checkpoint_cu_starts(lens, every)
+    slot = hv * HEAD * HEAD
+
+    def rows_of(dtype, shifted):
+        pad = 4 if shifted else 0
+        base = torch.full(
+            ((starts[-1] + 2) * slot + pad,), float("nan"), dtype=dtype, device=device
+        )
+        rows = base[pad:].view(starts[-1] + 2, hv, HEAD, HEAD)
+        assert (rows.data_ptr() % 64 == 0) != shifted
+        return rows
+
+    def call(rows):
+        args, _ = _initial_state("indices", lens, hv, device, torch.bfloat16)
+        return _run(
+            x,
+            scale=HEAD**-0.5,
+            checkpoints=_checkpoint_args(rows[1:-1], starts, every, device),
+            **args,
+        )
+
+    two = off_line or hv // hk == 3
+    bf16_rows = rows_of(torch.bfloat16, off_line)
+    got = call(bf16_rows)
+    _expect(got, TWO if two else SINGLE)
+    fp32_rows = rows_of(torch.float32, two)
+    ref = call(fp32_rows)
+    _expect(ref, got.path)
+    assert _same(got, ref), "bf16 rows changed the output or the final state"
+    assert bf16_rows[0].isnan().all() and bf16_rows[-1].isnan().all()
+    assert not bf16_rows[1:-1].isnan().any(), "a checkpoint row was not written"
+    assert torch.equal(bf16_rows.isnan(), fp32_rows.isnan())
+    assert torch.equal(
+        bf16_rows.nan_to_num(), fp32_rows.to(torch.bfloat16).nan_to_num()
+    ), "bf16 rows are not the fp32 rows rounded once"
+
+
+def test_single_launch_bf16_checkpoint_rows_need_a_bf16_state():
+    """bf16 rows with an fp32 state are rejected."""
+    hk, hv = 16, 32
+    lens = _filled(RAGGED, hk, hv)
+    x = _inputs(lens, hk, hv)
+    device = x["q"].device
+    starts = _checkpoint_cu_starts(lens, 64)
+    rows = _sentinel_rows(starts[-1], hv, device, torch.bfloat16)
+    args, _ = _initial_state("batch", lens, hv, device)
+    with pytest.raises(
+        TypeError, match="bfloat16 state_checkpoints need a bfloat16 state"
+    ):
+        _run(x, checkpoints=_checkpoint_args(rows[1:-1], starts, 64, device), **args)
 
 
 @pytest.mark.skipif(

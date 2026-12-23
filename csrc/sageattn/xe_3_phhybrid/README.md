@@ -1,4 +1,4 @@
-# xe_3_phhybrid — per-head hybrid FlashAttention (Xe3 / CRI)
+# xe_3_phhybrid — per-head hybrid FlashAttention (Intel GPU D-Series (formerly Crescent Island) / Xe3)
 
 Decouples the head dimension into two subsets: a small set of $K$ **outlier heads**
 that stay in uncompressed **BF16**, and the remaining $H-K$ **main heads** that run

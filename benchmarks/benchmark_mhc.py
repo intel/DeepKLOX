@@ -22,12 +22,20 @@ except ModuleNotFoundError:
 
 HC = 4
 BENCH_CASES = [
+    # hidden 4096: GLM-5.3-Flash (hc_mult 4, 20 Sinkhorn iterations); decode
+    # batches 1-256 cover each Xe3P small-M shape and the split-K path, 16384 is
+    # one 16K-token prefill chunk.
     (1, 4096),
     (2, 4096),
+    (3, 4096),
     (4, 4096),
+    (6, 4096),
     (8, 4096),
+    (12, 4096),
     (16, 4096),
+    (24, 4096),
     (32, 4096),
+    (64, 4096),
     (128, 4096),
     (256, 4096),
     (875, 4096),

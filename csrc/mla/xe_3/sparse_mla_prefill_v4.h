@@ -16,6 +16,7 @@ namespace FLASH_NAMESPACE {
 // work-groups.
 bool sparse_mla_prefill_v4_enabled();
 bool sparse_mla_prefill_v4_supports(const XPUSparseAttnFwdParams &params);
+int sparse_mla_prefill_v4_num_splits(const XPUSparseAttnFwdParams &params);
 void sparse_mla_prefill_v4_launch(const XPUSparseAttnFwdParams &params);
 
 } // namespace FLASH_NAMESPACE

@@ -1,6 +1,6 @@
 # Conv3d
 
-BF16 conv3d forward for video-VAE decoders on CRI (Xe3P): a 3x3 spatial kernel with a temporal size of 3 or 1,
+BF16 conv3d forward for video-VAE decoders on Intel GPU D-Series (formerly Crescent Island) (Xe3P): a 3x3 spatial kernel with a temporal size of 3 or 1,
 stride 1, dilation 1, groups 1, FP32 accumulation and one rounding to BF16.
 
 ## API

@@ -33,6 +33,7 @@
 #include "cutlass/bfloat16.h"
 
 #include "gdn/kernels/gdn_decode/xe35_gdn_gate_math.hpp"
+#include "gdn/kernels/xe35_bf16.hpp"
 #include "sycl_launch.h"
 
 namespace deepklox::gdn::detail::recurrent {
@@ -47,13 +48,16 @@ static_assert(kMtpChunkF32Slices == cute::intel::sg_size, "a q / k row spans the
 /* Work-group shape: GroupSize work-items, a 16-row state block (a row per lane) per KSplit
  * sub-groups, each holding 128 / KSplit of the K values of its rows; the state messages' cache
  * policies. With KSplit 2 the two sub-groups of a block add their partial products with the state
- * through work-group scratch memory. */
+ * through work-group scratch memory. With LineStores, lanes 2i and 2i + 1 swap state slices so
+ * that each store message writes whole 64 B lines: the committed slots must be 64 B aligned. */
 template <int GroupSize, int GrfSize,
           cute::XeLoadCachePolicy LoadPolicy = cute::XeLoadCachePolicy::kDefault,
           cute::XeStoreCachePolicy StorePolicy = cute::XeStoreCachePolicy::kDefault,
-          int KSplit = 1>
+          int KSplit = 1, bool LineStores = false>
 struct MtpChunkF32Tile {
   static_assert(KSplit == 1 || KSplit == 2, "a block's K values split over 1 or 2 sub-groups");
+  static_assert(!LineStores || KSplit == 1, "line stores pair the slices of whole rows");
+  static constexpr bool line_stores = LineStores;
   static constexpr cute::XeLoadCachePolicy load_policy = LoadPolicy;
   static constexpr cute::XeStoreCachePolicy store_policy = StorePolicy;
   static constexpr int group_size = GroupSize;
@@ -77,7 +81,7 @@ constexpr size_t mtp_chunk_f32_scratch_bytes() {
 
 /* The launcher guarantees: head_k_dim = head_v_dim = 128, num_spec_tokens == kTokens with no
  * varlen offsets, no capture, a slot table, every slot carried over, bf16 q / k 16 B aligned,
- * state slots 32 B aligned. */
+ * state slots 32 B aligned (committed slots 64 B aligned with Tile::line_stores). */
 template <typename GatePolicy, int kTokens, class Tile, class Params>
 CUTE_DEVICE void mtp_chunk_f32_kernel(Params const p) {
   // Device pass only: the slice vectors are ext_vector types there, marrays on the host.
@@ -152,7 +156,7 @@ CUTE_DEVICE void mtp_chunk_f32_kernel(Params const p) {
 
   float v_row[kTokens];
   CUTE_UNROLL
-  for (int t = 0; t < kTokens; ++t) v_row[t] = static_cast<float>(p.v[out_index(seq_bos + t)]);
+  for (int t = 0; t < kTokens; ++t) v_row[t] = to_float(p.v[out_index(seq_bos + t)]);
 
   // q / k of every token: lane l holds K values [8 l, 8 l + 8), normalized in fp32.
   const float q_scale =
@@ -177,12 +181,12 @@ CUTE_DEVICE void mtp_chunk_f32_kernel(Params const p) {
                      Layout<Int<kF / 2>>{}));
     CUTE_UNROLL
     for (int pair = 0; pair < kF / 2; ++pair) {
-      q_reg[t][2 * pair] = static_cast<float>(T::bitcast(static_cast<uint16_t>(q_packed[pair])));
+      q_reg[t][2 * pair] = to_float(T::bitcast(static_cast<uint16_t>(q_packed[pair])));
       q_reg[t][2 * pair + 1] =
-          static_cast<float>(T::bitcast(static_cast<uint16_t>(q_packed[pair] >> 16)));
-      k_reg[t][2 * pair] = static_cast<float>(T::bitcast(static_cast<uint16_t>(k_packed[pair])));
+          to_float(T::bitcast(static_cast<uint16_t>(q_packed[pair] >> 16)));
+      k_reg[t][2 * pair] = to_float(T::bitcast(static_cast<uint16_t>(k_packed[pair])));
       k_reg[t][2 * pair + 1] =
-          static_cast<float>(T::bitcast(static_cast<uint16_t>(k_packed[pair] >> 16)));
+          to_float(T::bitcast(static_cast<uint16_t>(k_packed[pair] >> 16)));
     }
   }
 
@@ -199,13 +203,13 @@ CUTE_DEVICE void mtp_chunk_f32_kernel(Params const p) {
       CUTE_UNROLL
       for (int t = 0; t < kTokens; ++t) {
         // Match the chunk kernels' decay floor.
-        alpha[t] = sycl::fmax(static_cast<float>(p.a[gate_index(t)]), 1e-30f);
-        beta[t] = static_cast<float>(p.b[gate_index(t)]);
+        alpha[t] = sycl::fmax(to_float(p.a[gate_index(t)]), 1e-30f);
+        beta[t] = to_float(p.b[gate_index(t)]);
       }
     } else {
       // One gather per sub-group: lane t < kTokens makes token t's decay, kTokens + t its beta.
       const float A_neg_h = gate_math::decay_rate(p.A_log[vh]);
-      const float dt_bias_h = static_cast<float>(p.dt_bias[vh]);
+      const float dt_bias_h = to_float(p.dt_bias[vh]);
       float gate = 0.0f;
       if (lane < 2 * kTokens) {
         const float raw =
@@ -359,8 +363,25 @@ CUTE_DEVICE void mtp_chunk_f32_kernel(Params const p) {
           }
           s[j][e] = x;
         }
-        MtpChunkF32Store::copy(s[j],
-                               *reinterpret_cast<MtpChunkF32Slice*>(out_base + row_off + j * kF));
+        if constexpr (!Tile::line_stores) {
+          MtpChunkF32Store::copy(s[j],
+                                 *reinterpret_cast<MtpChunkF32Slice*>(out_base + row_off + j * kF));
+        } else if (j % 2 == 1) {
+          // Slices j - 1 and j of a row are one 64 B line. The first message writes the even
+          // lane's row (its slice j - 1, its partner's copy of slice j), the second the odd lane's.
+          const bool odd = (lane & 1) != 0;
+          MtpChunkF32Slice x;
+          CUTE_UNROLL
+          for (int e = 0; e < kF; ++e)
+            x[e] = sycl::permute_group_by_xor(sg, odd ? s[j - 1][e] : s[j][e], 1);
+          const size_t line = static_cast<size_t>(slice0 + j - 1 + (odd ? 1 : 0)) * kF;
+          const size_t row_a = static_cast<size_t>(odd ? row - 1 : row) * kDim;
+          const size_t row_b = static_cast<size_t>(odd ? row : row + 1) * kDim;
+          MtpChunkF32Store::copy(odd ? x : s[j - 1],
+                                 *reinterpret_cast<MtpChunkF32Slice*>(out_base + row_a + line));
+          MtpChunkF32Store::copy(odd ? s[j] : x,
+                                 *reinterpret_cast<MtpChunkF32Slice*>(out_base + row_b + line));
+        }
       }
     });
   }

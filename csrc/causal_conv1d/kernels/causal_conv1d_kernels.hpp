@@ -653,19 +653,21 @@ constexpr int kLongSeqMinTiles = 64;
 /// Sub-groups per work-group, capped by the channel blocks available.
 constexpr int kMaxSgPerWg = 8;
 
-/// Channel blocks a sub-group issues before consuming any. A work-group owns
-/// kMaxSgPerWg * kBlkInFlight = 32 blocks (1024 channels) of one tile.
+/// Channel blocks per sub-group on the default grid. Full tiles issue them
+/// together; SmallGrf issues fewer at a time.
 constexpr int kBlkInFlight = 4;
 
 /// Up to kSmallGrfMaxWidth<TS>, kShortTiles runs in its own kernel (SmallGrf),
 /// which issues fewer blocks per round, so fewer fragments are live at once
-/// and it can run with kShortTilesGrfFor registers. A work-group still owns the
-/// same kBlkInFlight blocks per sub-group, in kBlkInFlight /
-/// kShortTileBlkInFlight rounds. A wider window holds more registers per block
-/// and spills more there: from one tap wider the small register file is no
-/// longer a win on every short batch, so wider convs run kShortTiles in the
-/// default kernel, with its register file and in-flight count.
+/// and it can run with kShortTilesGrfFor registers. ShortGrid instead owns
+/// and issues just one block per sub-group. A wider window holds more registers
+/// per block and spills more there: from one tap wider the small register file
+/// is no longer a win on every short batch, so wider convs run kShortTiles in
+/// the default kernel, with its register file and in-flight count.
 constexpr int kShortTileBlkInFlight = 2;
+constexpr int kShortGridMaxBatch = 16;
+constexpr int kShortGridMaxBaseGroups = 256;
+constexpr int kShortGridChannelsPerWg = kMaxSgPerWg * kChanPerBlock;
 /// A float state adds two tiles per block in flight; from width 4 on they spill
 /// in the small register file, so a float state stops one width earlier.
 template <class TS>
@@ -710,6 +712,15 @@ struct TileSequence {
   int b, seq_start, seq_end, slot;
   bool has_init;
 };
+
+/// Sequence b's initial-state flag; the sub-group must be converged. The
+/// broadcast keeps the default from merging with the array load (private memory).
+template <class Args>
+CUTE_DEVICE bool initial_state_of(sycl::sub_group const& sg, Args const& p, int b) {
+  bool init = sycl::group_broadcast(sg, int(p.has_initial_state_default)) != 0;
+  if (p.has_initial_state != nullptr) init = p.has_initial_state[b];
+  return init;
+}
 
 /// The sequence of `tile`: the largest b with key(b) = qsl[b] / kPosPerTile + b
 /// <= tile. Every load is issued by all 16 lanes at once, so the sub-group must
@@ -756,8 +767,7 @@ CUTE_DEVICE TileSequence find_tile_sequence(sycl::sub_group const& sg, int lane,
   }
   if (lo == hi) {  // one candidate (a single sequence): no sub-group exchange
     return {lo, qsl[lo], qsl[lo + 1], p.cache_indices ? p.cache_indices[lo] : lo,
-            p.has_initial_state != nullptr ? p.has_initial_state[lo]
-                                           : p.has_initial_state_default};
+            initial_state_of(sg, p, lo)};
   }
   const int c = lo + lane;
   const bool valid = c <= hi;
@@ -765,8 +775,7 @@ CUTE_DEVICE TileSequence find_tile_sequence(sycl::sub_group const& sg, int lane,
   const int start = qsl[cb];
   const int end = qsl[cb + 1];
   const int slot = p.cache_indices ? p.cache_indices[cb] : cb;
-  const bool init = p.has_initial_state != nullptr ? p.has_initial_state[cb]
-                                                   : p.has_initial_state_default;
+  const bool init = initial_state_of(sg, p, cb);
   const int n = sycl::reduce_over_group(
       sg, (valid && tiles_of(start) + c <= tile) ? 1 : 0, sycl::plus<int>());
   const int w = sycl::max(n, 1) - 1;
@@ -800,14 +809,50 @@ struct FwdBands {
   int cg_base[3] = {0, 0, 0};
 };
 
+/// Elements of the gate copy each work-item converts.
+constexpr int kGateCopyPerItem = 8;
+
+/// Work-groups of wg_items work-items the gate copy takes.
+template <class T>
+inline int64_t gate_copy_groups(GateCopy<T> const& g, int64_t rows, int wg_items) {
+  const int64_t per_wg = int64_t(wg_items) * kGateCopyPerItem;
+  return (rows * 2 * g.heads + per_wg - 1) / per_wg;
+}
+
+/// Outer grid rows appended for the gate copy: whole rows of `inner` work-groups.
+template <class T>
+inline size_t gate_copy_rows(GateCopy<T> const& g, int64_t rows, int wg_items, size_t inner) {
+  const int64_t groups = gate_copy_groups(g, rows, wg_items);
+  return static_cast<size_t>((groups + int64_t(inner) - 1) / int64_t(inner));
+}
+
+/// Gate-copy work-group `wg`: whole sub-groups read consecutive elements.
+template <class T>
+CUTE_DEVICE void copy_gates(GateCopy<T> const& g, int64_t rows, int64_t wg, int wg_items,
+                            int lid) {
+  const int64_t row_len = 2 * int64_t(g.heads);
+  const int64_t n = rows * row_len;
+  int64_t e = wg * wg_items * kGateCopyPerItem + lid;
+  for (int i = 0; i < kGateCopyPerItem && e < n; ++i, e += wg_items) {
+    const int64_t t = e / row_len;
+    const int64_t c = e - t * row_len;
+    const int64_t half = c >= g.heads ? 1 : 0;
+    g.dst[(half * rows + t) * g.heads + c - half * g.heads] =
+        static_cast<float>(g.src[t * g.row_elems + c]);
+  }
+}
+
 /// SmallGrf: the kShortTiles kernel compiled for kShortTilesGrfFor registers
 /// (widths up to kSmallGrfMaxWidth<TS>); otherwise the kFwdGrf kernel, which runs
-/// the variant it is launched with.
-template <class T, class TS, int Width, bool YAligned64, bool SegBands, bool SmallGrf>
+/// the variant it is launched with. Gates: work-groups from conv_groups on
+/// (whole outer rows) run the gate copy.
+template <class T, class TS, int Width, bool YAligned64, bool SegBands, bool SmallGrf, bool Gates,
+          bool ShortGrid = false>
 CUTE_DEVICE void causal_conv1d_fwd_kernel(sycl::nd_item<2> const& item,
                                           CausalConv1dFwdArguments<T, TS> const& p,
                                           int sg_per_wg, FwdBands const& bands,
-                                          FwdVariant variant) {
+                                          FwdVariant variant, GateCopy<T> const& gates,
+                                          int64_t conv_groups) {
   using namespace cute;
 
   constexpr int kW    = Width;
@@ -820,10 +865,8 @@ CUTE_DEVICE void causal_conv1d_fwd_kernel(sycl::nd_item<2> const& item,
    * state as two 16-channel tiles, rounded when the halo is built. */
   constexpr bool kStateIsT = std::is_same_v<TS, T>;
   static_assert(kRows <= 32, "block2D load height limit is 32 rows");
-  /* Single-buffer shortcut in the SmallGrf kernel only (the host sends it
-   * segmented x or y as a banded launch). The other unbanded kernels look the
-   * segment up and take segmented x and y; with the shortcut IGC rejects their
-   * block2D inline asm. */
+  /* Only unbanded SmallGrf has a single x surface. ShortGrid may still have
+   * separate q/k/v outputs; its stores look up the y segment. */
   constexpr bool kSegmentedLookup = SegBands || !SmallGrf;
 
   /* Dispatch walks the linear id with group(1) fastest. Taken as (cgrp, tile)
@@ -832,6 +875,15 @@ CUTE_DEVICE void causal_conv1d_fwd_kernel(sycl::nd_item<2> const& item,
    * cover whole rows. For a multi-buffer x the bands keep them on one buffer
    * at a time. The band table is built on the host, so no integer divide
    * precedes the first load. */
+  if constexpr (Gates) {
+    const int64_t linear =
+        int64_t(item.get_group(0)) * int64_t(item.get_group_range(1)) + int64_t(item.get_group(1));
+    if (linear >= conv_groups) {
+      copy_gates(gates, p.total_tokens, linear - conv_groups,
+                 static_cast<int>(item.get_local_range(1)), static_cast<int>(item.get_local_id(1)));
+      return;
+    }
+  }
   int cgrp = 0, tile = 0;
   if constexpr (SegBands) {
     const int L = static_cast<int>(item.get_group(0) * item.get_group_range(1) + item.get_group(1));
@@ -849,7 +901,7 @@ CUTE_DEVICE void causal_conv1d_fwd_kernel(sycl::nd_item<2> const& item,
   const int lane  = lid % kSubGroupSize;
   const int sg_id = lid / kSubGroupSize;
 
-  const int blocks_per_wg = sg_per_wg * kBlkInFlight;
+  const int blocks_per_wg = sg_per_wg * (ShortGrid ? 1 : kBlkInFlight);
   const int blk_begin = cgrp * blocks_per_wg;
   const int blk_end_all = p.dim / kCPB;
   const int blk_end = blk_begin + blocks_per_wg < blk_end_all ? blk_begin + blocks_per_wg
@@ -867,7 +919,7 @@ CUTE_DEVICE void causal_conv1d_fwd_kernel(sycl::nd_item<2> const& item,
                                          : XeStoreCachePolicy::kDefault;
     for (int blk = blk_begin + sg_id; blk < blk_end; blk += sg_per_wg) {
       int ycol;
-      const Segment<T> sy = pick_segment<kSegmentedLookup>(p.y, blk * kCPB, ycol);
+      const Segment<T> sy = pick_segment<kSegmentedLookup || ShortGrid>(p.y, blk * kCPB, ycol);
       Tensor mY = make_tensor(make_gmem_ptr(sy.ptr),
                               make_layout(make_shape(p.total_tokens, sy.chan_count),
                                           make_stride(sy.row_elems, _1{})));
@@ -1115,7 +1167,7 @@ CUTE_DEVICE void causal_conv1d_fwd_kernel(sycl::nd_item<2> const& item,
       if constexpr (kHasTail) return get<0>(ld); else return ld;
     }();
     int ycol = 0;
-    const Segment<T> sy = pick_segment<kSegmentedLookup>(p.y, blk * kCPB, ycol);
+    const Segment<T> sy = pick_segment<kSegmentedLookup || ShortGrid>(p.y, blk * kCPB, ycol);
     /* seq_end rows: the hardware clips a partial last tile, so it never writes
      * the next sequence's rows. */
     Tensor mY = make_tensor(make_gmem_ptr(sy.ptr),
@@ -1210,7 +1262,7 @@ CUTE_DEVICE void causal_conv1d_fwd_kernel(sycl::nd_item<2> const& item,
     }
   };
 
-  constexpr int kInFlight = SmallGrf ? kShortTileBlkInFlight : kBlkInFlight;
+  constexpr int kInFlight = ShortGrid ? 1 : SmallGrf ? kShortTileBlkInFlight : kBlkInFlight;
   /* One copy of the block loop per (fstate, may_commit, short_tiles), all
    * bool_constants. In a loop with the state write and full tiles, a long
    * sequence's tail rows are issued with the window, so the state write waits
@@ -1490,8 +1542,9 @@ CUTE_DEVICE void causal_conv1d_empty_kernel(sycl::nd_item<1> const&) {}
 /* ---------------------------------------------------------------------------
  * Named kernel classes -- one per submit, so a profiler can tell them apart.
  * ------------------------------------------------------------------------- */
-template <class T, class TS, int Width, bool YAligned64, bool SegBands, bool SmallGrf>
+template <class T, class TS, int Width, bool YAligned64, bool SegBands, bool SmallGrf, bool Gates>
 class CausalConv1dFwdKernel;
+template <class T, class TS, int Width> class CausalConv1dShortGridKernel;
 template <class T, class TS, int Width, int SeqPerSg> class CausalConv1dUpdateKernel;
 template <class Tin, class T> class CausalConv1dPrepWeightsKernel;
 class CausalConv1dEmptyKernel;
@@ -1602,9 +1655,10 @@ inline int sg_per_wg_for(int dim) {
 }
 
 /// Forward grid: (channel groups, tiles).
-inline sycl::range<2> fwd_groups(int dim, int total_tokens, int batch_size) {
+inline sycl::range<2> fwd_groups(int dim, int total_tokens, int batch_size,
+                                 int blocks_per_sg = kBlkInFlight) {
   const int blocks = dim / kChanPerBlock;
-  const int per_wg = sg_per_wg_for(dim) * kBlkInFlight;
+  const int per_wg = sg_per_wg_for(dim) * blocks_per_sg;
   // + 1: the padding sequence's last tile (see store_padding_rows).
   return sycl::range<2>((blocks + per_wg - 1) / per_wg,
                         total_tokens / kPosPerTile + batch_size + 1);
@@ -1637,12 +1691,15 @@ inline int fwd_bands(CausalConv1dFwdArguments<T, TS> const& args, FwdBands& out)
 /* ---------------------------------------------------------------------------
  * Launch stages
  * ------------------------------------------------------------------------- */
-template <class T, class TS, int Width, bool YAligned64, bool SegBands, bool SmallGrf>
+template <class T, class TS, int Width, bool YAligned64, bool SegBands, bool SmallGrf, bool Gates,
+          bool ShortGrid = false>
 void launch_fwd(sycl::queue& queue, CausalConv1dFwdArguments<T, TS> const& args,
-                FwdBands const& bands, FwdVariant variant) {
+                FwdBands const& bands, FwdVariant variant, GateCopy<T> const& gates) {
   static_assert(!SmallGrf || Width <= kSmallGrfMaxWidth<TS>, "SmallGrf is the narrow kShortTiles kernel");
+  static_assert(!(ShortGrid && (Gates || SegBands)), "ShortGrid is unbanded, without the gate copy");
   const int sg_per_wg = sg_per_wg_for(args.dim);
-  const sycl::range<2> groups = fwd_groups(args.dim, args.total_tokens, args.batch_size);
+  const sycl::range<2> groups =
+      fwd_groups(args.dim, args.total_tokens, args.batch_size, ShortGrid ? 1 : kBlkInFlight);
   const sycl::range<2> local(1, static_cast<size_t>(sg_per_wg * kSubGroupSize));
   constexpr int kGrf =
       SmallGrf ? kShortTilesGrfFor<TS, Width, SegBands> : kFwdGrf;
@@ -1650,24 +1707,46 @@ void launch_fwd(sycl::queue& queue, CausalConv1dFwdArguments<T, TS> const& args,
   const auto a = args;
   const FwdBands bd = bands;
   const FwdVariant v = variant;
-  /* Two lambdas, not an if constexpr inside one: an external host compiler
-   * captures `bd` even from a discarded branch, and the host and device
-   * lambda sizes then disagree. */
+  const GateCopy<T> g = gates;
+  const int64_t conv_groups = int64_t(groups[0]) * int64_t(groups[1]);
+  // Gates: whole outer rows appended for the copy.
+  const size_t copy_rows =
+      Gates ? gate_copy_rows(g, a.total_tokens, static_cast<int>(local[1]),
+                             SegBands ? groups[1] : groups[0])
+            : 0;
+  using Name = std::conditional_t<
+      ShortGrid, CausalConv1dShortGridKernel<T, TS, Width>,
+      CausalConv1dFwdKernel<T, TS, Width, YAligned64, SegBands, SmallGrf, Gates>>;
+  /* One lambda per (SegBands, Gates), not an if constexpr inside one: an
+   * external host compiler captures `bd` or `g` even from a discarded
+   * branch, and the host and device lambda sizes then disagree. */
   if constexpr (SegBands) {
-    deepklox::nd_launch<CausalConv1dFwdKernel<T, TS, Width, YAligned64, true, SmallGrf>>(
-        queue, sycl::nd_range<2>{groups * local, local},
-        KernelWithProps{props, [=](sycl::nd_item<2> item) {
-          causal_conv1d_fwd_kernel<T, TS, Width, YAligned64, true, SmallGrf>(item, a, sg_per_wg,
-                                                                             bd, v);
-        }});
+    const sycl::nd_range<2> nd{sycl::range<2>(groups[0] + copy_rows, groups[1]) * local, local};
+    if constexpr (Gates) {
+      deepklox::nd_launch<Name>(queue, nd, KernelWithProps{props, [=](sycl::nd_item<2> item) {
+        causal_conv1d_fwd_kernel<T, TS, Width, YAligned64, true, SmallGrf, true>(
+            item, a, sg_per_wg, bd, v, g, conv_groups);
+      }});
+    } else {
+      deepklox::nd_launch<Name>(queue, nd, KernelWithProps{props, [=](sycl::nd_item<2> item) {
+        causal_conv1d_fwd_kernel<T, TS, Width, YAligned64, true, SmallGrf, false>(
+            item, a, sg_per_wg, bd, v, GateCopy<T>{}, 0);
+      }});
+    }
   } else {
     // (tiles, channel groups): the channel group stays fastest in dispatch order.
-    deepklox::nd_launch<CausalConv1dFwdKernel<T, TS, Width, YAligned64, false, SmallGrf>>(
-        queue, sycl::nd_range<2>{sycl::range<2>(groups[1], groups[0]) * local, local},
-        KernelWithProps{props, [=](sycl::nd_item<2> item) {
-          causal_conv1d_fwd_kernel<T, TS, Width, YAligned64, false, SmallGrf>(item, a, sg_per_wg,
-                                                                              FwdBands{}, v);
-        }});
+    const sycl::nd_range<2> nd{sycl::range<2>(groups[1] + copy_rows, groups[0]) * local, local};
+    if constexpr (Gates) {
+      deepklox::nd_launch<Name>(queue, nd, KernelWithProps{props, [=](sycl::nd_item<2> item) {
+        causal_conv1d_fwd_kernel<T, TS, Width, YAligned64, false, SmallGrf, true>(
+            item, a, sg_per_wg, FwdBands{}, v, g, conv_groups);
+      }});
+    } else {
+      deepklox::nd_launch<Name>(queue, nd, KernelWithProps{props, [=](sycl::nd_item<2> item) {
+        causal_conv1d_fwd_kernel<T, TS, Width, YAligned64, false, SmallGrf, false, ShortGrid>(
+            item, a, sg_per_wg, FwdBands{}, v, GateCopy<T>{}, 0);
+      }});
+    }
   }
 }
 
@@ -1747,18 +1826,19 @@ inline cutlass::Status causal_conv1d_validate(CausalConv1dUpdateArguments<T, TS>
   return cutlass::Status::kSuccess;
 }
 
-/// causal_conv1d_fn. One submit: the convolution, and (when conv_states is set)
-/// the state write-back. kY picks the y store; see YStore.
-template <YStore kY = YStore::kAligned64, class T, class TS>
-inline cutlass::Status causal_conv1d_fwd(sycl::queue& queue,
-                                         CausalConv1dFwdArguments<T, TS> const& args) {
+namespace detail {
+
+template <YStore kY, bool Gates, class T, class TS>
+inline cutlass::Status run_fwd(sycl::queue& queue, CausalConv1dFwdArguments<T, TS> const& args,
+                               GateCopy<T> const& gates) {
   const cutlass::Status st = causal_conv1d_validate<kY>(args);
   if (st != cutlass::Status::kSuccess) return st;
   return detail::dispatch_width(args.width, [&](auto w) {
     constexpr int W = decltype(w)::value;
     if (args.total_tokens == 0) return;  // every sequence is empty: nothing to write
     if constexpr (W == detail::kSingleTokenWidth && std::is_same_v<T, TS>) {
-      if (detail::single_token_fits(args)) return detail::launch_fwd_single_token(queue, args);
+      if (detail::single_token_fits(args))
+        return detail::launch_fwd_single_token<Gates>(queue, args, gates);
     }
     constexpr bool kAligned = kY == YStore::kAligned64;
     detail::FwdBands bands;
@@ -1779,14 +1859,52 @@ inline cutlass::Status causal_conv1d_fwd(sycl::queue& queue,
       constexpr bool kSmall = decltype(small_grf)::value;
       // The unbanded SmallGrf kernel assumes single-buffer x and y (pick_segment).
       const bool multi = multi_band || (kSmall && segmented);
-      multi ? detail::launch_fwd<T, TS, W, kAligned, true, kSmall>(queue, args, bands, variant)
-            : detail::launch_fwd<T, TS, W, kAligned, false, kSmall>(queue, args, bands, variant);
+      multi ? detail::launch_fwd<T, TS, W, kAligned, true, kSmall, Gates>(queue, args, bands,
+                                                                          variant, gates)
+            : detail::launch_fwd<T, TS, W, kAligned, false, kSmall, Gates>(queue, args, bands,
+                                                                           variant, gates);
     };
     if constexpr (W <= detail::kSmallGrfMaxWidth<TS>) {
-      if (variant == detail::FwdVariant::kShortTiles) { launch(std::true_type{}); return; }
+      if (variant == detail::FwdVariant::kShortTiles) {
+        if constexpr (!Gates && W == 4 && kAligned && detail::kSingleTokenTypes<T, TS>) {
+          // Split the channel axis only when it yields at least two full groups
+          // per tile and the default grid (including padding tiles) is small.
+          if (batch <= detail::kShortGridMaxBatch && tokens > batch &&
+              args.x.count == 1 &&
+              args.dim >= 2 * detail::kShortGridChannelsPerWg &&
+              detail::fwd_groups(args.dim, args.total_tokens, args.batch_size)
+                      .size() <= detail::kShortGridMaxBaseGroups) {
+            return detail::launch_fwd<T, TS, W, true, false, true, false, true>(queue, args, {},
+                                                                                variant, gates);
+          }
+        }
+        launch(std::true_type{});
+        return;
+      }
     }
     launch(std::false_type{});
   });
+}
+
+}  // namespace detail
+
+/// causal_conv1d_fn. One submit: the convolution, and (when conv_states is set)
+/// the state write-back. kY picks the y store; see YStore.
+template <YStore kY = YStore::kAligned64, class T, class TS>
+inline cutlass::Status causal_conv1d_fwd(sycl::queue& queue,
+                                         CausalConv1dFwdArguments<T, TS> const& args) {
+  return detail::run_fwd<kY, false>(queue, args, GateCopy<T>{});
+}
+
+/// causal_conv1d_fwd that also runs `gates` (see GateCopy) in the same submit.
+template <YStore kY = YStore::kAligned64, class T, class TS>
+inline cutlass::Status causal_conv1d_fwd(sycl::queue& queue,
+                                         CausalConv1dFwdArguments<T, TS> const& args,
+                                         GateCopy<T> const& gates) {
+  if (gates.src == nullptr || gates.dst == nullptr || gates.heads <= 0 ||
+      gates.row_elems < 2 * int64_t(gates.heads))
+    return cutlass::Status::kErrorInvalidProblem;
+  return detail::run_fwd<kY, true>(queue, args, gates);
 }
 
 /// causal_conv1d_update: one token per sequence, conv_state rolled in place.

@@ -13,11 +13,17 @@ import contextlib
 import math
 import os
 import random
+import re
 
 import torch
 import pytest
 
-from .kernel_tiles import DECODE_TILE_SMALL, profiled_kernel_names, tiles_in
+from .kernel_tiles import (
+    DECODE_TILE_SMALL,
+    last_bool_arguments,
+    profiled_kernel_names,
+    tiles_in,
+)
 from .reference_delta_rule import decode_delta_rule, gdn_gates
 from ..utils import get_scope_params, get_test_scope
 from deepklox.gdn_interface import (
@@ -1352,18 +1358,23 @@ def test_decode_bf16_state_rounds_once(batch_size, num_v_heads, slot_pad, padded
     _assert_padding_untouched(storage, slots, HV * K * K, slot_pad)
 
 
-# B at Hv 32: 32, 64 and 128 heads (the three bf16 tiles), 512 (write-back stores), 1280
-# (L2-uncached stores) and 3200 (the lookahead, L2-uncached stores).
-_BF16_QKV_OFFSET_BATCHES = [1, 2, 4, 16, 40, 100]
+# B at Hv 32. bf16 state: 32, 64 and 128 heads (the three bf16 tiles), 512, 1280 and 3200 (the
+# lookahead). fp32 state: 32 and 256 heads (one-message loads), 512 (2-byte loads only).
+_QKV_OFFSET_CASES = [("bfloat16", b) for b in (1, 2, 4, 16, 40, 100)]
+_QKV_OFFSET_CASES += [("float32", b) for b in (1, 8, 16)]
 if get_test_scope() == "ci":
-    _BF16_QKV_OFFSET_BATCHES = [16]
+    _QKV_OFFSET_CASES = [("bfloat16", 16), ("float32", 8)]
 
 
-@pytest.mark.parametrize("batch_size", _BF16_QKV_OFFSET_BATCHES)
-def test_decode_bf16_state_qkv_offsets_match(batch_size):
-    """The K-128 bf16-state decode loads q, k and v in one message each from
-    aligned bases and two bytes at a time otherwise. The same values from aligned
-    and from 2-byte offset tensors give the same output and state bit for bit."""
+@pytest.mark.parametrize("state_dtype, batch_size", _QKV_OFFSET_CASES)
+def test_decode_qkv_offsets_match(state_dtype, batch_size):
+    """The K-128 decode over a bf16 state, or an fp32 one of up to 256 heads, loads
+    q, k and v in one message each from aligned bases and two bytes at a time
+    otherwise. The same values from aligned tensors and from offset ones (all three,
+    q and k, or v alone) give the same output and state bit for bit, and on CRI the
+    kernel name shows which loads ran. The pool starts 32 B into its storage
+    (slice aligned, off 64 B lines), so GdnDecodeSlmRmwKernel takes none of
+    these calls."""
     _skip_if_no_xpu()
     torch.manual_seed(31)
     device = torch.device("xpu")
@@ -1377,8 +1388,9 @@ def test_decode_bf16_state_qkv_offsets_match(batch_size):
     A_log = torch.randn(HV, device=device) * 0.1
     dt_bias = torch.randn(HV, device=device) * 0.1
     slots = 2 * B
-    initial = (torch.randn(slots, HV, K, K, device=device) * 0.5).to(dtype)
+    initial = (torch.randn(slots, HV, K, K, device=device) * 0.5).to(getattr(torch, state_dtype))
     read = torch.randperm(slots, device=device)[:B].to(torch.int32)
+    pool_elems = 32 // initial.element_size()
 
     def at_offset(x, elems):
         # A contiguous copy of x that starts elems elements into its storage.
@@ -1387,19 +1399,35 @@ def test_decode_bf16_state_qkv_offsets_match(batch_size):
         view.copy_(x)
         return view
 
-    def run(elems):
-        pool = initial.clone()
-        out, _ = gated_delta_rule_decode(
-            at_offset(q, elems), at_offset(k, elems), at_offset(v, elems), None, A_log, a, dt_bias, b,
-            use_qk_l2norm=True, initial_state=pool, initial_state_indices=read,
-        )
-        torch.xpu.synchronize()
-        return out, pool
+    def run(qk_elems, v_elems):
+        pool = at_offset(initial, pool_elems)
 
-    out_vector, pool_vector = run(0)
-    out_scalar, pool_scalar = run(1)
-    assert torch.equal(out_vector, out_scalar), "the vector and the 2-byte q/k/v loads differ"
-    assert torch.equal(pool_vector, pool_scalar), "the vector and the 2-byte q/k/v loads differ"
+        def call():
+            out, _ = gated_delta_rule_decode(
+                at_offset(q, qk_elems), at_offset(k, qk_elems), at_offset(v, v_elems), None, A_log,
+                a, dt_bias, b, use_qk_l2norm=True, initial_state=pool, initial_state_indices=read,
+            )
+            return out
+
+        names, out = profiled_kernel_names(call, "RecurrentGdnKernel", "GdnDecodeSlmRmwKernel")
+        slm = {n for n in names if "GdnDecodeSlmRmwKernel" in n}
+        assert not slm, f"GdnDecodeSlmRmwKernel took a pool off 64 B lines: {sorted(slm)}"
+        # The recurrent kernel's last template argument is kAlignedQkv. No names: no check.
+        aligned = last_bool_arguments(names) if _C.is_xe3p() else set()
+        return out, pool, aligned
+
+    out_vector, pool_vector, aligned = run(0, 0)
+    one_message = state_dtype == "bfloat16" or B * HV <= 256
+    assert aligned in (set(), {one_message}), f"aligned run: kAlignedQkv {aligned}"
+    # q / k at 2 and 8 bytes (slices need 16), v alone at 2 bytes, and v at 8 bytes: whole rows
+    # for the 4-row v tiles only, so its loads depend on the tile.
+    for qk_elems, v_elems in ((1, 1), (1, 0), (4, 0), (0, 1), (0, 4)):
+        out, pool, aligned = run(qk_elems, v_elems)
+        where = f"q/k offset {qk_elems}, v offset {v_elems} elements"
+        assert torch.equal(out_vector, out), f"{where}: the output differs from the aligned run"
+        assert torch.equal(pool_vector, pool), f"{where}: the state differs from the aligned run"
+        if v_elems != 4:
+            assert aligned in (set(), {False}), f"{where}: took the one-message loads"
 
 
 # (state dtype, slot padding bytes, B, head_v_dim) at Hv 64. B 17: 1088 heads. The bf16 launches
@@ -1425,7 +1453,7 @@ def test_decode_large_launch_with_padded_slot_stride_matches_reference(
     padding stay untouched.
 
     Slice-aligned K-128 slots (32 B fp32, 16 B bf16) take the hinted state
-    messages. Launches above the write-back head count (256 heads fp32, 1024
+    messages. Launches above the write-back head count (256 heads fp32, 128
     bf16) take the L2-bypass stores only on 64 B aligned slots, since a
     bypass store must write whole 64 B lines. Other fp32 slots take the plain
     path, other bf16 slots the write-back stores. bf16 launches past 6144
@@ -1480,6 +1508,14 @@ _BF16_DECODE_SUBGROUPS_PER_XE_CORE = 64
 _BF16_DECODE_EIGHT_ROW_V_ROWS = 8
 _DECODE_TILE_BF16 = (128, 8, 128, 3)
 _BF16_GQA_NUM_K_HEADS = 16
+# bf16 decode on 64 B aligned slots stores the state L2 write-back up to this many heads
+# (B * Hv), L2-uncached above. StateMsg values, without and with the lookahead.
+_BF16_L2_WRITE_BACK_MAX_HEADS = 128
+# kDecodeSlmMinHeadsPerXeCore: GdnDecodeSlmRmwKernel takes a single-token decode with bf16
+# q / k / v only from this many total v heads (batch x v heads) per Xe-core.
+_DECODE_SLM_MIN_HEADS_PER_XE_CORE = 4
+_STATE_MSG_L2_WRITE_BACK = {1, 4}
+_STATE_MSG_L2_UNCACHED = {2, 5}
 
 _BF16_GQA_CASES = [
     # (num_v_heads, wave fraction, extra batch): B * Hv just below and past each tile limit,
@@ -1488,11 +1524,13 @@ _BF16_GQA_CASES = [
     (16, 1.0, 0), (16, 1.0, 1),
     (16, 1.5, 0), (16, 1.5, 1),
     # (num_v_heads, None, batch): GQA 3, and either side of the bf16 L2 write-back store limit
-    # (1024 heads: B 21 and 22).
-    (48, None, 1), (48, None, 3), (48, None, 4), (48, None, 21), (48, None, 22),
+    # (128 heads: B 2 and 3).
+    (48, None, 1), (48, None, 2), (48, None, 3), (48, None, 4),
 ]
 if get_test_scope() == "ci":
-    _BF16_GQA_CASES = [(16, 0.5, 0), (16, 1.0, 0), (16, 1.5, 0)]
+    _BF16_GQA_CASES = [
+        (16, 0.5, 0), (16, 1.0, 0), (16, 1.5, 0), (48, None, 2), (48, None, 3),
+    ]
 
 
 def _bf16_decode_wave_subgroups():
@@ -1511,24 +1549,38 @@ def _expected_bf16_decode_tile(heads, value_size):
 
 
 def _decode_kernel_tiles(fn):
-    """The DecodeTile arguments of every recurrent kernel ``fn`` launches, from the
-    profiler's kernel names (None when it records none), and ``fn``'s result."""
-    names, result = profiled_kernel_names(fn, "RecurrentGdnKernel")
+    """The DecodeTile arguments and the StateMsg values of every recurrent kernel ``fn``
+    launches, from the profiler's kernel names (None, None when it records none), and
+    ``fn``'s result. A launch of GdnDecodeSlmRmwKernel alone gives ("slm", None)."""
+    names, result = profiled_kernel_names(fn, "RecurrentGdnKernel", "GdnDecodeSlmRmwKernel")
     if not names:
-        return None, result
+        return None, None, result
+    slm = {n for n in names if "GdnDecodeSlmRmwKernel" in n}
+    if slm:
+        assert slm == names, f"both decode kernels ran: {sorted(names)}"
+        return "slm", None, result
     tiles = tiles_in(names, "DecodeTile")
     assert tiles, f"no tile in the kernel names {sorted(names)}"
-    return tiles, result
+    msgs = {int(m) for n in names for m in re.findall(r"StateMsg\)(\d+)", n)}
+    return tiles, msgs, result
 
 
-@pytest.mark.parametrize("misaligned", [False, True], ids=["aligned", "misaligned_qkv"])
+def _decode_slm_floor():
+    """The head floor (batch x v heads) from which GdnDecodeSlmRmwKernel takes a
+    single-token bf16 decode on 64 B lines."""
+    return _DECODE_SLM_MIN_HEADS_PER_XE_CORE * torch.xpu.get_device_properties().gpu_subslice_count
+
+
+@pytest.mark.parametrize("layout", ["aligned", "misaligned_qkv", "pool_off_64b"])
 @pytest.mark.parametrize("num_v_heads, wave_fraction, batch", _BF16_GQA_CASES)
-def test_decode_bf16_state_gqa_matches_reference(num_v_heads, wave_fraction, batch, misaligned):
+def test_decode_bf16_state_gqa_matches_reference(num_v_heads, wave_fraction, batch, layout):
     """K=V=128 decode over a bf16 pool with 16 key heads (GQA 1, 3), against the
     reference, at head counts on both sides of each tile and store limit of this
-    device; the launch takes the tile the wave rule names. q, k and v are 16 B
-    aligned, or each starts one element into its storage (2 B aligned). Unread
-    slots stay untouched."""
+    device. q, k and v are 16 B aligned, or each starts one element into its
+    storage (2 B aligned); the pool is on 64 B lines, or starts 16 B into its
+    storage. Aligned calls from the head floor run GdnDecodeSlmRmwKernel; the rest
+    take the tile the wave rule names and the state stores the head count names
+    (write-back off 64 B lines). Unread slots stay untouched."""
     _skip_if_no_xpu()
     if not _C.is_xe3p():
         pytest.skip("the bf16 decode tiles run on Xe3P (CRI) only")
@@ -1542,31 +1594,39 @@ def test_decode_bf16_state_gqa_matches_reference(num_v_heads, wave_fraction, bat
     else:
         wave_heads = _bf16_decode_wave_subgroups() // (K // _BF16_DECODE_EIGHT_ROW_V_ROWS)
         B = max(1, int(wave_fraction * wave_heads) // HV) + batch
-    offset = 1 if misaligned else 0
+    offset = 1 if layout == "misaligned_qkv" else 0
 
     def activation(*shape):
         n = math.prod(shape)
         return torch.randn(n + offset, dtype=dtype, device=device)[offset:].view(*shape)
 
     q, k, v = activation(B, 1, H, K), activation(B, 1, H, K), activation(B, 1, HV, K)
-    assert (q.data_ptr() % 16 != 0) == misaligned
+    assert (q.data_ptr() % 16 != 0) == (layout == "misaligned_qkv")
     a = torch.randn(B, 1, HV, dtype=dtype, device=device) * 0.1
     b = torch.randn(B, 1, HV, dtype=dtype, device=device)
     A_log = torch.randn(HV, device=device) * 0.1
     dt_bias = torch.randn(HV, device=device) * 0.1
     slots = 2 * B
-    _, pool = _strided_pool(slots, HV, K, K, torch.bfloat16, 0, device)
+    base_pad = 8 if layout == "pool_off_64b" else 0
+    _, pool = _strided_pool(slots, HV, K, K, torch.bfloat16, 0, device, base_pad=base_pad)
     before = pool.clone()
     read = torch.randperm(slots, device=device)[:B].to(torch.int32)
     scale = K ** -0.5
 
-    tiles, (out, _) = _decode_kernel_tiles(lambda: gated_delta_rule_decode(
+    tiles, msgs, (out, _) = _decode_kernel_tiles(lambda: gated_delta_rule_decode(
         q, k, v, None, A_log, a, dt_bias, b, scale=scale, use_qk_l2norm=True,
         initial_state=pool, initial_state_indices=read,
     ))
     # A build whose profiler records no XPU kernel names checks the results only.
     if tiles is not None:
+        slm = layout == "aligned" and B * HV >= _decode_slm_floor()
+        assert (tiles == "slm") == slm, f"B * Hv {B * HV}: GdnDecodeSlmRmwKernel {tiles == 'slm'}"
+    if tiles not in (None, "slm"):
         assert tiles == {_expected_bf16_decode_tile(B * HV, K)}, f"B * Hv {B * HV}: tiles {tiles}"
+        stores = (_STATE_MSG_L2_WRITE_BACK
+                  if B * HV <= _BF16_L2_WRITE_BACK_MAX_HEADS or layout == "pool_off_64b"
+                  else _STATE_MSG_L2_UNCACHED)
+        assert msgs and msgs <= stores, f"B * Hv {B * HV}: StateMsg {msgs}"
 
     ref_o, ref_state = decode_delta_rule(
         q.squeeze(1).float().cpu(), k.squeeze(1).float().cpu(), v.squeeze(1).float().cpu(),
@@ -1581,6 +1641,117 @@ def test_decode_bf16_state_gqa_matches_reference(num_v_heads, wave_fraction, bat
     unread = torch.ones(slots, dtype=torch.bool, device=device)
     unread[read.long()] = False
     assert torch.equal(pool[unread], before[unread]), "an unread slot was written"
+
+
+@pytest.mark.parametrize("state_dtype", [torch.float32, torch.bfloat16], ids=["fp32", "bf16"])
+@pytest.mark.parametrize("side", ["below", "at"])
+def test_decode_slm_rmw_takes_calls_from_its_head_floor(side, state_dtype):
+    """K = V = 128 decode with Hk 2 / Hv 8: one batch below the head floor runs
+    RecurrentGdnKernel, the batch at the floor runs GdnDecodeSlmRmwKernel; both
+    match the reference and leave unread slots untouched."""
+    _skip_if_no_xpu()
+    if not _C.is_xe3p():
+        pytest.skip("GdnDecodeSlmRmwKernel runs on Xe3P (CRI) only")
+    torch.manual_seed(7)
+    device = torch.device("xpu")
+    dtype = torch.bfloat16
+    K, H, HV = 128, 2, 8
+    floor = _decode_slm_floor()
+    B = -(-floor // HV) - (1 if side == "below" else 0)
+    q = torch.randn(B, 1, H, K, dtype=dtype, device=device)
+    k = torch.randn(B, 1, H, K, dtype=dtype, device=device)
+    v = torch.randn(B, 1, HV, K, dtype=dtype, device=device)
+    a = torch.randn(B, 1, HV, dtype=dtype, device=device) * 0.1
+    b = torch.randn(B, 1, HV, dtype=dtype, device=device)
+    A_log = torch.randn(HV, device=device) * 0.1
+    dt_bias = torch.randn(HV, device=device) * 0.1
+    slots = 2 * B
+    _, pool = _strided_pool(slots, HV, K, K, state_dtype, 0, device)
+    before = pool.clone()
+    read = torch.randperm(slots, device=device)[:B].to(torch.int32)
+    scale = K ** -0.5
+
+    names, (out, _) = profiled_kernel_names(lambda: gated_delta_rule_decode(
+        q, k, v, None, A_log, a, dt_bias, b, scale=scale, use_qk_l2norm=True,
+        initial_state=pool, initial_state_indices=read,
+    ), "RecurrentGdnKernel", "GdnDecodeSlmRmwKernel")
+    # The route is the point of this test: fail when the profiler records no decode kernel.
+    assert names, f"B * Hv {B * HV} (floor {floor}): the profiler records no decode kernel"
+    took_slm = any("GdnDecodeSlmRmwKernel" in n for n in names)
+    assert took_slm == (side == "at"), f"B * Hv {B * HV} (floor {floor}): {sorted(names)}"
+
+    ref_o, ref_state = decode_delta_rule(
+        q.squeeze(1).float().cpu(), k.squeeze(1).float().cpu(), v.squeeze(1).float().cpu(),
+        before[read.long()].float().transpose(-2, -1).cpu(),
+        A_log=A_log.cpu(), a=a.squeeze(1).cpu(), dt_bias=dt_bias.cpu(), b=b.squeeze(1).cpu(),
+        scale_factor=scale, use_l2_norm=True,
+    )
+    _assert_output_matches(out.squeeze(1).float().cpu(), ref_o)
+    torch.testing.assert_close(
+        pool[read.long()].float().cpu(), ref_state.transpose(-2, -1), atol=2e-2, rtol=2e-2,
+    )
+    unread = torch.ones(slots, dtype=torch.bool, device=device)
+    unread[read.long()] = False
+    assert torch.equal(pool[unread], before[unread]), "an unread slot was written"
+
+
+@pytest.mark.parametrize("state_dtype", [torch.float32, torch.bfloat16], ids=["fp32", "bf16"])
+def test_decode_slm_rmw_qkv_offsets_match(state_dtype):
+    """GdnDecodeSlmRmwKernel takes q and k from 16 B and v from 4 B alignment. At the head
+    floor, on a pool on 64 B lines, the same values from aligned q / k / v and from offset
+    ones (q and k at 16 B, v at 4, 8 and 16 B) run that kernel and give the same output and
+    state bit for bit."""
+    _skip_if_no_xpu()
+    if not _C.is_xe3p():
+        pytest.skip("GdnDecodeSlmRmwKernel runs on Xe3P (CRI) only")
+    torch.manual_seed(37)
+    device = torch.device("xpu")
+    dtype = torch.bfloat16
+    K, H, HV = 128, 2, 8
+    B = -(-_decode_slm_floor() // HV)
+    q = torch.randn(B, 1, H, K, dtype=dtype, device=device)
+    k = torch.randn(B, 1, H, K, dtype=dtype, device=device)
+    v = torch.randn(B, 1, HV, K, dtype=dtype, device=device)
+    a = torch.randn(B, 1, HV, dtype=dtype, device=device) * 0.1
+    b = torch.randn(B, 1, HV, dtype=dtype, device=device)
+    A_log = torch.randn(HV, device=device) * 0.1
+    dt_bias = torch.randn(HV, device=device) * 0.1
+    slots = 2 * B
+    _, initial = _strided_pool(slots, HV, K, K, state_dtype, 0, device)
+    read = torch.randperm(slots, device=device)[:B].to(torch.int32)
+
+    def at_offset(x, elems):
+        # A contiguous copy of x that starts elems elements past a 64 B line.
+        storage = torch.empty(x.numel() + elems + 64, dtype=x.dtype, device=x.device)
+        start = (-storage.data_ptr() % 64) // x.element_size() + elems
+        view = storage[start:start + x.numel()].view(x.shape)
+        view.copy_(x)
+        return view
+
+    def run(qk_elems, v_elems):
+        pool = initial.clone()
+        assert pool.data_ptr() % 64 == 0
+
+        def call():
+            out, _ = gated_delta_rule_decode(
+                at_offset(q, qk_elems), at_offset(k, qk_elems), at_offset(v, v_elems), None, A_log,
+                a, dt_bias, b, use_qk_l2norm=True, initial_state=pool, initial_state_indices=read,
+            )
+            return out
+
+        names, out = profiled_kernel_names(call, "RecurrentGdnKernel", "GdnDecodeSlmRmwKernel")
+        where = f"q/k offset {qk_elems}, v offset {v_elems} elements"
+        # The bit-exact checks below cover GdnDecodeSlmRmwKernel only if it ran.
+        assert names, f"{where}: the profiler records no decode kernel"
+        assert all("GdnDecodeSlmRmwKernel" in n for n in names), f"{where}: {sorted(names)}"
+        return out, pool
+
+    out_aligned, pool_aligned = run(0, 0)
+    for qk_elems, v_elems in ((8, 0), (0, 2), (0, 4), (0, 8), (8, 2)):
+        out, pool = run(qk_elems, v_elems)
+        where = f"q/k offset {qk_elems}, v offset {v_elems} elements"
+        assert torch.equal(out_aligned, out), f"{where}: the output differs from the aligned run"
+        assert torch.equal(pool_aligned, pool), f"{where}: the state differs from the aligned run"
 
 
 if get_test_scope() == "ci":

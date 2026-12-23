@@ -83,9 +83,10 @@
     two-per-byte as uint8, lower K in the low nibble; the logical K is
     recovered on the Python side. Scales arrive already packed into the
     padded device surface the kernel reads, in its store type; this adapter
-    does no scale conversion or packing. The FP32 tensor scales are the
-    exception: a one-element A scale and a [num_experts] B scale, used as
-    given.
+    does no scale conversion or packing. Two exceptions: fp8_block scales
+    arrive in their logical row-major layout (check_fp8_block_scales), and the
+    FP32 tensor scales are a one-element A scale and a [num_experts] B scale,
+    used as given.
  */
 #include <torch/all.h>
 #include <ATen/xpu/XPUContext.h>
@@ -111,6 +112,7 @@
 #include "grouped_gemm/grouped_gemm_interface.h"  // kBlock2dMaxExtent
 #include "grouped_gemm/xe_3/kernels/moe_grouped_gemm/runner/moe_api.hpp"
 #include "grouped_gemm/xe_3/kernels/moe_grouped_gemm/runner/moe_setup_inputs.hpp"
+#include "grouped_gemm/xe_3/kernels/moe_grouped_gemm/mxfp4_down/mxfp4_down.h"
 
 // B must arrive prepacked (deepklox.prepack_moe_weights_xe3). The kernel can
 // optionally be built to read B unprepacked via the MOE_PREPACKED_B_LOAD_*
@@ -125,8 +127,8 @@ static_assert(MOE_PREPACKED_B_LOAD_MXFP4 && MOE_PREPACKED_B_LOAD_FP8 &&
               "xe3 moe_gemm: deepklox prepacks B for every dtype; build with the "
               "MOE_PREPACKED_B_LOAD_* gates on (the MoE code's default). Plain "
               "(non-prepacked) B needs these flags = 0.");
-static_assert(MOE_PREPACKED_B_ATOM_GROUP_BF16 == 2,
-              "xe3 moe_gemm: deepklox.moe_weights packs bf16 with K-atom group 2");
+static_assert(MOE_PREPACKED_B_ATOM_GROUP_BF16 == 2 && MOE_PREPACKED_B_ATOM_GROUP_FP8 == 2,
+              "xe3 moe_gemm: deepklox.moe_weights packs bf16 and fp8 with K-atom group 2");
 
 #pragma clang diagnostic ignored "-Wpass-failed"
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
@@ -236,15 +238,18 @@ inline void run_selected_tile(
     // Without the device counts: one expert may hold every row, and no more
     // than num_tokens (a token routes to an expert at most once). max_rows
     // only picks the decode plan, so the decode hint may override it.
-    int64_t max_rows = num_tokens >= 0 ? std::min(total_rows, num_tokens) : total_rows;
+    // bf16 at 256 <= K <= 384 and N >= 2560 keeps the general kernel past
+    // kDecodeMaxRows rows, so the token count does not bound max_rows there.
+    const bool bf16_mid_k = A.scalar_type() == at::kBFloat16 && K >= 256 && K <= 384 && N >= 2560;
+    int64_t max_rows = num_tokens >= 0 && !bf16_mid_k ? std::min(total_rows, num_tokens) : total_rows;
     if (decode == 1)
-      max_rows = std::min<int64_t>(max_rows, kDecodePlanMaxRows);
+      max_rows = std::min<int64_t>(max_rows, kDecodeMaxRows);
     else if (decode == 0)
-      max_rows = std::max<int64_t>(max_rows, kDecodePlanMaxRows + 1);
+      max_rows = std::max<int64_t>(max_rows, kDecodeMaxRows + 1);
     rows.max_rows = static_cast<int>(max_rows);
     // Best guess at the tile handout's tile count: kTileRows-row tiles across
     // every row, plus half a tile per active expert (each active expert's
-    // last tile is half full on average). Feeds only greedy_tile_estimate
+    // last tile is half full on average). Feeds only want_work_stealing's tile estimate
     // (moe_kernel_flavor_select.hpp); never a correctness check.
     rows.row_tiles = total_rows > 0
         ? static_cast<int>(cute::ceil_div(total_rows, MoeRowStats::kTileRows) +
@@ -358,6 +363,38 @@ inline deepklox::moe::ScaleABlock check_packed_scales(
         a_block.align_elems, " in [", lo, ", ", hi, "]");
   }
   return a_block;
+}
+
+// fp8_block scales in their logical row-major layout, as the kernel reads them:
+// a_scale float32 [total_m, ceil(K/128)], b_scale float32 [E, ceil(N/128), ceil(K/128)],
+// both contiguous on A's device.
+inline void check_fp8_block_scales(
+    const at::Tensor& a_scale,
+    const at::Tensor& b_scale,
+    const at::Tensor& A,
+    int64_t N,
+    int64_t K,
+    int64_t total_m,
+    int64_t num_experts) {
+  using deepklox::moe::kFp8BlockScaleK;
+  using deepklox::moe::kFp8BlockScaleN;
+  const int64_t sk = (K + kFp8BlockScaleK - 1) / kFp8BlockScaleK;
+  const int64_t sn = (N + kFp8BlockScaleN - 1) / kFp8BlockScaleN;
+  TORCH_CHECK(
+      a_scale.scalar_type() == at::kFloat && a_scale.dim() == 2 && a_scale.size(0) == total_m &&
+          a_scale.size(1) == sk && a_scale.is_contiguous(),
+      "moe_gemm fp8_block: a_scale must be float32 [total_m, ceil(K/128)] = [", total_m, ", ",
+      sk, "] and contiguous, got ", a_scale.scalar_type(), " ", a_scale.sizes());
+  TORCH_CHECK(
+      b_scale.scalar_type() == at::kFloat && b_scale.dim() == 3 &&
+          b_scale.size(0) == num_experts && b_scale.size(1) == sn && b_scale.size(2) == sk &&
+          b_scale.is_contiguous(),
+      "moe_gemm fp8_block: b_scale must be float32 [num_experts, ceil(N/128), ceil(K/128)] = [",
+      num_experts, ", ", sn, ", ", sk, "] and contiguous, got ", b_scale.scalar_type(), " ",
+      b_scale.sizes());
+  TORCH_CHECK(
+      a_scale.device() == A.device() && b_scale.device() == A.device(),
+      "moe_gemm fp8_block: a_scale and b_scale must be on A's XPU device");
 }
 
 // DEEPKLOX_MOE_VALIDATE=1 only: read the counts back (syncs the stream) and
@@ -485,6 +522,7 @@ inline at::Tensor grouped_gemm_impl(
   using namespace deepklox::moe;
   const char* dtype = nullptr;
   deepklox::moe::ScaleABlock a_block{};  // scale_k 0: no scales (bf16)
+  int mxfp4_down_sb_pitch = 0;  // mxfp4: the B-scale surface's padded N
   bool fp16_scales = false;    // INT4 x INT8 with fp16 scales
   if (A_dtype == at::kBFloat16 && B_dtype == at::kBFloat16) {
     TORCH_CHECK(
@@ -497,12 +535,12 @@ inline at::Tensor grouped_gemm_impl(
     TORCH_CHECK(
         a_scale.has_value() && b_scale.has_value(),
         "xe3 fp8 moe_gemm requires a_scale and b_scale");
-    // fp8 scaling from a_scale: one-element FP32 = per-tensor (raw, b_scale [E]);
-    // other FP32 = 128x128 block (packed surface); E8M0 1D =
-    // tensor, 2D = MX (see _pack_moe_scales_xe3).
+    // fp8 scaling from the scales: FP32 one-element a_scale = per-tensor (raw, b_scale [E]),
+    // unless b_scale is 3D; other FP32 = 128x128 block (logical layout, check_fp8_block_scales;
+    // one row at K <= 128 also has a one-element a_scale, told apart by its 3D b_scale);
+    // E8M0 1D = tensor, 2D = MX (see _pack_moe_scales_xe3).
     ScaleSurfaceGeom geom{};
-    at::ScalarType store = at::kFloat8_e8m0fnu;
-    if (a_scale->scalar_type() == at::kFloat && a_scale->numel() == 1) {
+    if (a_scale->scalar_type() == at::kFloat && a_scale->numel() == 1 && b_scale->dim() != 3) {
       dtype = "fp8_tensor_fp32_moe";
       TORCH_CHECK(
           activation == 0,
@@ -525,8 +563,7 @@ inline at::Tensor grouped_gemm_impl(
           activation == 0,
           "xe3 moe_gemm: activation 1 (gate/up) runs mxfp8 or fp8 tensor-scaled, not fp8_block");
       dtype = "fp8_block_moe";
-      store = at::kFloat;
-      geom = detail::scale_geom<Fp8BlockE4m3Config>(N, K);
+      detail::check_fp8_block_scales(*a_scale, *b_scale, A, N, K, A_total_M, num_experts);
     } else if (a_scale->dim() == 1) {
       // activation 1 (silu, the gate/up GEMM) selects the registry's fp8 tensor-scaled
       // gate/up flavor (../grouped_gemm.cpp has already checked a_scale/b_scale are present
@@ -540,14 +577,15 @@ inline at::Tensor grouped_gemm_impl(
       dtype = activation == 1 ? "mxfp8_e4m3_moe_gate_up" : "mxfp8_e4m3_moe";
       geom = detail::scale_geom<MxFp8E4m3Config>(N, K);
     }
-    if (geom.scale_k_store > 0)   // the packed surfaces
-      a_block = detail::check_packed_scales(a_scale, b_scale, store, dtype, A, geom,
-                                            A_total_M, num_experts, uniform_m);
+    if (geom.scale_k_store > 0)   // the packed E8M0 surfaces
+      a_block = detail::check_packed_scales(a_scale, b_scale, at::kFloat8_e8m0fnu, dtype, A,
+                                            geom, A_total_M, num_experts, uniform_m);
   } else if (is_mxfp4) {
     dtype = activation == 1 ? "mxfp4_moe_gate_up" : "mxfp4_moe";
     const ScaleSurfaceGeom geom = detail::scale_geom<MxFp4E2m1Config>(N, K);
     a_block = detail::check_packed_scales(a_scale, b_scale, at::kFloat8_e8m0fnu, dtype, A,
                                 geom, A_total_M, num_experts, uniform_m);
+    mxfp4_down_sb_pitch = int(geom.padded_scale_n);
   } else if (is_w4a8) {
     dtype = activation == 1 ? "mxfp4_mxfp8_moe_gate_up" : "mxfp4_mxfp8_moe";
     const ScaleSurfaceGeom geom = detail::scale_geom<MxFp4MxFp8Config>(N, K);
@@ -586,6 +624,19 @@ inline at::Tensor grouped_gemm_impl(
     detail::validate_counts_on_host(
         m_counts, A_total_M, uniform_m,
         a_block.scale_k > 0 ? a_scale : c10::optional<at::Tensor>{}, a_block);
+
+  // mxfp4 down (no activation, no bias) on the mxfp4_down kernels, unless a probing
+  // option or the decode hint is set: those only the main path honours.
+  const bool overridden =
+      options.force_mid || options.force_no_mid || options.memory_config != deepklox::moe::kMemoryConfigDetect || decode >= 0;
+  if (is_mxfp4 && activation == 0 && !bias.has_value() && !overridden &&
+      mxfp4_down::run(detail::moe_setup_for_queue(
+                          at::xpu::getCurrentXPUStream(A.device().index()).queue(),
+                          A.device().index())
+                          .device,
+                      A, B, *a_scale, *b_scale, output, counts_dev, N, K, num_experts,
+                      num_tokens, mxfp4_down_sb_pitch))
+    return output;
 
   detail::run_selected_tile(
       dtype, A, B, a_scale, b_scale, bias, output, counts_dev, N, K, num_experts,

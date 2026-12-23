@@ -86,6 +86,7 @@ struct V2Options {
   const void* vscaleP = nullptr;  // MXFP8 only: dummy P-scale buffer (UE8M0 ones), same layout as vscale
   const float* v_mean = nullptr;  // [B,Hkv,D] V sequence mean (V smooth, FP8)
   bool is_causal = false;
+  bool bf16_scores = false;       // MXFP8 only: BF16 QK scores (opt-in)
   bool varlen = false;
   bool use_tensor_strides = true;
   bool packed_k = false;
@@ -632,7 +633,7 @@ template <bool Causal, typename TileShapeQK, typename TileShapePV,
           typename TileShapeOutput, typename SubgroupLayoutQK,
           int PipelineStages, typename ElementO = cutlass::bfloat16_t,
           bool InterleavePV = false, bool PackedK = false, bool PackedV = false,
-          bool FullStack = true>
+          bool FullStack = true, bool Bf16Scores = false>
 struct SageV2MXConfig {
   using ElementMX = cutlass::mx_float8_t<cutlass::float_e4m3_t>;
   using ElementQ = typename ElementMX::DataType;             // float_e4m3_t
@@ -689,7 +690,8 @@ struct SageV2MXConfig {
         /*BlockScale=*/true, /*F8kvF16mma=*/false, /*PerTensorScale=*/false, /*PagedKV=*/false,
         TiledMMAQK, TiledMMAPV, VTiles,
         TensorQ, TensorK, TensorV, TensorScaleQ, TensorScaleK, TensorScaleV,
-        TensorK, TensorV, void, void, void, void, void, FullStack>;
+        TensorK, TensorV, void, void, void, void, void, FullStack,
+        Bf16Scores>;
 
     using CollectiveEpilogue = cutlass::fmha::collective::SageAttnFMHAFwdEpilogue<
         CollectiveMainloop, TileShapeOutput, TensorO, void>;
@@ -724,27 +726,46 @@ inline bool sage_v2_full_stack(const sycl::queue* queue = nullptr,
 
 template <typename ElementO, typename ShapeQK, typename ShapePV,
           typename ShapeOut, typename SubgroupLayoutQK,
-          bool InterleavePV = false, bool PackedK = false, bool PackedV = false>
+          bool InterleaveCapable = false, bool PackedK = false, bool PackedV = false>
 inline int launch_sage_mx_tiled(V2Options const &options) {
   constexpr int PipelineStages = 2;
   bool const full_stack =
       sage_v2_full_stack(options.queue, options.head_map != nullptr);
+  // BF16 scores are only instantiated for the shapes whose PV load can use the
+  // interleaved layout; everything else keeps the FP32-score kernel.
+  if (options.bf16_scores && !InterleaveCapable)
+    throw std::runtime_error(
+        "SageAttention V2: bf16_scores requires the D128 non-causal "
+        "interleaved-PV kernel configuration");
+  bool const bf16_scores = options.bf16_scores;
   if (options.is_causal) {
-    // Causal keeps the pre-existing tile configuration (no interleave / packing).
+    // Causal keeps the pre-existing tile configuration (no interleave / packing,
+    // and no BF16 scores).
     return full_stack
                ? SageV2MXConfig<true, ShapeQK, ShapePV, ShapeOut, SubgroupLayoutQK,
-                                PipelineStages, ElementO, false, false, false, true>::run(options)
+                                PipelineStages, ElementO, false, false, false, true, false>::run(options)
                : SageV2MXConfig<true, ShapeQK, ShapePV, ShapeOut, SubgroupLayoutQK,
-                                PipelineStages, ElementO, false, false, false, false>::run(options);
+                                PipelineStages, ElementO, false, false, false, false, false>::run(options);
   }
-  if (full_stack)
+  if (full_stack) {
+    if (bf16_scores)
+      return SageV2MXConfig<false, ShapeQK, ShapePV, ShapeOut, SubgroupLayoutQK,
+                            PipelineStages, ElementO, InterleaveCapable, PackedK,
+                            PackedV, true, true>::run(options);
+    // FP32 scores do not use the interleaved PV layout; packed V is a BF16-path
+    // optimization, so keep it off here as well.
     return SageV2MXConfig<false, ShapeQK, ShapePV, ShapeOut, SubgroupLayoutQK,
-                          PipelineStages, ElementO, InterleavePV, PackedK, PackedV,
-                          true>::run(options);
+                          PipelineStages, ElementO, false, PackedK,
+                          /*PackedV=*/false, true, false>::run(options);
+  }
   // Step-8 body: steps 9-11 off, so packed V is not used either (the fwd skips the pack).
+  if (bf16_scores)
+    return SageV2MXConfig<false, ShapeQK, ShapePV, ShapeOut, SubgroupLayoutQK,
+                          PipelineStages, ElementO, InterleaveCapable, PackedK,
+                          /*PackedV=*/false, false, true>::run(options);
   return SageV2MXConfig<false, ShapeQK, ShapePV, ShapeOut, SubgroupLayoutQK,
-                        PipelineStages, ElementO, InterleavePV, PackedK,
-                        /*PackedV=*/false, false>::run(options);
+                        PipelineStages, ElementO, false, PackedK,
+                        /*PackedV=*/false, false, false>::run(options);
 }
 
 inline int sage_v2_mxfp8_wg_q() {
@@ -774,9 +795,9 @@ inline bool sage_v2_mxfp8_pack_v(int head_dim, bool causal, bool mapped) {
 }
 
 inline bool sage_v2_mxfp8_interleave_pv(int head_dim, bool causal,
-                                        bool mapped) {
-  return sage_ka_detail::kInterleavePV && head_dim == 128 && !causal &&
-         !mapped && sage_v2_mxfp8_wg_q() == -128;
+                                        bool mapped, bool bf16_scores) {
+  return bf16_scores && sage_ka_detail::kInterleavePVCapable &&
+         head_dim == 128 && !causal && !mapped && sage_v2_mxfp8_wg_q() == -128;
 }
 
 template <typename ElementO = cutlass::bfloat16_t>

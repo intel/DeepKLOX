@@ -146,7 +146,8 @@ def moe_permute(
         of counts, moe_scales.scale_a_max_elems(T * topk, E, ...), E =
         num_local_experts, and returned [1, N] ([N] for the per-token fp8
         scale), the rank moe_gemm dispatches on. False (the default) returns
-        one scale row per grouped row. No effect without a per-token a_scale.
+        one scale row per grouped row, the layout fp8_block's a_scale needs
+        (moe_gemm rejects a padded one). No effect without a per-token a_scale.
         A workspace built with another pad_a_scale raises ValueError.
       expert_scale_desc: optional int32 [2, E + 1] output when a per-token
         a_scale is padded: row 0 the exclusive scan of m_counts, row 1 each
@@ -331,6 +332,89 @@ def moe_permute(
     # A caller's larger `out` keeps its storage; the result is the [T * topk, H]
     # view (rows past sum(m_counts) are unwritten when routes are dropped).
     return out[:routes], scale_out, m_counts, inv, perm
+
+
+def moe_a_scale_desc(
+    m_counts: torch.Tensor,
+    total_rows: int,
+    scale_k: int,
+    dtype: torch.dtype,
+    out: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """The descriptor of moe_gemm's padded A-scale surface for `m_counts`.
+
+    Returns int32 [2, E + 1], E = m_counts.numel(): row 0 the exclusive scan
+    of m_counts, row 1 each expert's first element in the surface
+    (moe_scales.scale_a_block_elems for scale_k entries per row of `dtype`),
+    each ending with its total. It is the expert_scale_desc moe_permute
+    writes, for any geometry: pass it to swiglu_dynamic_quant (scale_k 1,
+    float32) to have it write gemm2's A scales in the padded layout.
+
+    Args:
+      m_counts: contiguous int32 [E] on XPU, the counts moe_gemm takes; every
+        count non-negative (not checked: it would sync).
+      total_rows: the rows of the grouped A; sum(m_counts) must not exceed
+        it, and its worst-case surface must fit int32.
+      scale_k: surface entries per row (XE3_TENSOR_SCALE_K for the per-token
+        fp8 scale).
+      dtype: float32, float16 or float8_e8m0fnu.
+      out: optional int32 [2, E + 1] buffer.
+    """
+    _require_kernels()
+    if dtype not in _SCALE_DTYPES:
+        raise ValueError(f"dtype must be one of {_SCALE_DTYPES}, got {dtype}")
+    if out is None:
+        out = torch.empty(2, m_counts.numel() + 1, dtype=torch.int32, device=m_counts.device)
+    _C.moe_a_scale_desc(m_counts, total_rows, scale_k, dtype.itemsize, out)
+    return out
+
+
+def moe_pack_a_scales(
+    a_scale: torch.Tensor,
+    m_counts: torch.Tensor,
+    out: Optional[torch.Tensor] = None,
+    expert_scale_desc: Optional[torch.Tensor] = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Pack expert-grouped A scales into moe_gemm's padded A-scale surface on
+    the device, with no host sync: the device counterpart of the A half of
+    moe_scales.pack_moe_scales_xe3, for scales moe_permute did not move (e.g.
+    gemm2's, quantized after gemm1).
+
+    Args:
+      a_scale: contiguous [M] or [M, scale_k], rows grouped by expert in
+        m_counts order (expert 0 | expert 1 | ...): float32 or float16
+        (int4 x int8) or float8_e8m0fnu (MX [M, scale_k]; a 1-D E8M0
+        a_scale is the per-token fp8 scale, written XE3_TENSOR_SCALE_K times
+        per row). fp8_block's a_scale is not packed: moe_gemm reads it as is.
+        Rows past sum(m_counts) are not read.
+      m_counts: contiguous int32 [E] on a_scale's device; every count
+        non-negative and sum(m_counts) at most M (moe_gemm's own precondition
+        on its counts; not checked: it would sync).
+      out: optional buffer of a_scale's dtype with at least
+        moe_scales.scale_a_max_elems(M, E, ...) elements.
+      expert_scale_desc: optional int32 [2, E + 1] output buffer.
+
+    Returns (packed, expert_scale_desc): packed is the surface sized for the
+    worst case of counts, [N] for the per-token fp8 scale and [1, N]
+    otherwise (the rank moe_gemm dispatches on), padding zeroed; the
+    descriptor is moe_a_scale_desc's for this geometry.
+    """
+    _require_kernels()
+    if a_scale.dim() not in (1, 2) or a_scale.dtype not in _SCALE_DTYPES:
+        raise ValueError(
+            f"a_scale must be [M] or [M, scale_k] of {_SCALE_DTYPES}, got "
+            f"{a_scale.dtype} {tuple(a_scale.shape)}")
+    tensor = a_scale.dtype == torch.float8_e8m0fnu and a_scale.dim() == 1
+    scale_k = a_scale.shape[1] if a_scale.dim() == 2 else 1
+    n = _scale_elems(a_scale.shape[0], m_counts.numel(), scale_k, a_scale.dtype, True, tensor)
+    if out is None:
+        out = torch.empty(n, dtype=a_scale.dtype, device=a_scale.device)
+    if expert_scale_desc is None:
+        expert_scale_desc = torch.empty(
+            2, m_counts.numel() + 1, dtype=torch.int32, device=a_scale.device)
+    _C.moe_pack_a_scales(a_scale, m_counts, out, expert_scale_desc)
+    packed = out.view(-1)[:n]
+    return (packed if tensor else packed.view(1, n)), expert_scale_desc
 
 
 def moe_unpermute(

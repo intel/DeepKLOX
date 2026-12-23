@@ -108,3 +108,58 @@ def test_flash_mha_decode_blhd_gqa(kind, causal, page_size, kv_len, group, q_len
         with pytest.raises(AssertionError):
             torch.testing.assert_close(bad, expected, atol=atol, rtol=rtol)
     torch.xpu.empty_cache()
+
+
+# Causal Q longer than KV fully masks the leading query rows, which must come out zero. Full MXFP8
+# (unit E8M0 scales) runs the hdim128 MX decode; bf16 Q with fp8 K/V the hdim256 bf16-MMA decode.
+@pytest.mark.parametrize("kind,head_size", [("mxfp8", 128), ("bf16q_fp8kv", 256)],
+                         ids=["mxfp8_h128", "bf16q_fp8kv_h256"])
+@pytest.mark.parametrize("paged", [False, True], ids=["contiguous_kv", "paged_kv"])
+@torch.inference_mode()
+def test_flash_mha_decode_blhd_causal_q_longer_than_kv(kind, head_size, paged) -> None:
+    group, q_len, kv_len, page_size = 4, 4, 1, 256
+    hq = group * KV_HEADS
+    torch.set_default_device("xpu")
+    torch.xpu.set_device("xpu:0")
+    torch.manual_seed(0)
+
+    q = torch.randn(BATCH, q_len, hq, head_size) / 5
+    k = torch.randn(BATCH, kv_len, KV_HEADS, head_size) / 5
+    v = torch.randn(BATCH, kv_len, KV_HEADS, head_size) / 5
+    if kind == "mxfp8":
+        q_in, k_in, v_in = (t.to(FP8_DTYPE) for t in (q, k, v))
+        ref_q, ref_k, ref_v = (t.float() for t in (q_in, k_in, v_in))
+        intermediate = FP8_DTYPE
+        # Unit scales, sized to cover the packed and the per-head scale layouts.
+        kwargs = dict(q_descale=_e8m0_ones((BATCH, hq, head_size, 64)))
+    else:
+        data = QuantizedMha(kind, q, k, v)
+        q_in, k_in, v_in, kwargs = data.q, data.k, data.v, data.kwargs
+        ref_q, ref_k, ref_v, intermediate = data.ref_q, data.ref_k, data.ref_v, data.intermediate_dtype
+    if paged:
+        k_cache, v_cache, table = pack_paged_kv(
+            k_in.reshape(-1, KV_HEADS, head_size), v_in.reshape(-1, KV_HEADS, head_size),
+            [kv_len] * BATCH, page_size=page_size)
+        kv_scale_shape = (1, KV_HEADS, head_size, -(-k_cache.shape[0] * page_size // 64) * 64)
+    else:
+        k_cache, v_cache, table = k_in, v_in, None
+        kv_scale_shape = (BATCH, KV_HEADS, head_size, 64)
+    if kind == "mxfp8":
+        kwargs.update(k_descale=_e8m0_ones(kv_scale_shape), v_descale=_e8m0_ones(kv_scale_shape))
+
+    expected = mha_attention_ref(
+        ref_q.float().cpu(), ref_k.float().cpu(), ref_v.float().cpu(),
+        causal=True, intermediate_dtype=intermediate).float()
+    assert (expected[:, :q_len - kv_len] == 0).all()
+
+    buffer = torch.full((BATCH, TILE_ROWS, hq, head_size), SENTINEL).bfloat16()
+    with skip_if_page_size_unsupported():
+        _flash_attn_forward(
+            q_in, k_cache, v_cache, out_=buffer[:, :q_len], page_table=table,
+            max_seqlen_q=q_len, max_seqlen_k=kv_len, causal=True,
+            softmax_scale=head_size**-0.5, **kwargs)
+    torch.xpu.synchronize()
+
+    assert (buffer[:, q_len:] == SENTINEL).all(), "rows past q_len were written"
+    torch.testing.assert_close(buffer[:, :q_len].float().cpu(), expected, atol=1e-3, rtol=2e-2)
+    torch.xpu.empty_cache()

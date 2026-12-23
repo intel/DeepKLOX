@@ -27,7 +27,7 @@ Along with the report, please include the following info:
   * Your name and affiliation (if any).
   * A description of the technical details of the vulnerabilities.
   * The affected DeepKLOX version or commit, kernel(s), and target GPU
-  architecture (for example, CRI/Xe3P).
+  architecture (for example, Intel GPU D-Series (formerly Crescent Island) / Xe3P).
   * A minimal example of the vulnerability so we can reproduce your findings.
   * An explanation of who can exploit this vulnerability, and what they gain
   when doing so.

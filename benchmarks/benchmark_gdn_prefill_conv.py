@@ -133,18 +133,35 @@ def make_call(arm, p, nk, nv, dk, dv):
 
 def conv_placement_of(call):
     """Where ``call`` ran the conv, from the kernel names one profiled run
-    launches: launch 2 names the in-kernel v conv as a template argument."""
+    launches: launch 2 names the in-kernel v conv as a template argument. A
+    separate conv followed by the single launch or the recurrent kernel
+    instead of the chunk kernels is reported as "separate_kernel+single" or
+    "separate_kernel+recurrent"."""
     from torch.profiler import ProfilerActivity, profile
 
     with profile(activities=[ProfilerActivity.XPU]) as prof:
         call()
         torch.xpu.synchronize()
     names = {e.name for e in prof.events()}
-    if any("detail::ConvVSource<" in n for n in names):
+
+    def ran(*kernels):
+        return any(k in n for n in names for k in kernels)
+
+    if ran("detail::ConvVSource<"):
         return "chunk_kernels"
-    if any("ChunkConvQKVTiledKernel" in n for n in names):
-        return "separate_kernel"
-    return "unknown"
+    if ran("SingleLaunchConvPrefillKernel"):
+        return "single_launch_conv"
+    if not ran(
+        "ChunkConvQKVTiledKernel", "CausalConv1dFwdKernel", "CausalConv1dFwdSingleToken"
+    ):
+        return "unknown"
+    if ran("SingleLaunchPrefillKernel"):
+        return "separate_kernel+single"
+    if ran(
+        "RecurrentGdnKernel", "RecurrentGdnMtpChunkKernel", "MtpRowMajorKernel"
+    ):
+        return "separate_kernel+recurrent"
+    return "separate_kernel"
 
 
 def measure(calls, args):

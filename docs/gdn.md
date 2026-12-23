@@ -5,7 +5,7 @@ verify (MTP), plus the depthwise causal conv1d that feeds it and the gate
 activation. The API names and parameter conventions follow FlashInfer's
 `gdn_prefill.py` and `gdn_decode.py`.
 
-The optimized kernels target Xe3P (CRI). Which kernel a call reaches depends on
+The optimized kernels target Intel GPU D-Series (formerly Crescent Island) (Xe3P). Which kernel a call reaches depends on
 the device, and the choice is made by the same `is_xe3p` check in Python and C++:
 
 | Op | Xe3P | Other XPU devices |
@@ -64,7 +64,8 @@ from deepklox import (chunk_gated_delta_rule, chunk_gated_delta_rule_with_conv,
 #     checkpoint_every_n_tokens=0, use_fused_gdn_gating=False, A_log=None,
 #     dt_bias=None, softplus_beta=1.0, softplus_threshold=20.0,
 #     use_fused_gated_rmsnorm=False, output_gate=None, norm_weight=None,
-#     norm_eps=1e-5, norm_activation="silu", cu_seqlens_cpu=None)
+#     norm_eps=1e-5, norm_activation="silu", cu_seqlens_cpu=None,
+#     launch_mode="auto")
 #   -> output, or (output, output_state) if output_final_state
 
 # chunk_gated_delta_rule_with_conv(x, weight, mixed_ba, A_log, dt_bias,
@@ -73,7 +74,7 @@ from deepklox import (chunk_gated_delta_rule, chunk_gated_delta_rule_with_conv,
 #     has_initial_state=None, initial_state=None, output=None,
 #     output_state=None, scale=None, softplus_beta=1.0,
 #     softplus_threshold=20.0, conv_placement="chunk_kernels", round_v=True,
-#     query_start_loc_cpu=None, weight_tap_major=None)
+#     query_start_loc_cpu=None, weight_tap_major=None, launch_mode="auto")
 #   -> (output, output_state)
 
 # causal_conv1d_fn(x, weight, bias=None, activation="silu", conv_states=None,
@@ -217,6 +218,9 @@ from deepklox import (gated_delta_rule_decode, gated_delta_rule_mtp,
   `[batch, num_tokens, num_*_heads, head_*_dim]` (`num_tokens == 1` for 2D
   `x`), the decode/MTP `q`/`k`/`v` layout, or
   `[total_tokens, num_*_heads, head_*_dim]` in varlen mode.
+  On Xe3P, rectangular two-token MTP updates use a two-row pass in place
+  of the generic four-row pass. The BF16 occupancy path keeps priority.
+  Packed updates and configurations that fall back to one row are unchanged.
 
 ### Speculative verify
 
@@ -244,7 +248,9 @@ from deepklox import (gated_delta_rule_verify,
   update and raw key) in row `log_slots[s, t - 1]` of `verify_state`. The next
   call passes `num_replay[s] = accepted - 1`, and the kernel re-applies those
   records before its own tokens, which reproduces the state after the accepted
-  prefix bit for bit. Use `gated_delta_rule_mtp` when token 0 may be rejected.
+  prefix bit for bit on the sequential kernels with a float32 pool; the chunk
+  kernels sum in another order and match to rounding. Use `gated_delta_rule_mtp`
+  when token 0 may be rejected.
 - Layouts as in MTP: rectangular `[B, width, ...]` with `state_slots`
   `[B, width]`, or packed varlen with `cu_seqlens` (`[B + 1]`, at most `width`
   tokens per sequence). bf16 `q`/`k`/`v`/`a`/`b`, `K = 128`, `V` in
@@ -287,6 +293,10 @@ vLLM's `[slots, W - 1, dim]` layout, bf16 or float32. A sequence whose slot is
 and neither output nor state in `causal_conv1d_varlen_update`. The update op
 always reads each slot's history; use `causal_conv1d_varlen` when some
 sequences have none.
+
+For small width-4 bf16 prefills, Xe3P can distribute the conv channels across
+more work-groups, with or without a bf16 state pool. This supports a single
+input surface (including adjacent q/k/v views) and one to three aligned outputs.
 
 ### Example: prefill, then one decode step
 
@@ -392,6 +402,16 @@ disables the route, 64 is the maximum).
   `"separate_kernel"` bit for bit. `round_v=False` keeps v in fp32: one
   rounding fewer, still within bf16 tolerance.
 
+**`launch_mode`.** Both prefill ops take `"auto"` (default), `"single"` (the
+single-launch kernel) or `"two"` (exactly two chunk launches). A forced mode
+raises, before any side effect, on a problem its route cannot run. Under
+`"auto"`, `chunk_gated_delta_rule_with_conv` with `"chunk_kernels"` and
+`round_v=True` may instead run `causal_conv1d_fn` and then the recurrent
+kernel or the single launch, or, for short sequences at `HV = 2 x H_k` with
+4, 8 or 16 k-heads and a bf16 `conv_states` (16 k-heads: a bf16 state too), the
+conv inside the single launch: one launch in all. The choice reads only shapes, dtypes and
+`query_start_loc_cpu`, so a captured XPU graph keeps it.
+
 **Fallback from `"chunk_kernels"`.** The launcher runs the conv as a separate
 kernel, with the same results and never as an error, wherever the in-kernel
 conv cannot run or would be slower:
@@ -496,10 +516,13 @@ On every device:
 - State checkpoints (`state_checkpoints`, `checkpoint_cu_starts`,
   `checkpoint_every_n_tokens`) follow FlashInfer's layout and are stored at
   chunk ends: the interval must be a multiple of 64, `head_size` must be 128,
-  the rows are float32, and a checkpointed call skips the tiny-prefill route,
-  which stores none. The single launch stores checkpoints only when
-  `state_checkpoints` starts on a 64-byte boundary; otherwise the two chunk
-  launches run where it would.
+  the rows are float32 (or bfloat16 with a bfloat16 state: the buffer's dtype
+  picks), and a checkpointed call takes the tiny-prefill route, which stores
+  none, only when the call holds fewer tokens than the interval. The single launch
+  stores checkpoints only when `state_checkpoints` starts on a 64-byte
+  boundary, and bfloat16 rows only at V/K ratios 2, 4 and 8 when it puts two v
+  heads in a work-group (a call too small to fill the device may get one);
+  otherwise the two chunk launches run where it would.
   `checkpoint_cu_starts` must be non-decreasing (it is not read back; a row
   two sequences reach is unspecified), and `state_checkpoints` must not share
   memory with the call's other tensors.
@@ -535,37 +558,26 @@ scope is `full`; `ci` runs a smoke subset.
 `--help` lists every script's options. Each takes `--warmup`, `--iters` and
 `--l2-flush` (`docs/benchmarking.md`), with the dirty sweep by default. All but
 `benchmark_gdn_prefill_conv.py` also take the shared `--timer`: `profiler` by default,
-`event` in `benchmark_gdn_layers.py` and `benchmark_conv1d_silu_cc1d.py`. With
+`event` in `benchmark_conv1d_silu_cc1d.py`. With
 `--l2-flush clean` each also reports the write-back of what a call left dirty in L2
 (`docs/benchmarking.md`, "The write-back column").
 
 ```shell
-python benchmarks/benchmark_gdn_prefill.py
 python benchmarks/benchmark_gdn_prefill_conv.py --csv out.csv
-python benchmarks/benchmark_gdn_decode.py --mode mtp --state-mode pool --batch-size 4 --seq-len 4
-python benchmarks/benchmark_gdn_mtp.py --batch-size 1 4 16 64 --seq-len 4
 python benchmarks/benchmark_gdn_verify.py --V 128 --widths 4 --batch-sizes 20
 python benchmarks/benchmark_op_gdn.py
 python benchmarks/benchmark_op_gdn.py --unfused --sweep
 python benchmarks/benchmark_op_gdn.py --sweep --scenario decode --ops verify --decode-tokens 4
 python benchmarks/benchmark_model_gdn.py
-python benchmarks/benchmark_gdn_layers.py
-python benchmarks/benchmark_gdn_conv1d.py --op prefill
 python benchmarks/benchmark_causal_conv1d.py
 ```
 
 | Script | Measures |
 | --- | --- |
-| `benchmark_gdn_prefill.py` | `chunk_gated_delta_rule` latency and roofline metrics, optional Triton baseline |
 | `benchmark_gdn_prefill_conv.py` | Median E2E of `causal_conv1d_fn` + `chunk_gated_delta_rule` vs `chunk_gated_delta_rule_with_conv` in both placements and with `round_v=False` |
-| `benchmark_gdn_decode.py` | `gated_delta_rule_decode` and MTP |
-| `benchmark_gdn_mtp.py` | `gated_delta_rule_mtp` TFLOPS and bandwidth |
 | `benchmark_gdn_verify.py` | `gated_delta_rule_verify` against `gated_delta_rule_mtp` with a checkpoint per token (device time) |
-| `benchmark_op_gdn.py` | Conv, GDN and the composed layer for prefill, decode and MTP with fused gating; with `--unfused`, the GDN op alone with precomputed float32 gates and pre-normalized q/k; with `--ops verify`, `gated_delta_rule_verify` on the MTP rows, as vLLM calls it (device time, reference check) |
+| `benchmark_op_gdn.py` | Conv, GDN and the composed layer for prefill, decode and MTP with fused gating; with `--unfused`, the GDN op alone with precomputed float32 gates and pre-normalized q/k; with `--ops verify`, `gated_delta_rule_verify` on the MTP rows, as vLLM calls it; with `--no-host-offsets` and `--conv-history`, prefill without host offsets and with a conv history in the slot pool, as vLLM calls it (device time, reference check) |
 | `benchmark_model_gdn.py` | The GDN layer over the model's layers, each with its own buffers (device time per pass and per layer) |
-| `benchmark_gdn_layers.py` | Many GDN layers back to back, conv + GDN, conv only and GDN only (device time) |
-| `benchmark_gdn_conv1d.py` | `causal_conv1d_fn` and `causal_conv1d_update` device time |
-| `benchmark_gdn_prefill_preattn_compare.py` | The prefill pre-attention pipeline against vLLM's Triton kernels |
 | `benchmark_causal_conv1d.py`, `benchmark_conv1d_silu_cc1d.py` | The standalone `causal_conv1d_varlen*` ops |
 
 ## Kernel internals

@@ -18,29 +18,6 @@ using Xe3PrefillApiEntry = int (*)(
     MHA_NAMESPACE::device::FmhaFwdArguments const&);
 Xe3PrefillApiEntry find_xe3_prefill_api_entry(int head_dim, char const* family);
 
-template <
-    int HEAD_DIM,
-    int PAGE_SIZE,
-    bool IS_PAGED,
-    bool IS_VARLEN,
-    bool IS_CAUSAL,
-    bool IS_LOCAL,
-    bool IS_SINK,
-    bool RETURN_SOFTMAX_LSE,
-    bool FULL_FP8>
-__attribute__((visibility("hidden"))) void dispatch_mha_xe3_prefill_dtypes(
-    sycl::queue& queue,
-    const FLASH_NAMESPACE::Flash_mha_params& args,
-    at::ScalarType q_type,
-    at::ScalarType kv_type,
-    at::ScalarType v_type,
-    at::ScalarType out_type,
-    bool q_scale_is_block,
-    bool k_scale_is_block,
-    bool v_scale_is_block,
-    bool input_layout_valid,
-    bool scale_layout_valid);
-
 namespace {
 
 using MHA_NAMESPACE::device::FmhaFwdArguments;
@@ -84,19 +61,17 @@ bool is_block_scale(const std::optional<at::Tensor>& scale, const at::Tensor& da
 
 } // namespace
 
-template <
-    int HEAD_DIM,
-    int PAGE_SIZE,
-    bool IS_PAGED,
-    bool IS_VARLEN,
-    bool IS_CAUSAL,
-    bool IS_LOCAL,
-    bool IS_SINK,
-    bool RETURN_SOFTMAX_LSE,
-    bool FULL_FP8>
 __attribute__((visibility("hidden"))) void dispatch_mha_xe3_prefill_dtypes(
     sycl::queue& queue,
     const FLASH_NAMESPACE::Flash_mha_params& args,
+    int head_dim,
+    int page_size,
+    bool is_paged,
+    bool is_varlen,
+    bool is_causal,
+    bool is_local,
+    bool is_sink,
+    bool return_softmax_lse,
     at::ScalarType q_type,
     at::ScalarType kv_type,
     at::ScalarType v_type,
@@ -106,16 +81,19 @@ __attribute__((visibility("hidden"))) void dispatch_mha_xe3_prefill_dtypes(
     bool v_scale_is_block,
     bool input_layout_valid,
     bool scale_layout_valid) {
-    TORCH_CHECK((kDeepKLOXMhaVariantEnabled<IS_VARLEN, IS_PAGED>),
+    TORCH_CHECK((is_varlen ? (is_paged ? kDeepKLOXMhaVariantEnabled<true, true>
+                                       : kDeepKLOXMhaVariantEnabled<true, false>)
+                           : (is_paged ? kDeepKLOXMhaVariantEnabled<false, true>
+                                       : kDeepKLOXMhaVariantEnabled<false, false>)),
                 "XE3 MHA prefill variant was not built. "
                 "Check DEEPKLOX_MHA_VARLEN and DEEPKLOX_MHA_PAGED.");
-    TORCH_CHECK((!IS_PAGED && PAGE_SIZE == 0) ||
-                    (IS_PAGED &&
-                     (PAGE_SIZE == 16 || PAGE_SIZE == 32 || PAGE_SIZE == 64 ||
-                      PAGE_SIZE == 128 || PAGE_SIZE == 256 ||
-                      PAGE_SIZE == 512 || PAGE_SIZE == 1024)),
-                "Unsupported XE3 MHA prefill page policy: paged=", IS_PAGED,
-                ", page_size=", PAGE_SIZE);
+    TORCH_CHECK((!is_paged && page_size == 0) ||
+                    (is_paged &&
+                     (page_size == 16 || page_size == 32 || page_size == 64 ||
+                      page_size == 128 || page_size == 256 ||
+                      page_size == 512 || page_size == 1024)),
+                "Unsupported XE3 MHA prefill page policy: paged=", is_paged,
+                ", page_size=", page_size);
 
     TORCH_CHECK(args.q != nullptr && args.k_cache != nullptr &&
                     args.v_cache != nullptr && args.out != nullptr,
@@ -128,11 +106,11 @@ __attribute__((visibility("hidden"))) void dispatch_mha_xe3_prefill_dtypes(
                 "XE3 MHA prefill dimensions must be positive");
     TORCH_CHECK(args.num_kv_splits == 1,
                 "XE3 MHA prefill API does not support split-KV");
-    TORCH_CHECK(args.head_size == HEAD_DIM &&
-                    args.is_paged == IS_PAGED && args.block_size == PAGE_SIZE,
+    TORCH_CHECK(args.head_size == head_dim &&
+                    args.is_paged == is_paged && args.block_size == page_size,
                 "XE3 MHA prefill compile-time dispatch mismatch");
-    TORCH_CHECK(args.is_varlen_q == IS_VARLEN &&
-                    args.is_varlen_k == IS_VARLEN,
+    TORCH_CHECK(args.is_varlen_q == is_varlen &&
+                    args.is_varlen_k == is_varlen,
                 "XE3 MHA prefill varlen dispatch mismatch");
     TORCH_CHECK(input_layout_valid,
                 "XE3 MHA prefill input tensors do not match the required layout");
@@ -163,42 +141,45 @@ __attribute__((visibility("hidden"))) void dispatch_mha_xe3_prefill_dtypes(
                 "Unsupported XE3 MHA prefill query dtype: ", c10::toString(q_type));
     TORCH_CHECK(out_type == at::ScalarType::BFloat16,
                 "XE3 MHA prefill API writes bfloat16 output");
-    TORCH_CHECK(!IS_LOCAL && !IS_SINK,
+    TORCH_CHECK(!is_local && !is_sink,
                 "XE3 MHA prefill API does not support local attention or attention sink");
-    TORCH_CHECK(HEAD_DIM == 64 || HEAD_DIM == 72 || HEAD_DIM == 96 || HEAD_DIM == 128 ||
-                    HEAD_DIM == 192 || HEAD_DIM == 256 || HEAD_DIM == 512,
-                "XE3 MHA prefill API does not support head dimension ", HEAD_DIM);
-    TORCH_CHECK(HEAD_DIM != 512 || !IS_VARLEN,
+    TORCH_CHECK(head_dim == 64 || head_dim == 72 || head_dim == 96 || head_dim == 128 ||
+                    head_dim == 192 || head_dim == 256 || head_dim == 512,
+                "XE3 MHA prefill API does not support head dimension ", head_dim);
+    TORCH_CHECK(head_dim != 512 || !is_varlen,
                 "XE3 MHA prefill API does not support varlen at head dimension 512");
-    TORCH_CHECK(HEAD_DIM != 72 ||
+    TORCH_CHECK(head_dim != 72 ||
                     (q_type == at::ScalarType::BFloat16 && !q_scale_is_block &&
                      !k_scale_is_block && !v_scale_is_block),
                 "XE3 MHA prefill API supports head dimension 72 for bf16 only");
-    TORCH_CHECK((HEAD_DIM != 96 && HEAD_DIM != 512) ||
+    TORCH_CHECK((head_dim != 96 && head_dim != 512) ||
                     (q_type != at::ScalarType::Float4_e2m1fn_x2 &&
                      kv_type != at::ScalarType::Float4_e2m1fn_x2),
-                "XE3 MHA prefill API does not support e2m1 at head dimension ", HEAD_DIM);
+                "XE3 MHA prefill API does not support e2m1 at head dimension ", head_dim);
     TORCH_CHECK(args.head_size == args.v_head_size,
                 "XE3 MHA prefill API requires equal QK and VO head dimensions");
-    TORCH_CHECK(!IS_VARLEN ||
+    // Paged KV is located through the page table, so its varlen lengths can come as seqused_k
+    // alone: the kernels read them directly and need no cumulative sum.
+    bool const direct_kv_lengths = is_varlen && is_paged && args.seqlens_k != nullptr;
+    TORCH_CHECK(!is_varlen ||
                     (args.cu_seqlens_q != nullptr &&
-                     args.cu_seqlens_k != nullptr),
-                "XE3 MHA prefill API varlen requires cumulative Q/K lengths");
-    TORCH_CHECK(!IS_VARLEN || args.seqlens_k == nullptr,
-                "XE3 MHA prefill API does not support seqused_k with varlen");
-    TORCH_CHECK(!IS_PAGED ||
+                     (args.cu_seqlens_k != nullptr || direct_kv_lengths)),
+                "XE3 MHA prefill API varlen requires cumulative Q lengths and K lengths");
+    TORCH_CHECK(!is_varlen || args.seqlens_k == nullptr || is_paged,
+                "XE3 MHA prefill API supports seqused_k with varlen only for paged KV");
+    TORCH_CHECK(!is_paged ||
                     (args.block_table != nullptr && args.max_blocks_per_seq > 0),
                 "XE3 MHA paged prefill requires a page table");
-    TORCH_CHECK(!IS_PAGED ||
-                    (int64_t(args.max_blocks_per_seq) * PAGE_SIZE >= args.max_keys &&
-                     args.k_stride_page % (int64_t(PAGE_SIZE) * args.k_stride_seq) == 0 &&
-                     args.v_stride_page % (int64_t(PAGE_SIZE) * args.v_stride_seq) == 0),
+    TORCH_CHECK(!is_paged ||
+                    (int64_t(args.max_blocks_per_seq) * page_size >= args.max_keys &&
+                     args.k_stride_page % (int64_t(page_size) * args.k_stride_seq) == 0 &&
+                     args.v_stride_page % (int64_t(page_size) * args.v_stride_seq) == 0),
                 "XE3 MHA paged prefill requires whole pages covering the KV length");
     TORCH_CHECK(args.total_seqlen_k >= args.max_keys,
                 "XE3 MHA prefill KV pool is shorter than the logical KV length");
     TORCH_CHECK(!args.q_scale_per_token_per_head,
                 "XE3 MHA prefill API does not support per-token Q scales");
-    TORCH_CHECK(!RETURN_SOFTMAX_LSE,
+    TORCH_CHECK(!return_softmax_lse,
                 "XE3 MHA prefill API does not return softmax LSE");
 
     auto dtype_name = [](at::ScalarType type, bool block_scaled) {
@@ -219,6 +200,10 @@ __attribute__((visibility("hidden"))) void dispatch_mha_xe3_prefill_dtypes(
     };
     bool const any_block_scale =
         q_scale_is_block || k_scale_is_block || v_scale_is_block;
+    // Varlen kernels read K/V block scales padded per sequence to a tile-dependent page size,
+    // a layout that callers cannot build and the host cannot check.
+    TORCH_CHECK(!is_varlen || !any_block_scale,
+                "XE3 MHA prefill API does not support block scales with varlen");
     if (any_block_scale) {
         TORCH_CHECK(
             q_type == at::ScalarType::Half
@@ -228,8 +213,6 @@ __attribute__((visibility("hidden"))) void dispatch_mha_xe3_prefill_dtypes(
                     q_type == at::ScalarType::Float4_e2m1fn_x2) &&
                    q_scale_is_block && k_scale_is_block && v_scale_is_block),
             "XE3 MHA prefill API requires block scales for every MX operand");
-        TORCH_CHECK(!IS_VARLEN,
-                    "XE3 MHA prefill varlen does not support MX block scales");
     }
     std::string const dtype_q = dtype_name(q_type, q_scale_is_block);
     std::string const dtype_kv = dtype_name(kv_type, k_scale_is_block);
@@ -252,7 +235,7 @@ __attribute__((visibility("hidden"))) void dispatch_mha_xe3_prefill_dtypes(
     fwd_args.seq_len_kv = args.max_keys;
     fwd_args.head_size_qk = args.head_size;
     fwd_args.head_size_vo = args.v_head_size;
-    fwd_args.is_causal = IS_CAUSAL;
+    fwd_args.is_causal = is_causal;
     fwd_args.softmax_scale = args.sm_scale;
     fwd_args.q = args.q;
     fwd_args.k = args.k_cache;
@@ -263,10 +246,10 @@ __attribute__((visibility("hidden"))) void dispatch_mha_xe3_prefill_dtypes(
                          static_cast<int>(args.q_stride_batch)};
     fwd_args.stride_k = {static_cast<int>(args.k_stride_seq),
                          static_cast<int>(args.k_stride_heads),
-                         IS_PAGED ? 0 : static_cast<int>(args.k_stride_page)};
+                         is_paged ? 0 : static_cast<int>(args.k_stride_page)};
     fwd_args.stride_v = {static_cast<int>(args.v_stride_seq),
                          static_cast<int>(args.v_stride_heads),
-                         IS_PAGED ? 0 : static_cast<int>(args.v_stride_page)};
+                         is_paged ? 0 : static_cast<int>(args.v_stride_page)};
     fwd_args.stride_o = {static_cast<int>(args.o_stride_seq),
                          static_cast<int>(args.o_stride_heads),
                          static_cast<int>(args.o_stride_batch)};
@@ -278,23 +261,31 @@ __attribute__((visibility("hidden"))) void dispatch_mha_xe3_prefill_dtypes(
     fwd_args.block_scale_k = k_scale_is_block ? args.k_scale : nullptr;
     fwd_args.block_scale_v = v_scale_is_block ? args.v_scale : nullptr;
     fwd_args.cu_seqlens_q =
-        IS_VARLEN ? static_cast<int const*>(args.cu_seqlens_q) : nullptr;
+        is_varlen ? static_cast<int const*>(args.cu_seqlens_q) : nullptr;
     fwd_args.cu_seqlens_kv =
-        IS_VARLEN ? static_cast<int const*>(args.cu_seqlens_k) : nullptr;
-    fwd_args.page_size = IS_PAGED ? PAGE_SIZE : 0;
-    fwd_args.page_table = IS_PAGED ? static_cast<int const*>(args.block_table) : nullptr;
-    fwd_args.max_pages_per_seq = IS_PAGED ? args.max_blocks_per_seq : 0;
-    fwd_args.kv_pool_rows = args.total_seqlen_k;
+        is_varlen ? static_cast<int const*>(args.cu_seqlens_k) : nullptr;
+    fwd_args.seqused_kv =
+        direct_kv_lengths ? static_cast<int const*>(args.seqlens_k) : nullptr;
+    if (direct_kv_lengths && fwd_args.cu_seqlens_kv == nullptr) {
+        fwd_args.kv_dequant = MHA_NAMESPACE::device::FmhaKvDequant::kInKernel;
+    }
+    fwd_args.pd_mixed = is_varlen && args.pd_mixed;
+    fwd_args.total_seq_len_q = is_varlen ? args.total_seqlen_q : 0;
+    fwd_args.page_size = is_paged ? page_size : 0;
+    fwd_args.page_table = is_paged ? static_cast<int const*>(args.block_table) : nullptr;
+    fwd_args.max_pages_per_seq = is_paged ? args.max_blocks_per_seq : 0;
+    // Only paged KV has a physical page pool; dense varlen rows are addressed by sequence offsets.
+    fwd_args.kv_pool_rows = is_paged ? args.total_seqlen_k : 0;
     fwd_args.queue = &queue;
 
-    char const* family = IS_VARLEN
+    char const* family = is_varlen
         ? "varlen"
         : (q16_fp8_kv
                ? "mixed_precision"
                : (any_block_scale ? "mxfp" : "base"));
-    Xe3PrefillApiEntry const entry = find_xe3_prefill_api_entry(HEAD_DIM, family);
+    Xe3PrefillApiEntry const entry = find_xe3_prefill_api_entry(head_dim, family);
     TORCH_CHECK(entry != nullptr,
-                "XE3 MHA prefill API entry is not built for head_dim=", HEAD_DIM,
+                "XE3 MHA prefill API entry is not built for head_dim=", head_dim,
                 " family=", family);
     std::string error_message;
     fwd_args.error_message = &error_message;
@@ -336,7 +327,8 @@ void mha_xe3_decode_interface(
     bool is_causal,
     bool is_local,
     bool is_sink,
-    int num_kv_splits);
+    int num_kv_splits,
+    bool pd_mixed = false);
 #endif
 
 void mha_xe3_prefill_interface(
@@ -366,7 +358,8 @@ void mha_xe3_prefill_interface(
         bool is_local,
         bool is_sink,
         int num_kv_splits,
-        bool fast_exp) {
+        bool fast_exp,
+        bool pd_mixed = false) {
 #ifdef DEEPKLOX_ENABLED_KERNELS_MHA_DECODE
     // hdim72 has no decode kernels; its short queries run the prefill kernel. Decode reads
     // contiguous K/V only at fixed length, so contiguous K/V with seqused_k stays here.
@@ -416,6 +409,7 @@ void mha_xe3_prefill_interface(
 
     Flash_mha_params params{};
     params.fast_exp = fast_exp;
+    params.pd_mixed = pd_mixed;
     int const batch_size = is_varlen_q
         ? (cu_seqlens_q.has_value()
                ? static_cast<int>(cu_seqlens_q->numel() - 1)
@@ -465,7 +459,7 @@ void mha_xe3_prefill_interface(
                   v_cache.size(0) == batch_size &&
                   k_cache.size(1) == v_cache.size(1) &&
                   k_cache.size(2) == v_cache.size(2)));
-    // The launcher reads the cumulative lengths on q's device, so they must live there too.
+    // The launcher reads the lengths on q's device, so they must live there too.
     auto valid_cu_seqlens = [&](const std::optional<at::Tensor>& cu_seqlens) {
         return cu_seqlens.has_value() && cu_seqlens->device() == q.device() &&
             cu_seqlens->dim() == 1 &&
@@ -473,10 +467,16 @@ void mha_xe3_prefill_interface(
             cu_seqlens->is_contiguous() &&
             cu_seqlens->numel() == batch_size + 1;
     };
+    // Paged varlen KV may give seqused_k instead of cumulative lengths.
+    bool const kv_lengths_valid = is_paged && seqlens_k.has_value()
+        ? (seqlens_k->device() == q.device() && seqlens_k->dim() == 1 &&
+           seqlens_k->scalar_type() == at::kInt && seqlens_k->is_contiguous() &&
+           seqlens_k->numel() == batch_size)
+        : valid_cu_seqlens(cu_seqlens_k);
     bool const sequence_lengths_valid = !is_varlen ||
         (is_varlen_q == is_varlen_k &&
          valid_cu_seqlens(cu_seqlens_q) &&
-         valid_cu_seqlens(cu_seqlens_k));
+         kv_lengths_valid);
     auto valid_scale_layout = [&](const std::optional<at::Tensor>& scale, bool is_block) {
         return !scale.has_value() || is_block ||
             (scale->numel() == 1 &&
@@ -594,47 +594,31 @@ void mha_xe3_prefill_interface(
         params.q_scale_batch_stride = static_cast<int>(q_scale->stride(0));
     }
     bool const is_lse = false;
-    DISPATCH_MHA_HEAD_DIM(head_size, HEAD_DIM, [&] {
-        DISPATCH_BOOLEAN_FLAG(is_paged, IS_PAGED, [&] {
-            DISPATCH_BOOLEAN_FLAG(is_varlen, IS_VARLEN, [&] {
-                DISPATCH_MHA_PAGE_SIZE(page_size, PAGE_SIZE, [&] {
-                    DISPATCH_BOOLEAN_FLAG(is_causal, IS_CAUSAL, [&] {
-                        DISPATCH_BOOLEAN_FLAG(is_local, IS_LOCAL, [&] {
-                            DISPATCH_BOOLEAN_FLAG(is_sink, IS_SINK, [&] {
-                                DISPATCH_BOOLEAN_FLAG(
-                                    is_lse, RETURN_SOFTMAX_LSE, [&] {
-                                        DISPATCH_BOOLEAN_FLAG(
-                                            is_fp8_q, FULL_FP8, [&] {
-                                                dispatch_mha_xe3_prefill_dtypes<
-                                                    HEAD_DIM,
-                                                    PAGE_SIZE,
-                                                    IS_PAGED,
-                                                    IS_VARLEN,
-                                                    IS_CAUSAL,
-                                                    IS_LOCAL,
-                                                    IS_SINK,
-                                                    RETURN_SOFTMAX_LSE,
-                                                    FULL_FP8>(
-                                                        queue,
-                                                        params,
-                                                        q.scalar_type(),
-                                                        k_cache.scalar_type(),
-                                                        v_cache.scalar_type(),
-                                                        out.scalar_type(),
-                                                        q_scale_is_block,
-                                                        k_scale_is_block,
-                                                        v_scale_is_block,
-                                                        input_layout_valid,
-                                                        scale_layout_valid);
-                                        });
-                                });
-                            });
-                        });
-                    });
-                });
-            });
-        });
-    });
+    // The DISPATCH_* macros only run their "not built" / "unsupported" checks here.
+    int dispatch_head_dim = 0;
+    DISPATCH_MHA_HEAD_DIM(head_size, HEAD_DIM, [&] { dispatch_head_dim = HEAD_DIM; });
+    int dispatch_page_size = 0;
+    DISPATCH_MHA_PAGE_SIZE(page_size, PAGE_SIZE, [&] { dispatch_page_size = PAGE_SIZE; });
+    dispatch_mha_xe3_prefill_dtypes(
+        queue,
+        params,
+        dispatch_head_dim,
+        dispatch_page_size,
+        is_paged,
+        is_varlen,
+        is_causal,
+        is_local,
+        is_sink,
+        is_lse,
+        q.scalar_type(),
+        k_cache.scalar_type(),
+        v_cache.scalar_type(),
+        out.scalar_type(),
+        q_scale_is_block,
+        k_scale_is_block,
+        v_scale_is_block,
+        input_layout_valid,
+        scale_layout_valid);
 }
 
 } // namespace FLASH_NAMESPACE

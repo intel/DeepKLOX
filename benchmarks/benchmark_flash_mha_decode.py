@@ -96,7 +96,7 @@ def decode_case(args, dtype, batch, kv_len, hq, hkv):
             q, kc, vc = q / 5, kc / 5, vc / 5
         table = torch.randperm(blocks, dtype=torch.int32, device=dev).view(batch, pages)
         out = torch.empty(batch, hq, d, dtype=torch.bfloat16, device=dev)
-        # One query token per sequence, the varlen layout the framework passes.
+        # One query token per sequence, with cumulative lengths as the framework passes them.
         cu_q = torch.arange(batch + 1, dtype=torch.int32, device=dev)
         seqlens = torch.full((batch,), kv_len, dtype=torch.int32, device=dev)
         kw = {}
@@ -110,8 +110,7 @@ def decode_case(args, dtype, batch, kv_len, hq, hkv):
             return flash_attn_with_kvcache(
                 q, kc, vc, out=out, cache_seqlens=seqlens, page_table=table,
                 cu_seqlens_q=cu_q, max_seqlen_q=1, max_seqlen_k=kv_len,
-                softmax_scale=d**-0.5,
-                num_splits=ns, **kw)[0]
+                softmax_scale=d**-0.5, num_splits=ns, **kw)[0]
 
         def check():
             tol = 1.5e-1 if dtype == "fp8" else 2e-2
@@ -156,6 +155,14 @@ def mixed_reference(q, k, v, p_dtype):
     p = torch.softmax(s, dim=-1)
     p = p.masked_fill(torch.isneginf(s).all(-1, keepdim=True), 0).to(p_dtype).float()  # no visible key: zero row
     return torch.einsum("kgql,lkd->qkgd", p, v).reshape(lq, hq, d)
+
+
+def causal_reference(q, k, v, p_dtype, rows=256):
+    """mixed_reference over `rows` query rows at a time, to bound the [Hq, rows, L] scores."""
+    past = k.shape[0] - q.shape[0]  # KV rows before the first query token
+    return torch.cat([
+        mixed_reference(q[r:r + rows], k[:past + r + rows], v[:past + r + rows], p_dtype)
+        for r in range(0, q.shape[0], rows)])
 
 
 def mixed_decode_case(args, dtype, batch, q_len, kv_len, hq, hkv):
@@ -222,7 +229,8 @@ def main():
     p.add_argument("--num-kv-heads", type=int, default=4)
     p.add_argument("--head-dim", type=int, default=128)
     p.add_argument("--page-size", type=int, default=64)
-    p.add_argument("--num-splits", type=int, default=0, help="0 = kernel heuristic")
+    p.add_argument("--num-splits", type=int, default=0,
+                   help="0 = kernel heuristic")
     p.add_argument("--max-tokens", type=int, default=1 << 20,
                    help="skip cases with batch * kv_len above this (KV cache size)")
     p.add_argument("--check-seqs", type=int, default=4, help="sequences checked per case")

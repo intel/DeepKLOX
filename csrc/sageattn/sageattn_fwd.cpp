@@ -36,7 +36,7 @@ constexpr int SG_SIZE = 32;
 constexpr int WG_SIZE_1D = 256;
 
 // The V1 kernels are tuned at 192 GRF, but only DPC++ 2026.4+ accepts 192 as
-// a GRF property value; public releases through 2026.2 allow 128/256/512 only
+// a GRF property value; public releases through 2026.2 allow 128/256/512 only.
 // Cap at 128 on older toolchains, mirroring the per-kernel
 // pattern in moe_permute_xe3.cpp.
 #if defined(__INTEL_LLVM_COMPILER) && __INTEL_LLVM_COMPILER >= 20260400

@@ -33,6 +33,16 @@ def tiles_in(names, tile_name):
     }
 
 
+def last_bool_arguments(names):
+    """The last template argument of every kernel in ``names``, each a bool."""
+    flags = set()
+    for n in names:
+        m = re.search(r"\b(true|false)>\s*$", n)
+        assert m, f"the kernel name does not end in a bool template argument: {n}"
+        flags.add(m.group(1) == "true")
+    return flags
+
+
 def mtp_chunk_shapes(names):
     """The (GroupSize, RowBlocks, GrfSize) of every ``MtpChunkTile`` in ``names`` (its
     StateLoadPolicy argument is not an integer, so ``tiles_in`` cannot read it)."""
@@ -40,4 +50,16 @@ def mtp_chunk_shapes(names):
         tuple(int(x) for x in m)
         for n in names
         for m in re.findall(r"MtpChunkTile<(\d+), ?(\d+), ?(\d+),", n)
+    }
+
+
+# kWT_UC_UC, as the profiler names it, or as XeStoreCachePolicy's enumerator value.
+_STATE_LINE_STORES = re.compile(r"kWT_UC_UC|XeStoreCachePolicy\)5\b")
+
+
+def mtp_chunk_line_stores(names):
+    """For every chunk-form kernel in ``names``, whether it writes the state in whole
+    L2-uncached lines (empty when there is none)."""
+    return {
+        bool(_STATE_LINE_STORES.search(n)) for n in names if "RecurrentGdnMtpChunkKernel" in n
     }

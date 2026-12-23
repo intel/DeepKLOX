@@ -9,10 +9,10 @@
 // DeepSeek V4 MHC pre-processing kernel with Split-K optimization.
 //
 // Two-path design:
-//   Small M (< DISPATCH_THRESHOLD): vector dot-product path
+//   Small M (< MhcPrePolicy::delayed_small_max_tokens): vector dot-product path
 //     → standalone Stage 2
 //
-//   Large M (≥ DISPATCH_THRESHOLD): run the policy-selected Split-K GEMM
+//   Large M (otherwise): run the policy-selected Split-K GEMM
 //     + fused Reduce+Stage2
 //     Current MhcPrePolicy default: BF16x2, split-K=16.
 //     Pass 1: 3D nd_range GEMM kernel (N-groups, M-groups, n_splits)
@@ -1603,6 +1603,8 @@ static std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor> mhc_pre_impl(
     TORCH_CHECK(!norm_weight.has_value() || !norm_weight->defined() ||
                     norm_weight->device() == residual.device(),
                 "norm_weight must be on the same XPU device as input");
+    TORCH_CHECK(is_xe3p_arch(residual.device().index()),
+                "mhc_pre: requires an Xe3P (CRI) device");
     TORCH_CHECK(residual.scalar_type() == at::kBFloat16, "residual must be bfloat16");
     TORCH_CHECK(fn.scalar_type() == at::kFloat, "fn must be float32");
     TORCH_CHECK(hc_scale.scalar_type() == at::kFloat, "hc_scale must be float32");
@@ -1682,7 +1684,9 @@ static std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor> mhc_pre_impl(
     // Dispatch: vector path for small M, split-K DPAS for large M
     // =====================================================================
 
-    static constexpr int DISPATCH_THRESHOLD = 24;
+    // See MhcPrePolicy::delayed_small_max_tokens for the cutoffs.
+    const int small_max_tokens =
+        MhcPrePolicy::delayed_small_max_tokens();
 
 #define RUN_MHC_PRE_SMALL_PATH(                                                       \
     STAGE1_GRF_SIZE, STAGE2_GRF_SIZE, TILE_N, N_SPLITS)                              \
@@ -1760,7 +1764,7 @@ static std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor> mhc_pre_impl(
             pre_mix_in_ptr, pre_mix_out_ptr);                                          \
     } while (0)
 
-    if (M < DISPATCH_THRESHOLD) {
+    if (M < small_max_tokens) {
         // --- Small M: Tile-N + Split-K vector path ---
 
         if (is_xe3p_arch()) {

@@ -375,18 +375,203 @@ struct BlockSelection {
 //     the reduced max;
 //   * K loads at immediate offsets from the lane's K row (qk);
 //   * the V repack in 3 ops per token pair (compute_pv).
-template <int HEADS, class ElementKV> struct RowAttn {
-  static_assert(HEADS == 3 || HEADS % kHeadsPerMma == 0,
-                "heads come in DPAS chunks of 3 (TP8) or 6");
-  static constexpr bool kFp8 = std::is_same_v<ElementKV, float_e4m3_t>;
-  static_assert(kFp8 || std::is_same_v<ElementKV, bfloat16_t>);
-  static constexpr bool kBf16 = !kFp8;
+// Tag type for inline-packed MXFP4 K/V caches: 144 bytes per head
+// (128 B packed E2M1 + 8 B UE8M0 scales + 8 B pad for 16-byte alignment).
+struct Mxfp4Element {
+  uint8_t raw;
+};
+static_assert(sizeof(Mxfp4Element) == 1);
+inline constexpr int kMxfp4RowBytes = 144;
+inline constexpr int kMxfp4DataBytes = 128;
 
-  static constexpr int M = HEADS == 3 ? 3 : kHeadsPerMma;
+// OCP MX v1.0 UE8M0 decode (s=0xFF is NaN; s=0 maps to 0 for masked/zeroed rows;
+// s in [1, 254] maps to 2^(s - 127) without saturating s in [241, 254]).
+CUTLASS_DEVICE float e8m0_to_float(uint32_t s) {
+  if (s == 0u) return 0.0f;
+  if (s == 0xffu) return std::numeric_limits<float>::quiet_NaN();
+  return sycl::bit_cast<float>(s << 23);
+}
+
+// Fast Xe3P SIMD32 vISA dequant for one MXFP4 K group (16 packed bytes/lane ->
+// 32 bf16 values = two 16x16 FragB operands kb0, kb1).
+CUTLASS_DEVICE void mxfp4_k_to_bf16(const intel::vector_t<uint32_t, 4> &raw,
+                                    float factor,
+                                    intel::vector_t<uint32_t, 8> &kb0,
+                                    intel::vector_t<uint32_t, 8> &kb1) {
+#if defined(__SYCL_DEVICE_ONLY__)
+  const uint32_t shifts = 0x0008000Cu; // {12:uw, 8:uw}
+  const float kPow14 = 16384.0f;
+#define QSA_MXK_BYTE(P, p, r, c)                                               \
+  "shl (M1_NM, 32) " P "_UW(" #p ",0)<1> RAW_UB(" #r "," #c ")<4;2,0> "        \
+  "SH(0,0)<0;2,1>\n"                                                           \
+  "asr (M1_NM, 32) " P "_W(" #p ",0)<1> " P "_W(" #p ",0)<1;1,0> 3:uw\n"
+#define QSA_MXK_AND(P, p)                                                      \
+  "and (M1_NM, 32) " P "_UD(" #p ",0)<1> " P "_UD(" #p ",0)<1;1,0> "           \
+  "0x8E008E00:ud\n"
+#define QSA_MXK_MUL(P, p, t0, t1)                                              \
+  "mul (M1_NM, 16) T_F(" #t0 ",0)<1> " P "_HF(" #p ",0)<1;1,0> %5(0,0)<0;1,0>\n" \
+  "mul (M1_NM, 16) T_F(" #t0 ",0)<1> T_F(" #t0 ",0)<1;1,0> S_F(0,0)<1;2,0>\n"   \
+  "mul (M1_NM, 16) T_F(" #t1 ",0)<1> " P "_HF(" #p ",16)<1;1,0> %5(0,0)<0;1,0>\n" \
+  "mul (M1_NM, 16) T_F(" #t1 ",0)<1> T_F(" #t1 ",0)<1;1,0> S_F(0,8)<1;2,0>\n"
+#define QSA_MXK_MOV(P, p, t0)                                                  \
+  "mov (M1_NM, 32) " P "_UW(" #p ",0)<1> T_UW(" #t0 ",1)<2;1,0>\n"
+#define QSA_MXK_HALF(P, r0, r1)                                                \
+  QSA_MXK_BYTE(P, 0, r0, 0) QSA_MXK_BYTE(P, 1, r0, 1)                          \
+  QSA_MXK_BYTE(P, 2, r0, 2) QSA_MXK_BYTE(P, 3, r0, 3)                          \
+  QSA_MXK_BYTE(P, 4, r1, 0) QSA_MXK_BYTE(P, 5, r1, 1)                          \
+  QSA_MXK_BYTE(P, 6, r1, 2) QSA_MXK_BYTE(P, 7, r1, 3)                          \
+  QSA_MXK_AND(P, 0) QSA_MXK_AND(P, 2) QSA_MXK_AND(P, 4) QSA_MXK_AND(P, 6)      \
+  QSA_MXK_MUL(P, 0, 0, 1) QSA_MXK_MUL(P, 1, 2, 3)                              \
+  QSA_MXK_MUL(P, 2, 4, 5) QSA_MXK_MUL(P, 3, 6, 7)                              \
+  QSA_MXK_MOV(P, 0, 0) QSA_MXK_MOV(P, 1, 2)                                    \
+  QSA_MXK_MOV(P, 2, 4) QSA_MXK_MOV(P, 3, 6)                                    \
+  QSA_MXK_MUL(P, 4, 0, 1) QSA_MXK_MUL(P, 5, 2, 3)                              \
+  QSA_MXK_MUL(P, 6, 4, 5) QSA_MXK_MUL(P, 7, 6, 7)                              \
+  QSA_MXK_MOV(P, 4, 0) QSA_MXK_MOV(P, 5, 2)                                    \
+  QSA_MXK_MOV(P, 6, 4) QSA_MXK_MOV(P, 7, 6)
+  asm("{\n"
+      ".decl LO_UW v_type=G type=UW num_elts=256 alias=<%0,0>\n"
+      ".decl LO_W  v_type=G type=W  num_elts=256 alias=<%0,0>\n"
+      ".decl LO_UD v_type=G type=UD num_elts=128 alias=<%0,0>\n"
+      ".decl LO_HF v_type=G type=HF num_elts=256 alias=<%0,0>\n"
+      ".decl HI_UW v_type=G type=UW num_elts=256 alias=<%1,0>\n"
+      ".decl HI_W  v_type=G type=W  num_elts=256 alias=<%1,0>\n"
+      ".decl HI_UD v_type=G type=UD num_elts=128 alias=<%1,0>\n"
+      ".decl HI_HF v_type=G type=HF num_elts=256 alias=<%1,0>\n"
+      ".decl RAW_UB v_type=G type=UB num_elts=256 alias=<%2,0>\n"
+      ".decl S_F v_type=G type=F num_elts=16 alias=<%3,0>\n"
+      ".decl SH v_type=G type=UW num_elts=2 alias=<%4,0>\n"
+      ".decl T_F v_type=G type=F num_elts=128 align=32\n"
+      ".decl T_UW v_type=G type=UW num_elts=256 alias=<T_F,0>\n"
+      QSA_MXK_HALF("LO", 0, 1)
+      QSA_MXK_HALF("HI", 2, 3)
+      "}\n"
+      : "=rw"(kb0), "=rw"(kb1)
+      : "rw"(raw), "rw"(factor), "rw.u"(shifts), "rw.u"(kPow14));
+#undef QSA_MXK_BYTE
+#undef QSA_MXK_AND
+#undef QSA_MXK_MUL
+#undef QSA_MXK_MOV
+#undef QSA_MXK_HALF
+#else
+  (void)raw; (void)factor; (void)kb0; (void)kb1;
+#endif
+}
+
+// Fast Xe3P SIMD32 vISA dequant for one V nibble lane Q (0..7) across 16 tokens
+// into one FragB vb (16x16 bf16).
+template <int Q>
+CUTLASS_DEVICE void mxfp4_v_to_bf16(const uint32_t (&t)[16],
+                                    const float (&fac)[16],
+                                    intel::vector_t<uint32_t, 8> &vb) {
+#if defined(__SYCL_DEVICE_ONLY__)
+  constexpr int byte_off = Q >> 1;
+  constexpr int sh_bits = (Q & 1) ? 8 : 12;
+  const float kPow14 = 16384.0f;
+#define QSA_MXV_PAIR(k, a, b)                                                  \
+  "shl (M1_NM, 16) VB_UW(" #k ",0)<2> VT" #a "_UB(0,%33)<4;1,0> %34:uw\n"     \
+  "shl (M1_NM, 16) VB_UW(" #k ",1)<2> VT" #b "_UB(0,%33)<4;1,0> %34:uw\n"     \
+  "asr (M1_NM, 32) VB_W(" #k ",0)<1>  VB_W(" #k ",0)<1;1,0> 3:uw\n"
+#define QSA_MXV_AND(k)                                                         \
+  "and (M1_NM, 32) VB_UD(" #k ",0)<1> VB_UD(" #k ",0)<1;1,0> 0x8E008E00:ud\n"
+#define QSA_MXV_MUL(k, a, b, t0, t1)                                           \
+  "mul (M1_NM, 16) T_F(" #t0 ",0)<1> VB_HF(" #k ",0)<2;1,0> %35(0,0)<0;1,0>\n" \
+  "mul (M1_NM, 16) T_F(" #t0 ",0)<1> T_F(" #t0 ",0)<1;1,0> VF" #a "_F(0,0)<1;1,0>\n" \
+  "mul (M1_NM, 16) T_F(" #t1 ",0)<1> VB_HF(" #k ",1)<2;1,0> %35(0,0)<0;1,0>\n" \
+  "mul (M1_NM, 16) T_F(" #t1 ",0)<1> T_F(" #t1 ",0)<1;1,0> VF" #b "_F(0,0)<1;1,0>\n"
+#define QSA_MXV_MOV(k, t0, t1)                                                 \
+  "mov (M1_NM, 16) VB_UW(" #k ",0)<2> T_UW(" #t0 ",1)<2;1,0>\n"               \
+  "mov (M1_NM, 16) VB_UW(" #k ",1)<2> T_UW(" #t1 ",1)<2;1,0>\n"
+  asm("{\n"
+      ".decl VB_UW v_type=G type=UW num_elts=256 alias=<%0,0>\n"
+      ".decl VB_W  v_type=G type=W  num_elts=256 alias=<%0,0>\n"
+      ".decl VB_UD v_type=G type=UD num_elts=128 alias=<%0,0>\n"
+      ".decl VB_HF v_type=G type=HF num_elts=256 alias=<%0,0>\n"
+      ".decl VT0_UB  v_type=G type=UB num_elts=64 alias=<%1,0>\n"
+      ".decl VT1_UB  v_type=G type=UB num_elts=64 alias=<%2,0>\n"
+      ".decl VT2_UB  v_type=G type=UB num_elts=64 alias=<%3,0>\n"
+      ".decl VT3_UB  v_type=G type=UB num_elts=64 alias=<%4,0>\n"
+      ".decl VT4_UB  v_type=G type=UB num_elts=64 alias=<%5,0>\n"
+      ".decl VT5_UB  v_type=G type=UB num_elts=64 alias=<%6,0>\n"
+      ".decl VT6_UB  v_type=G type=UB num_elts=64 alias=<%7,0>\n"
+      ".decl VT7_UB  v_type=G type=UB num_elts=64 alias=<%8,0>\n"
+      ".decl VT8_UB  v_type=G type=UB num_elts=64 alias=<%9,0>\n"
+      ".decl VT9_UB  v_type=G type=UB num_elts=64 alias=<%10,0>\n"
+      ".decl VT10_UB v_type=G type=UB num_elts=64 alias=<%11,0>\n"
+      ".decl VT11_UB v_type=G type=UB num_elts=64 alias=<%12,0>\n"
+      ".decl VT12_UB v_type=G type=UB num_elts=64 alias=<%13,0>\n"
+      ".decl VT13_UB v_type=G type=UB num_elts=64 alias=<%14,0>\n"
+      ".decl VT14_UB v_type=G type=UB num_elts=64 alias=<%15,0>\n"
+      ".decl VT15_UB v_type=G type=UB num_elts=64 alias=<%16,0>\n"
+      ".decl VF0_F  v_type=G type=F num_elts=16 alias=<%17,0>\n"
+      ".decl VF1_F  v_type=G type=F num_elts=16 alias=<%18,0>\n"
+      ".decl VF2_F  v_type=G type=F num_elts=16 alias=<%19,0>\n"
+      ".decl VF3_F  v_type=G type=F num_elts=16 alias=<%20,0>\n"
+      ".decl VF4_F  v_type=G type=F num_elts=16 alias=<%21,0>\n"
+      ".decl VF5_F  v_type=G type=F num_elts=16 alias=<%22,0>\n"
+      ".decl VF6_F  v_type=G type=F num_elts=16 alias=<%23,0>\n"
+      ".decl VF7_F  v_type=G type=F num_elts=16 alias=<%24,0>\n"
+      ".decl VF8_F  v_type=G type=F num_elts=16 alias=<%25,0>\n"
+      ".decl VF9_F  v_type=G type=F num_elts=16 alias=<%26,0>\n"
+      ".decl VF10_F v_type=G type=F num_elts=16 alias=<%27,0>\n"
+      ".decl VF11_F v_type=G type=F num_elts=16 alias=<%28,0>\n"
+      ".decl VF12_F v_type=G type=F num_elts=16 alias=<%29,0>\n"
+      ".decl VF13_F v_type=G type=F num_elts=16 alias=<%30,0>\n"
+      ".decl VF14_F v_type=G type=F num_elts=16 alias=<%31,0>\n"
+      ".decl VF15_F v_type=G type=F num_elts=16 alias=<%32,0>\n"
+      ".decl T_F v_type=G type=F num_elts=128 align=32\n"
+      ".decl T_UW v_type=G type=UW num_elts=256 alias=<T_F,0>\n"
+      QSA_MXV_PAIR(0, 0, 1) QSA_MXV_PAIR(1, 2, 3)
+      QSA_MXV_PAIR(2, 4, 5) QSA_MXV_PAIR(3, 6, 7)
+      QSA_MXV_PAIR(4, 8, 9) QSA_MXV_PAIR(5, 10, 11)
+      QSA_MXV_PAIR(6, 12, 13) QSA_MXV_PAIR(7, 14, 15)
+      QSA_MXV_AND(0) QSA_MXV_AND(2) QSA_MXV_AND(4) QSA_MXV_AND(6)
+      QSA_MXV_MUL(0, 0, 1, 0, 1) QSA_MXV_MUL(1, 2, 3, 2, 3)
+      QSA_MXV_MUL(2, 4, 5, 4, 5) QSA_MXV_MUL(3, 6, 7, 6, 7)
+      QSA_MXV_MOV(0, 0, 1) QSA_MXV_MOV(1, 2, 3)
+      QSA_MXV_MOV(2, 4, 5) QSA_MXV_MOV(3, 6, 7)
+      QSA_MXV_MUL(4, 8, 9, 0, 1) QSA_MXV_MUL(5, 10, 11, 2, 3)
+      QSA_MXV_MUL(6, 12, 13, 4, 5) QSA_MXV_MUL(7, 14, 15, 6, 7)
+      QSA_MXV_MOV(4, 0, 1) QSA_MXV_MOV(5, 2, 3)
+      QSA_MXV_MOV(6, 4, 5) QSA_MXV_MOV(7, 6, 7)
+      "}\n"
+      : "=rw"(vb)
+      : "rw"(t[0]), "rw"(t[1]), "rw"(t[2]), "rw"(t[3]),
+        "rw"(t[4]), "rw"(t[5]), "rw"(t[6]), "rw"(t[7]),
+        "rw"(t[8]), "rw"(t[9]), "rw"(t[10]), "rw"(t[11]),
+        "rw"(t[12]), "rw"(t[13]), "rw"(t[14]), "rw"(t[15]),
+        "rw"(fac[0]), "rw"(fac[1]), "rw"(fac[2]), "rw"(fac[3]),
+        "rw"(fac[4]), "rw"(fac[5]), "rw"(fac[6]), "rw"(fac[7]),
+        "rw"(fac[8]), "rw"(fac[9]), "rw"(fac[10]), "rw"(fac[11]),
+        "rw"(fac[12]), "rw"(fac[13]), "rw"(fac[14]), "rw"(fac[15]),
+        "P"(byte_off), "P"(sh_bits), "rw.u"(kPow14));
+#undef QSA_MXV_PAIR
+#undef QSA_MXV_AND
+#undef QSA_MXV_MUL
+#undef QSA_MXV_MOV
+#else
+  (void)t; (void)fac; (void)vb;
+#endif
+}
+
+template <int HEADS, class ElementKV> struct RowAttn {
+  static_assert(HEADS == 3 || HEADS == 4 || HEADS == 8 ||
+                    HEADS % kHeadsPerMma == 0,
+                "heads come in DPAS chunks of 3, 4 or 6");
+  using KVType = ElementKV;
+  static constexpr bool kFp8 = std::is_same_v<ElementKV, float_e4m3_t>;
+  static constexpr bool kMxfp4 = std::is_same_v<ElementKV, Mxfp4Element>;
+  static_assert(kFp8 || kMxfp4 || std::is_same_v<ElementKV, bfloat16_t>);
+  static constexpr bool kBf16 = !kFp8 && !kMxfp4;
+
+  static constexpr int M =
+      HEADS == 3 ? 3 : ((HEADS == 4 || HEADS == 8) ? 4 : kHeadsPerMma);
   static constexpr int MCH = HEADS / M;
   static constexpr int T = kTileTokens;
-  static constexpr int E = 4 / int(sizeof(ElementKV)); // elements per dword
-  static constexpr int ROW_BYTES = kHeadDim * int(sizeof(ElementKV));
+  static constexpr int E =
+      kMxfp4 ? 8 : (4 / int(sizeof(ElementKV))); // elements per dword
+  static constexpr int ROW_BYTES =
+      kMxfp4 ? kMxfp4DataBytes : (kHeadDim * int(sizeof(ElementKV)));
   static constexpr int KSTEPS = kHeadDim / 16;    // QK reduction steps
   static constexpr int VCHUNKS = ROW_BYTES / 256; // 256 B block loads per row
   static constexpr int DTILES = kHeadDim / 16;    // O tiles of 16 dims
@@ -440,7 +625,39 @@ template <int HEADS, class ElementKV> struct RowAttn {
   // they are issued KB at a time: 16 for WideK, else 4.
   template <bool ShortK = false, bool WideK = false>
   CUTLASS_DEVICE void qk(FragC (&s)[MCH], uintptr_t krow) const {
-    if constexpr (!kFp8 && !ShortK) {
+    if constexpr (kMxfp4) {
+      // 144 B per head: bytes [0..127] are 8 x 16B MXFP4 groups, [128..135] are
+      // 8 UE8M0 group scales. Load 4 x 32B (2 groups per lane_load<8>).
+      const auto sc = lane_load<2>(krow + static_cast<uintptr_t>(kMxfp4DataBytes));
+      intel::vector_t<uint32_t, 8> raw_all[4];
+      CUTE_UNROLL
+      for (int q = 0; q < 4; ++q)
+        raw_all[q] = lane_load<8>(krow + static_cast<uintptr_t>(32 * q));
+      CUTE_UNROLL
+      for (int g = 0; g < 8; g += 2) {
+        intel::vector_t<uint32_t, 4> r0, r1;
+        CUTE_UNROLL
+        for (int i = 0; i < 4; ++i) {
+          r0[i] = raw_all[g >> 1][i];
+          r1[i] = raw_all[g >> 1][4 + i];
+        }
+        const uint32_t sc0 = (sc[g >> 2] >> (8 * (g & 3))) & 0xffu;
+        const uint32_t sc1 = (sc[(g + 1) >> 2] >> (8 * ((g + 1) & 3))) & 0xffu;
+        FragB kb0, kb1, kb2, kb3;
+        mxfp4_k_to_bf16(r0, e8m0_to_float(sc0), kb0, kb1);
+        mxfp4_k_to_bf16(r1, e8m0_to_float(sc1), kb2, kb3);
+        CUTE_UNROLL
+        for (int c = 0; c < MCH; ++c) {
+          if (g == 0)
+            DPAS::fma(s[c], qa[c][0], kb0);
+          else
+            DPAS::fma(s[c], qa[c][2 * g], kb0, s[c]);
+          DPAS::fma(s[c], qa[c][2 * g + 1], kb1, s[c]);
+          DPAS::fma(s[c], qa[c][2 * g + 2], kb2, s[c]);
+          DPAS::fma(s[c], qa[c][2 * g + 3], kb3, s[c]);
+        }
+      }
+    } else if constexpr (kBf16 && !ShortK) {
       constexpr int KB = WideK ? 16 : 4;
       CUTE_UNROLL
       for (int k = 0; k < KSTEPS; k += KB) {
@@ -591,7 +808,20 @@ template <int HEADS, class ElementKV> struct RowAttn {
   static constexpr int VJ =
       ROW_BYTES / 64; // 8 for bf16 (512 B), 4 for fp8 (256 B)
   static_assert(VJ * E == DTILES);
-  using VChunk = sycl::vec<uint32_t, VJ>[T];
+  struct Mxfp4VChunk {
+    sycl::vec<uint32_t, VJ> data[T];
+    uint64_t scales[T];
+  };
+  using VChunk =
+      std::conditional_t<kMxfp4, Mxfp4VChunk, sycl::vec<uint32_t, VJ>[T]>;
+
+  template <class VP>
+  CUTLASS_DEVICE static uint64_t load_scale64(VP base, int64_t off) {
+    if constexpr (std::is_same_v<VP, const uint8_t *>)
+      return *reinterpret_cast<const uint64_t *>(base + off);
+    else
+      return *reinterpret_cast<global_ptr_t<uint64_t>>(base + off);
+  }
 
   // Loads the full V row of each selected token into registers.  v_cache is a
   // generic or a global-space byte pointer.  blocks4: lanes 4b .. 4b + 3 of a
@@ -602,33 +832,75 @@ template <int HEADS, class ElementKV> struct RowAttn {
                              uint32_t word, bool blocks4 = false,
                              int64_t row_pitch = 0) const {
     auto sgrp = sycl::ext::oneapi::this_work_item::get_sub_group();
-    if (word == 0xffffu && blocks4) {
-      CUTE_UNROLL
-      for (int t = 0; t < T; t += 4) {
-        const int64_t toff = sycl::select_from_group(sgrp, v_off, t);
+    if constexpr (kMxfp4) {
+      if (word == 0xffffu && blocks4) {
         CUTE_UNROLL
-        for (int r = 0; r < 4; ++r)
-          vt[t + r] = block_load_at<VJ>(v_cache, toff + r * row_pitch);
-      }
-    } else if (word == 0xffffu) { // uniform: a full tile needs no masking
-      CUTE_UNROLL
-      for (int t = 0; t < T; t += 4) {
-        const int64_t toff0 = sycl::select_from_group(sgrp, v_off, t);
-        const int64_t toff1 = sycl::select_from_group(sgrp, v_off, t + 1);
-        const int64_t toff2 = sycl::select_from_group(sgrp, v_off, t + 2);
-        const int64_t toff3 = sycl::select_from_group(sgrp, v_off, t + 3);
-        vt[t] = block_load_at<VJ>(v_cache, toff0);
-        vt[t + 1] = block_load_at<VJ>(v_cache, toff1);
-        vt[t + 2] = block_load_at<VJ>(v_cache, toff2);
-        vt[t + 3] = block_load_at<VJ>(v_cache, toff3);
+        for (int t = 0; t < T; t += 4) {
+          const int64_t toff = sycl::select_from_group(sgrp, v_off, t);
+          CUTE_UNROLL
+          for (int r = 0; r < 4; ++r) {
+            const int64_t roff = toff + r * row_pitch;
+            vt.data[t + r] = block_load_at<VJ>(v_cache, roff);
+            vt.scales[t + r] = load_scale64(v_cache, roff + kMxfp4DataBytes);
+          }
+        }
+      } else if (word == 0xffffu) {
+        CUTE_UNROLL
+        for (int t = 0; t < T; t += 4) {
+          const int64_t toff0 = sycl::select_from_group(sgrp, v_off, t);
+          const int64_t toff1 = sycl::select_from_group(sgrp, v_off, t + 1);
+          const int64_t toff2 = sycl::select_from_group(sgrp, v_off, t + 2);
+          const int64_t toff3 = sycl::select_from_group(sgrp, v_off, t + 3);
+          vt.data[t] = block_load_at<VJ>(v_cache, toff0);
+          vt.data[t + 1] = block_load_at<VJ>(v_cache, toff1);
+          vt.data[t + 2] = block_load_at<VJ>(v_cache, toff2);
+          vt.data[t + 3] = block_load_at<VJ>(v_cache, toff3);
+          vt.scales[t] = load_scale64(v_cache, toff0 + kMxfp4DataBytes);
+          vt.scales[t + 1] = load_scale64(v_cache, toff1 + kMxfp4DataBytes);
+          vt.scales[t + 2] = load_scale64(v_cache, toff2 + kMxfp4DataBytes);
+          vt.scales[t + 3] = load_scale64(v_cache, toff3 + kMxfp4DataBytes);
+        }
+      } else {
+        CUTE_UNROLL
+        for (int t = 0; t < T; ++t) {
+          vt.data[t] = sycl::vec<uint32_t, VJ>(0u);
+          vt.scales[t] = 0ull;
+          if ((word >> t) & 1u) {
+            const int64_t toff = sycl::select_from_group(sgrp, v_off, t);
+            vt.data[t] = block_load_at<VJ>(v_cache, toff);
+            vt.scales[t] = load_scale64(v_cache, toff + kMxfp4DataBytes);
+          }
+        }
       }
     } else {
-      CUTE_UNROLL
-      for (int t = 0; t < T; ++t) {
-        vt[t] = sycl::vec<uint32_t, VJ>(0u);
-        if ((word >> t) & 1u) {
+      if (word == 0xffffu && blocks4) {
+        CUTE_UNROLL
+        for (int t = 0; t < T; t += 4) {
           const int64_t toff = sycl::select_from_group(sgrp, v_off, t);
-          vt[t] = block_load_at<VJ>(v_cache, toff);
+          CUTE_UNROLL
+          for (int r = 0; r < 4; ++r)
+            vt[t + r] = block_load_at<VJ>(v_cache, toff + r * row_pitch);
+        }
+      } else if (word == 0xffffu) { // uniform: a full tile needs no masking
+        CUTE_UNROLL
+        for (int t = 0; t < T; t += 4) {
+          const int64_t toff0 = sycl::select_from_group(sgrp, v_off, t);
+          const int64_t toff1 = sycl::select_from_group(sgrp, v_off, t + 1);
+          const int64_t toff2 = sycl::select_from_group(sgrp, v_off, t + 2);
+          const int64_t toff3 = sycl::select_from_group(sgrp, v_off, t + 3);
+          vt[t] = block_load_at<VJ>(v_cache, toff0);
+          vt[t + 1] = block_load_at<VJ>(v_cache, toff1);
+          vt[t + 2] = block_load_at<VJ>(v_cache, toff2);
+          vt[t + 3] = block_load_at<VJ>(v_cache, toff3);
+        }
+      } else {
+        CUTE_UNROLL
+        for (int t = 0; t < T; ++t) {
+          vt[t] = sycl::vec<uint32_t, VJ>(0u);
+          if ((word >> t) & 1u) {
+            const int64_t toff = sycl::select_from_group(sgrp, v_off, t);
+            vt[t] = block_load_at<VJ>(v_cache, toff);
+          }
         }
       }
     }
@@ -637,7 +909,7 @@ template <int HEADS, class ElementKV> struct RowAttn {
   // P with lanes 2k and 2k + 1 swapped: each dword of the A operand rotated
   // by 16, as one opaque op so that the compiler keeps it out of the repack.
   CUTLASS_DEVICE static FragA swap_lane_pairs(const FragA &x) {
-    static_assert(M == 6 || M == 3);
+    static_assert(M == 6 || M == 4 || M == 3);
     FragA y;
 #if defined(__SYCL_DEVICE_ONLY__) && defined(SYCL_INTEL_TARGET)
     if constexpr (M == 6)
@@ -647,6 +919,15 @@ template <int HEADS, class ElementKV> struct RowAttn {
           "rol (M1, 16) QSAP_D(0,0)<1> QSAP_S(0,0)<1;1,0> 0x10:ud\n"
           "rol (M1, 16) QSAP_D(1,0)<1> QSAP_S(1,0)<1;1,0> 0x10:ud\n"
           "rol (M1, 16) QSAP_D(2,0)<1> QSAP_S(2,0)<1;1,0> 0x10:ud\n"
+          "}\n"
+          : "=rw"(y)
+          : "rw"(x));
+    else if constexpr (M == 4)
+      asm("{\n"
+          ".decl QSAP_D v_type=G type=ud num_elts=32 alias=<%0,0>\n"
+          ".decl QSAP_S v_type=G type=ud num_elts=32 alias=<%1,0>\n"
+          "rol (M1, 16) QSAP_D(0,0)<1> QSAP_S(0,0)<1;1,0> 0x10:ud\n"
+          "rol (M1, 16) QSAP_D(1,0)<1> QSAP_S(1,0)<1;1,0> 0x10:ud\n"
           "}\n"
           : "=rw"(y)
           : "rw"(x));
@@ -665,7 +946,37 @@ template <int HEADS, class ElementKV> struct RowAttn {
 
   // O += P V using preloaded VChunk.
   CUTLASS_DEVICE void compute_pv(const FragA (&pa)[MCH], const VChunk &vt) {
-    if constexpr (kBf16) {
+    if constexpr (kMxfp4) {
+      const int lane =
+          int(sycl::ext::oneapi::this_work_item::get_sub_group()
+                  .get_local_linear_id());
+      const int sc_shift = 8 * (lane >> 2);
+      CUTE_UNROLL
+      for (int j = 0; j < VJ; ++j) {
+        uint32_t t[T];
+        float fac[T];
+        CUTE_UNROLL
+        for (int k = 0; k < T; ++k) {
+          t[k] = vt.data[k][j];
+          const uint32_t sc_word =
+              j == 0 ? uint32_t(vt.scales[k]) : uint32_t(vt.scales[k] >> 32);
+          fac[k] = e8m0_to_float((sc_word >> sc_shift) & 0xffu);
+        }
+        [&]<int... Q>(std::integer_sequence<int, Q...>) {
+          (
+              [&] {
+                FragB vb;
+                mxfp4_v_to_bf16<Q>(t, fac, vb);
+                const int d = j * E + Q;
+                CUTE_UNROLL
+                for (int c = 0; c < MCH; ++c)
+                  DPAS::fma(o[c][d], pa[c], vb, o[c][d]);
+              }(),
+              ...);
+        }(std::make_integer_sequence<int, E>{});
+      }
+      return;
+    } else if constexpr (kBf16) {
       // Dword column j's B operands in 3 ops per token pair (2k, 2k + 1)
       // instead of 4: r = v0 rotated by 16 (its halves swapped), the odd
       // dims' operand (v0.hi, v1.hi) = (r.lo, v1.hi) and the even dims'
@@ -921,7 +1232,7 @@ CUTLASS_DEVICE void attend_tiles(Attn &attn, const Params &p,
                                  const Selection &sel, const int32_t *bt,
                                  bool req_ok, int64_t head_off, int first,
                                  int stride) {
-  using ElementKV = std::conditional_t<Attn::kFp8, float_e4m3_t, bfloat16_t>;
+  using ElementKV = typename Attn::KVType;
   constexpr int T = kTileTokens;
   auto sgrp = sycl::ext::oneapi::this_work_item::get_sub_group();
   const int lane = int(sgrp.get_local_linear_id());

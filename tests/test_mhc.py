@@ -7,6 +7,7 @@ from typing import Optional
 import torch
 import pytest
 
+from deepklox import _C
 from deepklox import (
     hc_head_fused,
     mhc_fused_post_pre,
@@ -20,6 +21,11 @@ from deepklox import (
 
 from .utils import get_scope_params
 
+pytestmark = pytest.mark.skipif(
+    not torch.xpu.is_available() or not _C.is_xe3p(),
+    reason="mHC kernels require an Xe3P (CRI) device",
+)
+
 
 FULL_SCOPE_PARAMS = {
     "test_mhc_pre": {
@@ -28,6 +34,8 @@ FULL_SCOPE_PARAMS = {
             (1, 5120), (8, 5120), (33, 5120), (256, 5120), (1024, 5120), (2048, 5120),
             (1, 7168), (33, 7168), (256, 7168), (1024, 7168), (2048, 7168),
             (1300, 4096), (700, 7168),
+            # Small -> DPAS switch at 24 tokens (without fn_split).
+            (16, 4096), (23, 4096), (24, 4096),
         ],
     },
     "test_mhc_pre_gemm": {
@@ -57,6 +65,8 @@ FULL_SCOPE_PARAMS = {
             (1, 5120), (8, 5120), (33, 5120), (256, 5120), (1024, 5120), (2048, 5120),
             (1, 7168), (33, 7168), (256, 7168), (1024, 7168), (2048, 7168),
             (1300, 4096), (700, 7168), (960, 4096), (480, 7168),
+            # SIMD16 Stage2 up to 256-token chunks, SIMD32 above.
+            (256, 4096), (257, 4096),
         ],
     },
     "test_mhc_pre_fused_norm_matches_unfused": {
@@ -84,6 +94,7 @@ FULL_SCOPE_PARAMS = {
     "test_mhc_pre_delayed": {
         "num_tokens,hidden_size": [
             (1, 4096), (8, 4096), (12, 4096), (33, 4096), (256, 4096), (2048, 4096),
+            (21, 4096), (22, 4096), (21, 7168), (22, 7168),
             (1, 5120), (8, 5120), (12, 5120), (33, 5120), (256, 5120), (2048, 5120),
             (1, 7168), (12, 7168), (33, 7168), (256, 7168), (2048, 7168),
         ],
@@ -143,6 +154,11 @@ FUSED_POST_PRE_DELAYED_SCOPE_PARAMS = get_scope_params(
 
 HC = 4
 FUSED_POST_PRE_FP32_THRESHOLD = 24
+# mhc_pre switches from the small path to DPAS at MhcPrePolicy::
+# pre_small_max_tokens (24 without fn_split, 5 with) and mhc_pre_delayed at
+# MhcPrePolicy::delayed_small_max_tokens (22).
+PRE_SMALL_MAX_TOKENS = 24
+PRE_DELAYED_SMALL_MAX_TOKENS = 22
 NORM_EPS = 1e-6
 
 
@@ -296,6 +312,7 @@ def mhc_fused_post_pre_reference(
     sinkhorn_repeat: int,
     norm_weight: Optional[torch.Tensor] = None,
     norm_eps: float = NORM_EPS,
+    fp32_threshold: int = FUSED_POST_PRE_FP32_THRESHOLD,
 ):
     """Reference the fused kernel's FP32 Post-to-Stage1 dataflow."""
     post_residual_fp32 = torch.einsum(
@@ -309,7 +326,7 @@ def mhc_fused_post_pre_reference(
     residual_cur = post_residual_fp32.to(torch.bfloat16)
     stage1_residual = (
         post_residual_fp32
-        if x.shape[0] < FUSED_POST_PRE_FP32_THRESHOLD
+        if x.shape[0] < fp32_threshold
         else residual_cur
     )
     post_mix_cur, comb_mix_cur, layer_input_cur = mhc_pre_reference(
@@ -580,6 +597,7 @@ def test_mhc_fused_post_pre(num_tokens: int, hidden_size: int, fuse_norm: bool):
             rms_eps, hc_pre_eps, hc_sinkhorn_eps,
             hc_post_mult_value, sinkhorn_repeat,
             None if norm_weight is None else norm_weight.cpu(), NORM_EPS,
+            FUSED_POST_PRE_FP32_THRESHOLD,
         )
     )
 
@@ -666,16 +684,33 @@ def test_mhc_pre_delayed(
 
     assert next_pre_mix.shape == (num_tokens, HC)
     assert next_pre_mix.dtype == torch.float32
-    # post/comb do not depend on the delayed collapse; delayed keeps main's
-    # split-K order, so allow ulp-level differences from the standard path.
-    torch.testing.assert_close(post_mix, plain_post, atol=1e-6, rtol=1e-4)
-    torch.testing.assert_close(comb_mix, plain_comb, atol=1e-6, rtol=1e-4)
+    # post/comb do not depend on the delayed collapse. mhc_pre leaves its
+    # small path at PRE_SMALL_MAX_TOKENS and the delayed op at
+    # PRE_DELAYED_SMALL_MAX_TOKENS; when both take the same path, delayed
+    # keeps the standard split-K order up to ulp-level differences.
+    same_path = (num_tokens < PRE_SMALL_MAX_TOKENS) == (
+        num_tokens < PRE_DELAYED_SMALL_MAX_TOKENS
+    )
+    if same_path:
+        torch.testing.assert_close(post_mix, plain_post, atol=1e-6, rtol=1e-4)
+        torch.testing.assert_close(comb_mix, plain_comb, atol=1e-6, rtol=1e-4)
 
-    _, _, _, ref_pre_mix = mhc_pre_reference(
+    ref_post_mix, ref_comb_mix, _, ref_pre_mix = mhc_pre_reference(
         residual.cpu(), fn.cpu(), hc_scale.cpu(), hc_base.cpu(),
         1e-6, 1e-3, 1e-3, 1.0, 20, return_pre_mix=True,
     )
     tol = 1e-4 if num_tokens < 128 else 6e-2
+    # The split-K DPAS path (BF16x2 fn) reaches ~1.5e-4 against the FP32
+    # reference across seeds, the same as mhc_pre's DPAS path at T >= 24.
+    mix_tol = (
+        1e-4 if num_tokens < PRE_DELAYED_SMALL_MAX_TOKENS else max(tol, 2e-4)
+    )
+    torch.testing.assert_close(
+        post_mix.cpu(), ref_post_mix, atol=mix_tol, rtol=mix_tol
+    )
+    torch.testing.assert_close(
+        comb_mix.cpu(), ref_comb_mix, atol=mix_tol, rtol=mix_tol
+    )
     torch.testing.assert_close(next_pre_mix.cpu(), ref_pre_mix, atol=tol, rtol=tol)
 
     ref_layer_input = mhc_delayed_collapse_reference(
@@ -876,6 +911,10 @@ def test_mhc_fused_post_pre_graph_replay(num_tokens: int):
             x, residual, post, comb, fn, scale, base, *eps, norm_weight, NORM_EPS
         )
 
+    check_graph_replay(make_inputs, run, act_idx=0, fn_idx=4)
+
+
+def check_graph_replay(make_inputs, run, act_idx, fn_idx, extra_idx=()):
     inputs = [make_inputs(1), make_inputs(2)]
     side = torch.xpu.Stream()
     side.wait_stream(torch.xpu.current_stream())
@@ -901,14 +940,104 @@ def test_mhc_fused_post_pre_graph_replay(num_tokens: int):
                 torch.testing.assert_close(got, ref, atol=0.0, rtol=0.0)
         with torch.no_grad():
             for inp in inputs:
-                inp[0].mul_(0.5).add_(0.125)
-                inp[4].mul_(-0.75).add_(0.01 * (step + 1))
+                inp[act_idx].mul_(0.5).add_(0.125)
+                inp[fn_idx].mul_(-0.75).add_(0.01 * (step + 1))
+                for idx in extra_idx:
+                    if inp[idx] is not None:
+                        inp[idx].mul_(0.5).add_(0.0625 * (step + 1))
 
 
-@pytest.mark.parametrize("num_tokens", [1, 32, 1024, 4096])
+@pytest.mark.skipif(
+    not hasattr(torch.xpu, "XPUGraph"), reason="torch.xpu graph capture unavailable"
+)
+@pytest.mark.parametrize("carried", [False, True])
+@pytest.mark.parametrize("fuse_norm", [False, True])
+# Small -> DPAS switch: 22 tokens for mhc_pre_delayed, 24 for the fused op.
+@pytest.mark.parametrize(
+    "fused,num_tokens", [(False, 21), (False, 22), (True, 23), (True, 24)]
+)
+def test_mhc_delayed_graph_replay(
+    num_tokens: int, fused: bool, fuse_norm: bool, carried: bool
+):
+    device = "xpu"
+    hidden_size = 4096
+    hc3 = HC * 2 + HC * HC
+    eps = (1e-6, 1e-3, 1e-3, 1.0, 20)
+
+    def make_inputs(seed):
+        g = torch.Generator(device="cpu").manual_seed(seed)
+
+        def rand(*shape, dtype=torch.float32):
+            return torch.randn(shape, generator=g).to(device=device, dtype=dtype)
+
+        return [
+            rand(num_tokens, HC, hidden_size, dtype=torch.bfloat16),
+            rand(hc3, HC * hidden_size),
+            rand(3),
+            rand(hc3),
+            rand(hidden_size, dtype=torch.bfloat16) if fuse_norm else None,
+            rand(num_tokens, HC).softmax(-1) if carried else None,
+            rand(num_tokens, hidden_size, dtype=torch.bfloat16),
+            rand(num_tokens, HC, 1),
+            rand(num_tokens, HC, HC),
+        ]
+
+    def run(inp):
+        residual, fn, scale, base, norm_weight, pre_mix, x, post, comb = inp
+        if fused:
+            args = (x, residual, post, comb, fn, scale, base, *eps)
+            return mhc_fused_post_pre_delayed(*args, pre_mix, norm_weight, NORM_EPS)
+        return mhc_pre_delayed(
+            residual, fn, scale, base, *eps, pre_mix, norm_weight, NORM_EPS
+        )
+
+    check_graph_replay(
+        make_inputs, run, act_idx=0, fn_idx=1, extra_idx=(5, 6) if fused else (5,)
+    )
+
+
+@pytest.mark.skipif(
+    not hasattr(torch.xpu, "XPUGraph"), reason="torch.xpu graph capture unavailable"
+)
+@pytest.mark.parametrize("num_tokens", [128, 129, 256, 257])
+def test_mhc_pre_graph_replay(num_tokens: int):
+    # Covers the norm-fused Stage2 width switch (512 threads for T <= 128,
+    # 256 for T <= 256, 128 above).
+    device = "xpu"
+    hidden_size = 4096
+    hc3 = HC * 2 + HC * HC
+    eps = (1e-6, 1e-3, 1e-3, 1.0, 20)
+
+    def make_inputs(seed):
+        g = torch.Generator(device="cpu").manual_seed(seed)
+
+        def rand(*shape, dtype=torch.float32):
+            return torch.randn(shape, generator=g).to(device=device, dtype=dtype)
+
+        return [
+            rand(num_tokens, HC, hidden_size, dtype=torch.bfloat16),
+            rand(hc3, HC * hidden_size),
+            rand(3),
+            rand(hc3),
+            rand(hidden_size, dtype=torch.bfloat16),
+        ]
+
+    def run(inp):
+        residual, fn, scale, base, norm_weight = inp
+        return mhc_pre(residual, fn, scale, base, *eps, norm_weight, NORM_EPS)
+
+    check_graph_replay(make_inputs, run, act_idx=0, fn_idx=1)
+
+
+@pytest.mark.parametrize("num_tokens", [1, 4, 5, 8, 15, 16, 18, 32, 1024, 4096])
 def test_mhc_fn_split_matches_internal_split(num_tokens: int):
-    # A precomputed fn_split must give bitwise the same outputs as the
-    # per-call split, for both mhc_pre and mhc_fused_post_pre.
+    # A precomputed fn_split must not change mhc_fused_post_pre: its
+    # small -> DPAS cutoff (and so the FP32 vs BF16 Stage 1 input) does not
+    # depend on fn_split, so outputs are bitwise identical at every T. For
+    # mhc_pre, fn_split moves the cutoff from 24 to 5, so T = 5..23 take the
+    # DPAS path instead of the small path; both read the same BF16 residual
+    # and are checked against the independent reference at test_mhc_pre's
+    # decode tolerances.
     torch.manual_seed(0)
     device = "xpu"
     hidden_size = 4096
@@ -925,17 +1054,70 @@ def test_mhc_fn_split_matches_internal_split(num_tokens: int):
     fn_split = mhc_prepare_fn(fn)
     assert fn_split.shape == (2, hc3, HC * hidden_size)
 
+    def assert_equal(got, ref):
+        for a, b in zip(got, ref):
+            torch.testing.assert_close(a, b, atol=0.0, rtol=0.0)
+
     ref = mhc_pre(residual, fn, hc_scale, hc_base, *eps, norm_weight, NORM_EPS)
     got = mhc_pre(residual, fn, hc_scale, hc_base, *eps, norm_weight, NORM_EPS,
                   fn_split=fn_split)
-    for a, b in zip(got, ref):
-        torch.testing.assert_close(a, b, atol=0.0, rtol=0.0)
+    if (num_tokens < 5) == (num_tokens < 24):
+        assert_equal(got, ref)
+    elif num_tokens < 128:
+        ref_post, ref_comb, ref_layer = mhc_pre_reference(
+            residual.cpu(), fn.cpu(), hc_scale.cpu(), hc_base.cpu(), *eps,
+            norm_weight=norm_weight.cpu(), norm_eps=NORM_EPS,
+        )
+        for name, a, b, tol in (
+            ("post_mix", got[0], ref_post, 1e-4),
+            ("comb_mix", got[1], ref_comb, 1e-4),
+            ("layer_input", got[2], ref_layer, 1e-2),
+        ):
+            err = (a.cpu().float() - b.float()).abs().max().item()
+            print(f"T={num_tokens} mhc_pre fn_split {name} max abs err {err:.3e}")
+            torch.testing.assert_close(a.cpu(), b, atol=tol, rtol=tol)
 
     args = (x, residual, post, comb, fn, hc_scale, hc_base, *eps, norm_weight, NORM_EPS)
-    ref = mhc_fused_post_pre(*args)
-    got = mhc_fused_post_pre(*args, fn_split=fn_split)
-    for a, b in zip(got, ref):
-        torch.testing.assert_close(a, b, atol=0.0, rtol=0.0)
+    assert_equal(mhc_fused_post_pre(*args, fn_split=fn_split),
+                 mhc_fused_post_pre(*args))
+
+
+@pytest.mark.parametrize("use_fn_split", [False, True])
+@pytest.mark.parametrize("num_tokens", [1, 16, 20])
+def test_mhc_fused_post_pre_fp32_stage1_cancellation(
+    num_tokens: int, use_fn_split: bool
+):
+    # Below the fused cutoff, Stage 1 must read the FP32 post residual. Make
+    # it 256 + f (f in [0, 2), lost by BF16 rounding) and pair fn columns as
+    # (w, -w), so each mix is sum(w * (f_a - f_b)): the 256s cancel and
+    # BF16-rounded input would give a different result.
+    torch.manual_seed(0)
+    device = "xpu"
+    hidden_size = 4096
+    hc3 = HC * 2 + HC * HC
+    x = (2 * torch.rand((num_tokens, hidden_size), device=device)).to(
+        torch.bfloat16)
+    residual = torch.full(
+        (num_tokens, HC, hidden_size), 256.0, dtype=torch.bfloat16,
+        device=device)
+    post = torch.ones((num_tokens, HC, 1), dtype=torch.float32, device=device)
+    comb = torch.eye(HC, device=device).expand(num_tokens, HC, HC).contiguous()
+    w = torch.randn((hc3, HC * hidden_size // 2), device=device)
+    fn = torch.stack((w, -w), dim=-1).reshape(hc3, HC * hidden_size)
+    hc_scale = torch.full((3,), 8.0, device=device)
+    hc_base = torch.zeros((hc3,), device=device)
+    eps = (1e-6, 1e-3, 1e-3, 1.0, 20)
+    args = (x, residual, post, comb, fn, hc_scale, hc_base, *eps, None,
+            NORM_EPS)
+    kwargs = {"fn_split": mhc_prepare_fn(fn)} if use_fn_split else {}
+    got = mhc_fused_post_pre(*args, **kwargs)
+
+    cpu_args = [t.cpu() if torch.is_tensor(t) else t for t in args]
+    ref = mhc_fused_post_pre_reference(*cpu_args)
+    bf16_ref = mhc_fused_post_pre_reference(*cpu_args, fp32_threshold=0)
+    assert (bf16_ref[1] - ref[1]).abs().max() > 0.05
+    for i, tol in ((1, 5e-3), (2, 5e-3), (3, 2e-2)):
+        torch.testing.assert_close(got[i].cpu(), ref[i], atol=tol, rtol=tol)
 
 
 def test_mhc_fn_split_shape_check():

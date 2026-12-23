@@ -2,12 +2,12 @@
 
 Recurrent gated delta-rule attention for prefill, decode and speculative
 decode verify (MTP). Optimized kernels cover BF16 head dim 128 on
-Xe3P (CRI); other head dims (up to 256) use a generic recurrent kernel.
+Intel GPU D-Series (formerly Crescent Island) (Xe3P); other head dims (up to 256) use a generic recurrent kernel.
 
 ## Build
 
 ```shell
-# CRI / Xe3P
+# Intel GPU D-Series (Xe3P)
 DEEPKLOX_ENABLED_KERNELS=kda \
 uv pip install --no-build-isolation -e . -v
 ```
@@ -89,8 +89,66 @@ out = kda_mtp(q, k, v, g, beta, state_pool, spec_state_indices, A_log,
   Destination rows must be distinct and must not overlap the state slot of
   any sequence in the batch; `out` and the inputs must lie outside the
   memory span of `checkpoint_state`. Requesting checkpoints always runs
-  FlashKDA (CRI), regardless of `DEEPKLOX_KDA_PREFILL_BACKEND`, and needs its
+  FlashKDA (Intel GPU D-Series), regardless of `DEEPKLOX_KDA_PREFILL_BACKEND`, and needs its
   configuration (see below).
+
+### Prefill with fused short conv (Xe3P)
+
+```python
+from deepklox import kda_prefill_with_conv
+
+# kda_prefill_with_conv(qkv, g, beta, cu_seqlens, A_log, dt_bias,
+#                       conv_weight_tap_major, conv_state, has_initial_state,
+#                       initial_state, state_indices, *, lower_bound,
+#                       v_conv_weight_tap_major=None, out=None) -> out
+```
+
+Equivalent to `causal_conv1d_varlen` (q/k/v, SiLU, no bias) followed by
+`kda_prefill(..., use_qk_l2norm=True)`, but the q/k conv runs inside FlashKDA's
+K1. `qkv` is the BF16 `[T, 3 * H * D]` projection (rows may be strided, with
+`stride(0)` a multiple of 8, `stride(1) == 1` and a 64-byte aligned base, as
+`causal_conv1d_varlen` requires on both routes; FlashKDA also needs a row
+pitch of at most 16 MiB);
+`conv_weight_tap_major` comes from `causal_conv1d_prepare_weight` (it and a
+separate `v_conv_weight_tap_major` need a 64-byte aligned base on both routes);
+`conv_state` is BF16 `[slots, 3, >= 3 * H * D]` (a tap stride of at least
+its last dimension, so padded tap rows do not overlap; as `causal_conv1d_varlen`
+requires, a 64-byte aligned base, a slot stride that is a multiple of 32
+elements and a tap stride that is a multiple of 8). `H * D` must be a
+multiple of 32, the conv's channel block. `conv_state` and `initial_state`
+may interleave in one allocation, also with unequal slot pitches, as long as
+no tap row touches a state slot; `initial_state` holds at most INT32_MAX
+slots. Both pools are updated in place through `state_indices`; slots that are negative or outside either pool
+are skipped. Live sequences need distinct slots, since each launch reads
+and writes the same slot. `has_initial_state` (`[B]` bool, `None`: all
+False) gates only the conv history: the recurrent state is always read from
+the slot, so zero the slots of new sequences first (as vLLM does).
+`out` must not overlap any other tensor, `conv_state` and `initial_state`
+must not overlap any input, and `lower_bound` must be in `[-5, 0)` after rounding to FP32 on every route.
+All inputs, including the shapes
+FlashKDA would decline (e.g. a workspace over 2 GiB), are validated before
+any state is written.
+
+- Needs an Xe3P device and a build with both the `kda` and `causal_conv1d`
+  kernels. The op picks the route in C++: the fused route runs FlashKDA with
+  the q/k conv in K1, the unfused route runs the conv and then `kda_prefill`
+  with its own backend dispatch. The fused route therefore always rounds
+  like FlashKDA (BF16 GEMM operands): with the backend unset, a small
+  FP32-state prefill (`T * H <= 4096`) that `kda_prefill` would run on its
+  exact FP32 recurrence differs by that rounding when it fuses.
+- `flashkda_fused` / `flashkda_decomp` always take the fused route, and
+  `default` (no FlashKDA) never does. With the backend unset or `flashkda`
+  the op picks the route from the shape: sequences averaging
+  at least 512 tokens (2048 with fewer than 64 (sequence, head) pairs, 256
+  with at least 512 pairs), and at least 128 pairs of sequences of at most
+  64 tokens (with more than 16 heads: up to 2048 pairs, or any number of
+  sequences of at most 32 tokens), fuse;
+  batches with fewer than 32 pairs and mid-length sequences run unfused,
+  where the conv inside K1 costs more than it saves.
+- With the backend unset, calls FlashKDA declines (e.g. D != 128 or a
+  build without the FlashKDA kernels) run unfused; with a `flashkda*` backend
+  they raise before any state is written. The route never depends on which
+  Xe3P device runs the call.
 
 ## Prefill backends
 
@@ -111,9 +169,9 @@ Default dispatch:
 
 | Value | Backend |
 | --- | --- |
-| unset | FlashKDA (as `flashkda`) when the call is eligible, else the default dispatch above. Step 1 still applies first. Only build and input eligibility fall back. |
-| `default` | Default dispatch above (hierarchical C16 on Xe3P when eligible). |
-| `flashkda` | FlashKDA single fused kernel for every shape (the measured winner on CRI; same kernels as `flashkda_fused`). |
+| unset | Short D=128 batches with default scale and no checkpoints (`total_tokens <= batches * 16`) use the single-pass streaming recurrent kernel; other eligible calls use FlashKDA (as `flashkda`), falling back to the default dispatch above. Only build and input eligibility fall back. |
+| `default` | Default dispatch above (exact FP32 for small FP32-state prefills, else hierarchical C16 on Xe3P when eligible). |
+| `flashkda` | Short D=128 FlashKDA-eligible batches without checkpoints (`total_tokens <= batches * 16`) use the single-pass streaming recurrent kernel; all other shapes use the FlashKDA single fused kernel. |
 | `flashkda_fused` | FlashKDA single fused kernel. |
 | `flashkda_decomp` | FlashKDA two-stage kernels. |
 
@@ -156,6 +214,16 @@ python benchmarks/benchmark_kda.py --case-set flashkda --mode prefill \
 | `applications` | Applications-reference prefill shapes. |
 | `flashkda` | MoonshotAI/FlashKDA published D128 prefill shapes. |
 | `glm5.3-flash` / `kimi-linear` | Model heads (64 / 32) at TP1/2/4/8; narrow with `--tp`, `--seqlen`, `--batch`. |
+
+`benchmarks/benchmark_kda_prefill_with_conv.py` compares
+`kda_prefill_with_conv` against `causal_conv1d_varlen` + `kda_prefill` on the
+same fused qkv buffer, after a bit-exact output/state check against
+`causal_conv1d_varlen` + `kda_prefill` with the FlashKDA backend.
+
+```shell
+python benchmarks/benchmark_kda_prefill_with_conv.py --heads 32
+python benchmarks/benchmark_kda_prefill_with_conv.py --cases 1x512,4x1024
+```
 
 `--prefill-backends` runs each prefill case once per backend: `default` (the
 default; `DEEPKLOX_KDA_PREFILL_BACKEND` unset, the shipped dispatch),

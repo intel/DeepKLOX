@@ -19,7 +19,7 @@ workflow forwards configured proxies to Docker builds and build containers;
 Docker image pulls may additionally require proxy configuration on the daemon.
 No proxy settings are required by the workflow when direct access works.
 
-Push builds use `pytorch/manylinux2_28-builder:xpu-v2.16.0-rc2`. The derived
+Push builds use `pytorch/manylinux2_28-builder:xpu-v2.16.0-rc4`. The derived
 image installs the same public IGC 2.43.9 and ocloc 26.44 patch as the PR
 image. Because those binaries require a newer glibc, only the ocloc subprocess
 uses an isolated Ubuntu runtime; the wheel build retains the manylinux system

@@ -1,6 +1,7 @@
 # Copyright (C) 2026 Intel Corporation, All rights reserved.
 # SPDX-License-Identifier: BSD-3-Clause
 import math
+import os
 import zlib
 
 import pytest
@@ -1992,6 +1993,142 @@ def test_flash_mla_sparse_decode_fp8_infers_512_byte_rows():
     torch.testing.assert_close(out, out_v41, atol=1e-2, rtol=1e-2)
 
 
+V4_TINY_BATCH_SPLITK_FULL = [
+    (1, 128, 512, False, False, "none"),
+    (1, 128, 512, True, False, "partial"),
+    (2, 128, 512, True, False, "empty_row"),
+    (3, 128, 512, False, False, "partial"),
+    (4, 128, 512, True, True, "partial"),
+    (8, 128, 512, True, False, "partial"),
+    (1, 2048, 0, True, False, "none"),
+    (1, 2048, 0, True, False, "all_empty"),
+    (2, 2048, 0, False, False, "partial"),
+    (4, 2048, 0, True, False, "partial"),
+    (8, 2048, 0, True, True, "none"),
+    (1, 137, 503, True, False, "none"),
+]
+V4_TINY_BATCH_SPLITK_CI = [
+    (1, 128, 512, True, False, "partial"),
+    (2, 128, 512, True, False, "empty_row"),
+    (4, 128, 512, True, True, "partial"),
+    (1, 2048, 0, True, False, "all_empty"),
+    (1, 137, 503, True, False, "none"),
+]
+V4_ACTIVE_SPLITK_CASES = get_scope_params(
+    {"default": {"cases": V4_TINY_BATCH_SPLITK_FULL}},
+    {"default": {"cases": V4_TINY_BATCH_SPLITK_CI}},
+)["cases"]
+
+
+@pytest.mark.skipif(not _is_xe3p(), reason="Xe3P XPU required")
+@pytest.mark.parametrize(
+    "b,topk,extra_topk,has_attn_sink,is_prefill,empty_mode",
+    V4_ACTIVE_SPLITK_CASES,
+)
+def test_flash_mla_v41_tiny_batch_splitk(
+    b, topk, extra_topk, has_attn_sink, is_prefill, empty_mode
+):
+    """Tiny-batch V4.1 MXFP8 h_q=64 Split-K path across B=1..8, K=128+512 and
+    K=2048, covering decode/prefill, attn_sink, partial/empty splits, and
+    non-tile-aligned topk."""
+    from deepklox import flash_mla_with_kvcache
+
+    device = "xpu"
+    torch.manual_seed(4242 + b * 31 + topk)
+    h_q, block_size = 64, 64
+    num_blocks, extra_num_blocks = 64, 32
+    sm_scale = V41_D_QK**-0.5
+
+    q_shape = (1, b, h_q, V41_D_QK) if is_prefill else (b, 1, h_q, V41_D_QK)
+    idx_shape = (1, b, topk) if is_prefill else (b, 1, topk)
+    q = torch.randn(q_shape, device=device, dtype=torch.bfloat16) * 0.5
+    packed_kv, dequant_kv = _pack_sparse_fp8_kv_deepseek_v41(
+        _make_logical_kv((num_blocks, block_size, 1, V41_D_QK), "v41", device)
+    )
+    indices = torch.randint(
+        0, num_blocks * block_size, idx_shape, device=device, dtype=torch.int32
+    )
+
+    packed_extra = dequant_extra = extra_indices = None
+    if extra_topk > 0:
+        xidx_shape = (1, b, extra_topk) if is_prefill else (b, 1, extra_topk)
+        packed_extra, dequant_extra = _pack_sparse_fp8_kv_deepseek_v41(
+            _make_logical_kv((extra_num_blocks, block_size, 1, V41_D_QK), "v41", device)
+        )
+        extra_indices = torch.randint(
+            0,
+            extra_num_blocks * block_size,
+            xidx_shape,
+            device=device,
+            dtype=torch.int32,
+        )
+
+    len_b = 1 if is_prefill else b
+    topk_length = extra_topk_length = None
+    if empty_mode == "all_empty":
+        indices.fill_(-1)
+        topk_length = torch.zeros((len_b,), device=device, dtype=torch.int32)
+    elif empty_mode == "empty_row":
+        indices[0, :, :] = -1
+        topk_length = torch.tensor(
+            [0] + [topk // 2] * (len_b - 1), device=device, dtype=torch.int32
+        )
+        if extra_indices is not None:
+            extra_indices[0, :, :] = -1
+            extra_topk_length = torch.tensor(
+                [0] + [extra_topk // 3] * (len_b - 1),
+                device=device,
+                dtype=torch.int32,
+            )
+    elif empty_mode == "partial":
+        indices[..., ::19] = -1
+        topk_length = torch.randint(
+            1, topk + 1, (len_b,), device=device, dtype=torch.int32
+        )
+        if extra_indices is not None:
+            extra_indices[..., ::23] = -1
+            extra_topk_length = torch.randint(
+                0, extra_topk + 1, (len_b,), device=device, dtype=torch.int32
+            )
+
+    attn_sink = (
+        torch.randn((h_q,), device=device, dtype=torch.float32) * 0.25
+        if has_attn_sink
+        else None
+    )
+
+    out, lse = flash_mla_with_kvcache(
+        q,
+        packed_kv,
+        None,
+        None,
+        D_V,
+        softmax_scale=sm_scale,
+        is_fp8_kvcache=True,
+        indices=indices,
+        attn_sink=attn_sink,
+        extra_k_cache=packed_extra,
+        extra_indices_in_kvcache=extra_indices,
+        topk_length=topk_length,
+        extra_topk_length=extra_topk_length,
+        return_softmax_lse=True,
+        is_prefill=is_prefill,
+    )
+    ref_out, ref_lse = _reference_sparse_decode(
+        q,
+        dequant_kv,
+        indices,
+        sm_scale,
+        topk_length,
+        attn_sink,
+        dequant_extra,
+        extra_indices,
+        extra_topk_length,
+    )
+    torch.testing.assert_close(lse, ref_lse, atol=1e-3, rtol=1e-3)
+    torch.testing.assert_close(out, ref_out, atol=2e-2, rtol=2e-2)
+
+
 # V32_NO_ROPE_RAW through the kvcache matrix above, on GLM-5.3-Flash sized
 # shapes (h_q 16 and 64 per rank, 256-token pages) instead of the full sweep.
 RAW512_KVCACHE_FULL_SCOPE_PARAMS = {
@@ -2864,3 +3001,1696 @@ def test_flash_mla_sparse_decode_fp8_kpool_index_builder():
     assert 0 < int(dropped.sum()) < KPOOL_MAX_GROUPS
     assert ((hist < 0) == dropped[:, None]).all()  # whole slots, never partial
     assert int(topk_length[0]) == T + 1 and row[T] >= 0 and (row[T + 1 :] == -1).all()
+
+def _v4_dispatch_enabled(is_prefill: bool) -> bool:
+    if os.environ.get("DEEPKLOX_SPARSE_PREFILL_V4", "").startswith("0"):
+        return False
+    if not is_prefill and os.environ.get("DEEPKLOX_SPARSE_DECODE_V4", "").startswith(
+        "0"
+    ):
+        return False
+    if os.environ.get("DEEPKLOX_SPARSE_PREFILL_V4_SPLITK", "").startswith("0"):
+        return False
+    fused_env = (
+        "DEEPKLOX_SPARSE_PREFILL_DISABLE_FUSED"
+        if is_prefill
+        else "DEEPKLOX_SPARSE_DECODE_DISABLE_FUSED"
+    )
+    return not os.environ.get(fused_env, "").startswith("1")
+
+
+def _v4_teams_enabled() -> bool:
+    return not os.environ.get("DEEPKLOX_SPARSE_PREFILL_V4_TEAMS", "").startswith("0")
+
+
+V4_EXTENDED_FULL_SCOPE_PARAMS = {
+    "persistent_modes": [
+        (b, s_q, topk, has_sink, has_extra, is_prefill)
+        for is_prefill in (False, True)
+        for has_extra in (False, True)
+        for has_sink in (False, True)
+        for b, s_q, topk in ((8, 5, 2048), (16, 5, 2048), (25, 5, 512))
+    ],
+    "large_common_logit": [
+        (p, s)
+        for p in ("splitk", "intracore32")
+        for s in ("none", "equal_to_lse", "dominant")
+    ],
+    "neg_topk": [32, 64, 512],
+    "extreme_neg": ["splitk", "wholetok", "intracore32"],
+    "slot_limit_vals": [
+        (p, s) for s in (None, math.inf) for p in ("splitk", "wholetok", "intracore32")
+    ],
+    "pow2_pages": [
+        (1, 1, True),
+        (16, 64, True),
+        (32, 32, True),
+        (128, 16, True),
+        (256, 64, True),
+        (16, 32, False),
+        (1, 1, False),
+    ],
+    "multi_head_groups": [
+        (128, 1, 40, True),
+        (128, 1, 80, True),
+        (256, 1, 20, True),
+        (128, 4, 1, False),
+        (192, 1, 16, True),
+    ],
+    "raw512_end": [
+        (64, 1, True),
+        (128, 1, True),
+        (64, 32, True),
+        (64, 1, False),
+        (128, 32, False),
+    ],
+    "extra_mxfp4": [
+        (64, 1, 40, 64, 64, True),
+        (64, 1, 80, 64, 64, True),
+        (64, 1, 64, 16, 32, True),
+        (128, 1, 40, 64, 32, True),
+        (64, 4, 1, 64, 64, False),
+        (128, 4, 1, 32, 16, False),
+    ],
+    "narrow_heads": [
+        (16, 4, 1, 512, 32, False, False, False),
+        (32, 4, 1, 512, 64, False, False, False),
+        (16, 128, 1, 640, 32, False, False, False),
+        (32, 128, 1, 640, 64, False, False, True),
+        (16, 64, 1, 512, 64, True, True, False),
+        (32, 8, 1, 512, 64, True, True, False),
+    ],
+    "fp8_v32": [
+        (16, 4, 1, 512, 64, False, False),
+        (32, 4, 1, 512, 64, False, False),
+        (64, 4, 1, 512, 64, False, False),
+        (128, 4, 1, 512, 64, False, False),
+        (16, 160, 1, 512, 64, False, True),
+        (32, 120, 1, 512, 64, False, False),
+        (64, 96, 1, 512, 64, False, True),
+        (64, 64, 1, 512, 64, True, False),
+        (128, 40, 1, 256, 64, True, False),
+    ],
+    "mxfp4_empty_extra": [
+        (h_q, is_prefill) for h_q in (16, 64) for is_prefill in (False, True)
+    ],
+    "midbatch_h64": ["v41", "raw512", "mxfp4", "bf16_512"],
+}
+V4_EXTENDED_CI_SCOPE_PARAMS = {
+    "persistent_modes": [
+        (8, 5, 2048, False, False, False),
+        (16, 5, 2048, True, True, True),
+        (25, 5, 512, True, False, False),
+        (25, 5, 512, False, True, True),
+    ],
+    "large_common_logit": [
+        ("splitk", "equal_to_lse"),
+        ("intracore32", "dominant"),
+    ],
+    "neg_topk": [32, 512],
+    "extreme_neg": ["splitk", "intracore32"],
+    "slot_limit_vals": [("splitk", None), ("intracore32", math.inf)],
+    "pow2_pages": [(1, 1, True), (16, 64, True), (16, 32, False)],
+    "multi_head_groups": [(128, 1, 40, True), (128, 4, 1, False), (192, 1, 16, True)],
+    "raw512_end": [(64, 1, True), (128, 32, False)],
+    "extra_mxfp4": [
+        (64, 1, 40, 64, 64, True),
+        (64, 1, 64, 16, 32, True),
+        (128, 4, 1, 32, 16, False),
+    ],
+    "narrow_heads": [
+        (16, 4, 1, 512, 32, False, False, False),
+        (32, 128, 1, 640, 64, False, False, True),
+        (16, 64, 1, 512, 64, True, True, False),
+    ],
+    "fp8_v32": [
+        (16, 4, 1, 512, 64, False, False),
+        (32, 120, 1, 512, 64, False, False),
+        (64, 96, 1, 512, 64, False, True),
+        (128, 40, 1, 256, 64, True, False),
+    ],
+    "mxfp4_empty_extra": [(16, False), (64, True)],
+    "midbatch_h64": ["mxfp4", "bf16_512"],
+}
+V4_EXTENDED_ACTIVE_SCOPE_PARAMS = get_scope_params(
+    {"default": V4_EXTENDED_FULL_SCOPE_PARAMS},
+    {"default": V4_EXTENDED_CI_SCOPE_PARAMS},
+)
+
+
+@pytest.mark.skipif(not _is_xe3p(), reason="Xe3P XPU required")
+@pytest.mark.parametrize(
+    "b,s_q,topk,has_sink,has_extra,is_prefill",
+    V4_EXTENDED_ACTIVE_SCOPE_PARAMS["persistent_modes"],
+)
+def test_flash_mla_v41_persistent_modes(b, s_q, topk, has_sink, has_extra, is_prefill):
+    """V4.1 MXFP8 64-head persistent kernel across WholeTok (b=8),
+    IntraCore32 (b=16), and multi-segment (b=25) schedules, with optional
+    extra_kv, attn_sink, partial/zero topk_length, and return_softmax_lse."""
+    from deepklox import flash_mla_with_kvcache
+
+    device = "xpu"
+    torch.manual_seed(4100 + b * 17 + int(has_sink) * 3 + int(has_extra))
+    h_q, block_size = 64, 64
+    num_blocks = 64
+    sm_scale = V41_D_QK**-0.5
+
+    q = torch.randn((b, s_q, h_q, V41_D_QK), device=device, dtype=torch.bfloat16) * 0.5
+    packed_kv, dequant_kv = _pack_sparse_fp8_kv_deepseek_v41(
+        _make_logical_kv((num_blocks, block_size, 1, V41_D_QK), "v41", device)
+    )
+    n_kv = num_blocks * block_size
+    indices = torch.randint(0, n_kv, (b, s_q, topk), device=device, dtype=torch.int32)
+    indices[0, 0, :3] = -1
+    indices[min(1, b - 1), -1, -2:] = n_kv
+
+    topk_length = torch.randint(1, topk + 1, (b,), device=device, dtype=torch.int32)
+    topk_length[0] = 0
+    topk_length[-1] = topk
+
+    packed_extra = dequant_extra = extra_indices = extra_topk_length = None
+    if has_extra:
+        extra_blocks, extra_topk = 16, 128
+        packed_extra, dequant_extra = _pack_sparse_fp8_kv_deepseek_v41(
+            _make_logical_kv((extra_blocks, block_size, 1, V41_D_QK), "v41", device)
+        )
+        n_extra = extra_blocks * block_size
+        extra_indices = torch.randint(
+            0, n_extra, (b, s_q, extra_topk), device=device, dtype=torch.int32
+        )
+        extra_indices[0, 0, :2] = -1
+        extra_topk_length = torch.randint(
+            0, extra_topk + 1, (b,), device=device, dtype=torch.int32
+        )
+        extra_topk_length[0] = 0
+
+    attn_sink = (
+        torch.randn((h_q,), device=device, dtype=torch.float32) * 0.25
+        if has_sink
+        else None
+    )
+
+    if not is_prefill:
+        q = q.reshape(b * s_q, 1, h_q, V41_D_QK)
+        indices = indices.reshape(b * s_q, 1, topk)
+        topk_length = topk_length.repeat_interleave(s_q)
+        if has_extra:
+            extra_indices = extra_indices.reshape(b * s_q, 1, extra_topk)
+            extra_topk_length = extra_topk_length.repeat_interleave(s_q)
+
+    out, lse = flash_mla_with_kvcache(
+        q,
+        packed_kv,
+        None,
+        None,
+        D_V,
+        softmax_scale=sm_scale,
+        is_fp8_kvcache=True,
+        indices=indices,
+        attn_sink=attn_sink,
+        extra_k_cache=packed_extra,
+        extra_indices_in_kvcache=extra_indices,
+        topk_length=topk_length,
+        extra_topk_length=extra_topk_length,
+        return_softmax_lse=True,
+        is_prefill=is_prefill,
+    )
+    out_no_lse, lse_none = flash_mla_with_kvcache(
+        q,
+        packed_kv,
+        None,
+        None,
+        D_V,
+        softmax_scale=sm_scale,
+        is_fp8_kvcache=True,
+        indices=indices,
+        attn_sink=attn_sink,
+        extra_k_cache=packed_extra,
+        extra_indices_in_kvcache=extra_indices,
+        topk_length=topk_length,
+        extra_topk_length=extra_topk_length,
+        return_softmax_lse=False,
+        is_prefill=is_prefill,
+    )
+
+    ref_out, ref_lse = _reference_sparse_decode(
+        q.float(),
+        dequant_kv,
+        indices,
+        sm_scale,
+        topk_length,
+        attn_sink,
+        dequant_extra,
+        extra_indices,
+        extra_topk_length,
+    )
+
+    assert lse_none is None
+    assert not torch.isnan(out).any() and not torch.isnan(lse).any()
+    torch.testing.assert_close(lse, ref_lse, atol=1e-3, rtol=1e-3)
+    torch.testing.assert_close(out, ref_out, atol=2e-2, rtol=2e-2)
+    torch.testing.assert_close(out_no_lse, out, atol=0, rtol=0)
+
+
+@pytest.mark.skipif(not _is_xe3p(), reason="Xe3P XPU required")
+@pytest.mark.skipif(
+    not hasattr(torch.xpu, "XPUGraph"), reason="torch.xpu graph capture unavailable"
+)
+@pytest.mark.parametrize("num_rows", [40, 80])
+@torch.inference_mode()
+def test_flash_mla_v41_decode_graph_replay(num_rows):
+    """V4.1 MXFP8 64-head persistent decode under XPUGraph capture/replay
+    matches eager bit-exactly after in-place q, indices, and topk_length updates."""
+    from deepklox import flash_mla_with_kvcache
+
+    device = "xpu"
+    torch.manual_seed(4200 + num_rows)
+    h_q, block_size, num_blocks, topk = 64, 64, 64, 1024
+    sm_scale = V41_D_QK**-0.5
+
+    q = (
+        torch.randn((num_rows, 1, h_q, V41_D_QK), device=device, dtype=torch.bfloat16)
+        * 0.5
+    )
+    packed_kv, _ = _pack_sparse_fp8_kv_deepseek_v41(
+        _make_logical_kv((num_blocks, block_size, 1, V41_D_QK), "v41", device)
+    )
+    indices = torch.randint(
+        0,
+        num_blocks * block_size,
+        (num_rows, 1, topk),
+        device=device,
+        dtype=torch.int32,
+    )
+    topk_length = torch.randint(
+        topk // 2, topk + 1, (num_rows,), device=device, dtype=torch.int32
+    )
+    attn_sink = torch.randn((h_q,), device=device, dtype=torch.float32) * 0.25
+    out = torch.empty((num_rows, 1, h_q, D_V), device=device, dtype=torch.bfloat16)
+
+    def run():
+        flash_mla_with_kvcache(
+            q,
+            packed_kv,
+            None,
+            None,
+            D_V,
+            out=out,
+            softmax_scale=sm_scale,
+            is_fp8_kvcache=True,
+            indices=indices,
+            attn_sink=attn_sink,
+            topk_length=topk_length,
+            return_softmax_lse=False,
+            is_prefill=False,
+        )
+        return out
+
+    side = torch.xpu.Stream()
+    side.wait_stream(torch.xpu.current_stream())
+    with torch.xpu.stream(side):
+        run()
+    torch.xpu.current_stream().wait_stream(side)
+
+    graph = torch.xpu.XPUGraph()
+    with torch.xpu.graph(graph):
+        run()
+
+    q.copy_(torch.randn_like(q) * 0.5)
+    indices.copy_(indices.roll(1, dims=0))
+    topk_length.copy_(topk_length.roll(1, dims=0))
+
+    graph.replay()
+    graph_out = out.clone()
+    eager_out = run().clone()
+    torch.testing.assert_close(graph_out, eager_out, atol=0, rtol=0)
+
+
+@pytest.mark.skipif(not _is_xe3p(), reason="Xe3P XPU required")
+@torch.inference_mode()
+def test_flash_mla_v41_unaligned_q_and_out():
+    """Contiguous q / out slices with storage_offset=2 (4-byte aligned, not
+    64-byte aligned) fall back cleanly and produce accurate results."""
+    from deepklox import flash_mla_with_kvcache
+
+    device = "xpu"
+    torch.manual_seed(4310)
+    b, h_q, block_size, num_blocks, topk = 2, 64, 64, 8, 64
+    sm_scale = V41_D_QK**-0.5
+
+    q_buf = (
+        torch.randn(b * h_q * V41_D_QK + 2, device=device, dtype=torch.bfloat16) * 0.5
+    )
+    q_dec = q_buf[2:].view(b, 1, h_q, V41_D_QK)
+    out_buf = torch.empty(b * h_q * D_V + 2, device=device, dtype=torch.bfloat16)
+    out_dec = out_buf[2:].view(b, 1, h_q, D_V)
+    assert q_dec.is_contiguous() and q_dec.data_ptr() % 64 != 0
+    assert out_dec.is_contiguous() and out_dec.data_ptr() % 64 != 0
+
+    packed_kv, dequant_kv = _pack_sparse_fp8_kv_deepseek_v41(
+        _make_logical_kv((num_blocks, block_size, 1, V41_D_QK), "v41", device)
+    )
+    indices = torch.randint(
+        0, num_blocks * block_size, (b, 1, topk), device=device, dtype=torch.int32
+    )
+
+    out_got, lse_got = flash_mla_with_kvcache(
+        q_dec,
+        packed_kv,
+        None,
+        None,
+        D_V,
+        out=out_dec,
+        softmax_scale=sm_scale,
+        is_fp8_kvcache=True,
+        indices=indices,
+        return_softmax_lse=True,
+        is_prefill=False,
+    )
+    ref_out, ref_lse = _reference_sparse_decode(
+        q_dec.float(), dequant_kv, indices, sm_scale, None, None
+    )
+    assert out_got.data_ptr() == out_dec.data_ptr()
+    torch.testing.assert_close(lse_got, ref_lse, atol=1e-3, rtol=1e-3)
+    torch.testing.assert_close(out_got, ref_out, atol=2e-2, rtol=2e-2)
+
+    out_pre_buf = torch.empty(b * h_q * D_V + 2, device=device, dtype=torch.bfloat16)
+    out_pre = out_pre_buf[2:].view(b, 1, h_q, D_V)
+    out_p, lse_p = flash_mla_with_kvcache(
+        q_dec,
+        packed_kv,
+        None,
+        None,
+        D_V,
+        out=out_pre,
+        softmax_scale=sm_scale,
+        is_fp8_kvcache=True,
+        indices=indices,
+        return_softmax_lse=True,
+        is_prefill=True,
+    )
+    assert out_p.data_ptr() == out_pre.data_ptr()
+    torch.testing.assert_close(lse_p, ref_lse, atol=1e-3, rtol=1e-3)
+    torch.testing.assert_close(out_p, ref_out, atol=2e-2, rtol=2e-2)
+
+
+@pytest.mark.skipif(not _is_xe3p(), reason="Xe3P XPU required")
+@pytest.mark.parametrize("is_prefill", [False, True])
+@torch.inference_mode()
+def test_flash_mla_v41_tiny_sm_scale_fallback(is_prefill):
+    """Tiny positive sm_scale (e.g. 1.3e-38, where 8 / (sm_scale * log2(e))
+    overflows FP32) bypasses FlashMLAV4 cleanly and matches uniform attention."""
+    from deepklox import flash_mla_with_kvcache
+
+    device = "xpu"
+    b, h_q, block_size, num_blocks, topk = 2, 64, 64, 2, 64
+    sm_scale = 1.3e-38
+    q = torch.zeros((b, 1, h_q, V41_D_QK), device=device, dtype=torch.bfloat16)
+    logical_kv = torch.ones(
+        (num_blocks, block_size, 1, V41_D_QK), device=device, dtype=torch.bfloat16
+    )
+    packed_kv, dequant_kv = _pack_sparse_fp8_kv_deepseek_v41(logical_kv)
+    indices = (
+        torch.arange(topk, device=device, dtype=torch.int32)
+        .view(1, 1, topk)
+        .expand(b, 1, topk)
+        .contiguous()
+    )
+    out, lse = flash_mla_with_kvcache(
+        q,
+        packed_kv,
+        None,
+        None,
+        D_V,
+        softmax_scale=sm_scale,
+        is_fp8_kvcache=True,
+        indices=indices,
+        return_softmax_lse=True,
+        is_prefill=is_prefill,
+    )
+    ref_out, ref_lse = _reference_sparse_decode(
+        q.float(), dequant_kv, indices, sm_scale, None, None
+    )
+    torch.testing.assert_close(lse, ref_lse, atol=1e-3, rtol=1e-3)
+    torch.testing.assert_close(out, ref_out, atol=1e-2, rtol=1e-2)
+
+
+@pytest.mark.skipif(not _is_xe3p(), reason="Xe3P XPU required")
+@pytest.mark.parametrize("path_mode", ["intracore32"])
+@torch.inference_mode()
+def test_flash_mla_v41_fp32_partial_cancellation(path_mode):
+    """IntraCore32 cross-half SLM merges stay in FP32 (num_rows=2*cores+1,
+    topk=256 -> 8 tiles) so cancelling half sums (+128 vs -127.875) preserve
+    the exact FP32 residual (+8 / topk). Split-K matches main's BF16 partial-O
+    buffer."""
+    import re
+    from deepklox import flash_mla_with_kvcache
+
+    device = "xpu"
+    cores = torch.xpu.get_device_properties(device).gpu_subslice_count
+    # 2 * cores + 1 tokens with 8 tiles (topk=256) satisfies
+    # cost_i32 (30) < cost_whole (32) on any XeCore count.
+    num_rows, topk = 2 * cores + 1, 256
+    h_q, block_size, num_blocks = 64, 64, 1
+    # Exact power-of-2 / E4M3-representable rows so KV dequantization is exact.
+    logical_kv = torch.zeros(
+        (num_blocks, block_size, 1, V41_D_QK), device=device, dtype=torch.bfloat16
+    )
+    logical_kv[0, 0, 0, :] = 128.0
+    logical_kv[0, 1, 0, :] = -128.0
+    logical_kv[0, 2, 0, :] = -120.0
+    packed_kv, dequant_kv = _pack_sparse_fp8_kv_deepseek_v41(logical_kv)
+
+    q = torch.zeros((num_rows, 1, h_q, V41_D_QK), device=device, dtype=torch.bfloat16)
+    sm_scale = V41_D_QK**-0.5
+    # First topk/2 keys = +128.0; next (topk/2 - 1) keys = -128.0; last key = -120.0.
+    # Exact mean = +8 / topk (+0.03125 for topk=256).
+    # BF16 rounding in the K1 SLM merge collapses this to 0.0.
+    half = topk // 2
+    row_idx = torch.tensor(
+        [0] * half + [1] * (half - 1) + [2], device=device, dtype=torch.int32
+    )
+    indices = row_idx.view(1, 1, topk).expand(num_rows, 1, topk).contiguous()
+
+    with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.XPU]) as p:
+        out, lse = flash_mla_with_kvcache(
+            q,
+            packed_kv,
+            None,
+            None,
+            D_V,
+            softmax_scale=sm_scale,
+            is_fp8_kvcache=True,
+            indices=indices,
+            return_softmax_lse=True,
+            is_prefill=False,
+        )
+        torch.xpu.synchronize()
+    if _v4_dispatch_enabled(is_prefill=False):
+        kernel_names = [e.key for e in p.key_averages()]
+        if _v4_teams_enabled():
+            i32_re = re.compile(
+                r"FlashMla(?:Bf16DSplitKernel<[^,]+,\s*true\b|Bf16HSplitKernel<[^,]+,\s*true\b)"
+            )
+            assert any(i32_re.search(n) for n in kernel_names), (
+                f"Expected IntraCore32/Teams=true persistent kernel to run, got: {kernel_names}"
+            )
+        else:
+            assert any(
+                "FlashMlaBf16DSplitKernel" in n or "FlashMlaBf16HSplitKernel" in n
+                for n in kernel_names
+            ), kernel_names
+
+    ref_out, ref_lse = _reference_sparse_decode(
+        q.float(), dequant_kv, indices, sm_scale, None, None
+    )
+    torch.testing.assert_close(lse, ref_lse, atol=1e-3, rtol=1e-3)
+    torch.testing.assert_close(out, ref_out, atol=1e-3, rtol=1e-3)
+
+
+@pytest.mark.skipif(not _is_xe3p(), reason="Xe3P XPU required")
+@pytest.mark.parametrize(
+    "path_mode,sink_mode", V4_EXTENDED_ACTIVE_SCOPE_PARAMS["large_common_logit"]
+)
+@torch.inference_mode()
+def test_flash_mla_v41_large_common_logit_normalization(path_mode, sink_mode):
+    """At large common logits (>1e8, where lse + ln(2) == lse in FP32), passing
+    (m_log2, sum) separately through Split-K and IntraCore32 preserves exact
+    closed-form attention output (1.0, topk/(topk+1), or 0.0) independent of
+    partitioning."""
+    import re
+    from deepklox import flash_mla_with_kvcache
+
+    device = "xpu"
+    cores = torch.xpu.get_device_properties(device).gpu_subslice_count
+    if path_mode == "splitk":
+        num_rows, topk = 1, 2048
+    else:
+        num_rows, topk = 2 * cores + 1, 256
+    h_q, block_size, num_blocks = 64, 64, 1
+    logical_kv = torch.ones(
+        (num_blocks, block_size, 1, V41_D_QK), device=device, dtype=torch.bfloat16
+    )
+    packed_kv, _ = _pack_sparse_fp8_kv_deepseek_v41(logical_kv)
+
+    # q = 1024, k = v = 1 -> q.k = 524,288; sm_scale = 256 -> logit = 2^27 = 134,217,728.
+    q = torch.full(
+        (num_rows, 1, h_q, V41_D_QK), 1024.0, device=device, dtype=torch.bfloat16
+    )
+    sm_scale = 256.0
+    common_logit = float(V41_D_QK * 1024.0 * sm_scale)
+    indices = torch.zeros((num_rows, 1, topk), device=device, dtype=torch.int32)
+
+    if sink_mode == "none":
+        attn_sink = None
+        expected_val = 1.0
+    elif sink_mode == "equal_to_lse":
+        # Keep only 2 valid keys (one in each half) so expected output is 2/3
+        # instead of ~1.0, ensuring an ignored sink clearly fails tolerance.
+        indices.fill_(-1)
+        indices[:, :, 0] = 0
+        indices[:, :, topk // 2] = 0
+        attn_sink = torch.full((h_q,), common_logit, device=device, dtype=torch.float32)
+        expected_val = 2.0 / 3.0
+    else:
+        attn_sink = torch.full(
+            (h_q,), common_logit + 64.0, device=device, dtype=torch.float32
+        )
+        expected_val = 0.0
+
+    with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.XPU]) as p:
+        out, lse = flash_mla_with_kvcache(
+            q,
+            packed_kv,
+            None,
+            None,
+            D_V,
+            softmax_scale=sm_scale,
+            is_fp8_kvcache=True,
+            indices=indices,
+            attn_sink=attn_sink,
+            return_softmax_lse=True,
+            is_prefill=False,
+        )
+        torch.xpu.synchronize()
+    if _v4_dispatch_enabled(is_prefill=False):
+        kernel_names = [e.key for e in p.key_averages()]
+        if path_mode == "splitk":
+            assert any("FlashMlaSplitK1Kernel" in n for n in kernel_names)
+            assert any("FlashMlaSplitK2Kernel" in n for n in kernel_names)
+        elif _v4_teams_enabled():
+            i32_re = re.compile(
+                r"FlashMla(?:Bf16DSplitKernel<[^,]+,\s*true\b|Bf16HSplitKernel<[^,]+,\s*true\b)"
+            )
+            assert any(i32_re.search(n) for n in kernel_names)
+        else:
+            assert any(
+                "FlashMlaBf16DSplitKernel" in n or "FlashMlaBf16HSplitKernel" in n
+                for n in kernel_names
+            ), kernel_names
+
+    assert torch.isfinite(out).all() and torch.isfinite(lse).all()
+    expected = torch.full_like(out, expected_val)
+    torch.testing.assert_close(out, expected, atol=1e-2, rtol=1e-2)
+
+
+@pytest.mark.skipif(not _is_xe3p(), reason="Xe3P XPU required")
+@pytest.mark.parametrize("topk", V4_EXTENDED_ACTIVE_SCOPE_PARAMS["neg_topk"])
+@torch.inference_mode()
+def test_flash_mla_v41_negative_topk_length_and_short_topk(topk):
+    """Negative topk_length must clamp to 0, and short topk (<= 64, 1-2 tiles)
+    must run race-free."""
+    from deepklox import flash_mla_with_kvcache
+
+    device = "xpu"
+    torch.manual_seed(4201 + topk)
+    b, h_q, block_size, num_blocks = 16, 64, 64, 16
+    q = torch.randn((b, 1, h_q, V41_D_QK), device=device, dtype=torch.bfloat16)
+    packed_kv, dequant_kv = _pack_sparse_fp8_kv_deepseek_v41(
+        _make_logical_kv((num_blocks, block_size, 1, V41_D_QK), "v41", device)
+    )
+    indices = torch.randint(
+        0, num_blocks * block_size, (b, 1, topk), device=device, dtype=torch.int32
+    )
+    topk_length = torch.full((b,), topk // 2, device=device, dtype=torch.int32)
+    topk_length[0] = -1
+    topk_length[1] = -999
+    topk_length[2] = 0
+    sm_scale = V41_D_QK**-0.5
+
+    out, lse = flash_mla_with_kvcache(
+        q,
+        packed_kv,
+        None,
+        None,
+        D_V,
+        softmax_scale=sm_scale,
+        is_fp8_kvcache=True,
+        indices=indices,
+        topk_length=topk_length,
+        return_softmax_lse=True,
+        is_prefill=False,
+    )
+    ref_out, ref_lse = _reference_sparse_decode(
+        q.float(), dequant_kv, indices, sm_scale, topk_length.clamp(min=0), None
+    )
+    torch.testing.assert_close(lse, ref_lse, atol=1e-3, rtol=1e-3)
+    torch.testing.assert_close(out, ref_out, atol=2e-2, rtol=2e-2)
+
+
+@pytest.mark.skipif(not _is_xe3p(), reason="Xe3P XPU required")
+@pytest.mark.parametrize("path_mode", V4_EXTENDED_ACTIVE_SCOPE_PARAMS["extreme_neg"])
+@torch.inference_mode()
+def test_flash_mla_v41_extreme_negative_scores_and_all_masked(path_mode):
+    """Finite QK scores below -1e30 (Q=-2**96, K=V=1, default scale) must
+    initialize softmax maxima from the first valid tile (out=1, finite lse)
+    while preserving all-masked rows (out=0, lse=+inf)."""
+    import math
+    from deepklox import flash_mla_with_kvcache
+
+    device = "xpu"
+    cores = torch.xpu.get_device_properties(device).gpu_subslice_count
+    if path_mode == "splitk":
+        num_rows, topk = 3, 512
+    elif path_mode == "wholetok":
+        num_rows, topk = 4 * cores, 256
+    else:
+        num_rows, topk = 2 * cores + 1, 256
+    h_q, block_size, num_blocks = 64, 64, 1
+    logical_kv = torch.ones(
+        (num_blocks, block_size, 1, V41_D_QK), device=device, dtype=torch.bfloat16
+    )
+    packed_kv, _ = _pack_sparse_fp8_kv_deepseek_v41(logical_kv)
+
+    q_val = -float(2**96)
+    q = torch.full(
+        (num_rows, 1, h_q, V41_D_QK), q_val, device=device, dtype=torch.bfloat16
+    )
+    sm_scale = V41_D_QK**-0.5
+    indices = torch.zeros((num_rows, 1, topk), device=device, dtype=torch.int32)
+    # Row 0: all valid; Row 1: first 64 keys masked (-1), rest valid; Row 2: all masked.
+    indices[1, 0, :64] = -1
+    topk_length = torch.full((num_rows,), topk, device=device, dtype=torch.int32)
+    topk_length[2] = 0
+
+    with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.XPU]) as p:
+        out, lse = flash_mla_with_kvcache(
+            q,
+            packed_kv,
+            None,
+            None,
+            D_V,
+            softmax_scale=sm_scale,
+            is_fp8_kvcache=True,
+            indices=indices,
+            topk_length=topk_length,
+            return_softmax_lse=True,
+            is_prefill=False,
+        )
+        torch.xpu.synchronize()
+    if _v4_dispatch_enabled(is_prefill=False):
+        kernel_names = [e.key for e in p.key_averages()]
+        if path_mode == "splitk":
+            assert any("FlashMlaSplitK1Kernel" in n for n in kernel_names)
+            assert any("FlashMlaSplitK2Kernel" in n for n in kernel_names)
+        else:
+            assert any(
+                "FlashMlaBf16DSplitKernel" in n or "FlashMlaBf16HSplitKernel" in n
+                for n in kernel_names
+            )
+
+    expected_lse = float(V41_D_QK) * q_val * sm_scale + math.log(topk)
+    torch.testing.assert_close(out[0], torch.ones_like(out[0]), atol=1e-2, rtol=1e-2)
+    torch.testing.assert_close(out[1], torch.ones_like(out[1]), atol=1e-2, rtol=1e-2)
+    torch.testing.assert_close(
+        lse[0], torch.full_like(lse[0], expected_lse), atol=0.0, rtol=1e-4
+    )
+    torch.testing.assert_close(
+        lse[1], torch.full_like(lse[1], expected_lse), atol=0.0, rtol=1e-4
+    )
+    torch.testing.assert_close(out[2], torch.zeros_like(out[2]), atol=0.0, rtol=0.0)
+    assert torch.isposinf(lse[2]).all()
+
+
+@pytest.mark.parametrize(
+    "path_mode,sink", V4_EXTENDED_ACTIVE_SCOPE_PARAMS["slot_limit_vals"]
+)
+@torch.inference_mode()
+def test_flash_mla_v41_large_values_at_key_slot_limit(path_mode, sink):
+    """Values of 2^110 on all of the 2^17 key slots persistent MLA takes, with
+    weights near 1 (the first 32 keys at logit 0, the others 7.9 log2 units
+    above, under the softmax headroom of 8): the FP32 sums of P V stay finite
+    and the output is 2^110, or 0 under an infinite attention sink. On 32 Xe
+    cores the three row counts run Split-K, WholeTok and IntraCore32."""
+    import re
+    from deepklox import flash_mla_with_kvcache
+
+    if not _is_xe3p():
+        pytest.skip("V4.1 sparse attention needs an Xe3P device")
+    if not _v4_dispatch_enabled(is_prefill=False):
+        pytest.skip("V4 sparse decode switched off by env var")
+    device = "xpu"
+    cores = torch.xpu.get_device_properties(device).gpu_subslice_count
+    num_rows = {"splitk": 3, "wholetok": 4 * cores, "intracore32": 2 * cores + 1}[
+        path_mode
+    ]
+    h_q, keys = 64, 2**17
+    kv = torch.zeros((1, 64, 1, V41_D_QK), device=device, dtype=torch.bfloat16)
+    kv[..., 0] = 2.0**110
+    kv[0, 1, 0, 32] = 1.0
+    packed_kv, _ = _pack_sparse_fp8_kv_deepseek_v41(kv)
+    q = torch.zeros((num_rows, 1, h_q, V41_D_QK), device=device, dtype=torch.bfloat16)
+    q[..., 32] = 7.9 * math.log(2.0)
+    logit = float(q[0, 0, 0, 32])
+    indices = torch.ones((num_rows, 1, keys), device=device, dtype=torch.int32)
+    indices[..., :32] = 0
+    attn_sink = None
+    if sink is not None:
+        attn_sink = torch.full((h_q,), sink, device=device, dtype=torch.float32)
+    with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.XPU]) as p:
+        out, lse = flash_mla_with_kvcache(
+            q,
+            packed_kv,
+            None,
+            None,
+            D_V,
+            softmax_scale=1.0,
+            is_fp8_kvcache=True,
+            indices=indices,
+            attn_sink=attn_sink,
+            return_softmax_lse=True,
+            is_prefill=False,
+        )
+        torch.xpu.synchronize()
+    if _v4_dispatch_enabled(is_prefill=False):
+        kernel_names = [e.key for e in p.key_averages()]
+        assert any(
+            "FlashMlaBf16DSplitKernel" in n
+            or "FlashMlaBf16HSplitKernel" in n
+            or "FlashMlaSplitK1Kernel" in n
+            for n in kernel_names
+        ), kernel_names
+        if cores == 32:
+            i32_re = re.compile(
+                r"FlashMla(?:Bf16DSplitKernel<[^,]+,\s*true\b|Bf16HSplitKernel<[^,]+,\s*true\b)"
+            )
+            ran = "wholetok"
+            if any("FlashMlaSplitK1Kernel" in n for n in kernel_names):
+                ran = "splitk"
+            elif any(i32_re.search(n) for n in kernel_names):
+                ran = "intracore32"
+            expected_mode = (
+                "wholetok"
+                if path_mode == "intracore32" and not _v4_teams_enabled()
+                else path_mode
+            )
+            assert ran == expected_mode, kernel_names
+
+    late = math.log(keys - 32) + logit
+    expected_lse = late + math.log1p(math.exp(math.log(32) - late))
+    torch.testing.assert_close(
+        lse, torch.full_like(lse, expected_lse), atol=1e-3, rtol=1e-3
+    )
+    if sink is None:
+        expected_out = torch.zeros_like(out, dtype=torch.float32)
+        expected_out[..., 0] = 2.0**110
+        expected_out[..., 32] = math.exp(late - expected_lse)
+        torch.testing.assert_close(out.float(), expected_out, atol=0, rtol=2e-2)
+    else:
+        assert torch.count_nonzero(out) == 0
+
+
+@pytest.mark.parametrize("is_prefill", [False, True])
+@torch.inference_mode()
+def test_flash_mla_v41_key_slot_limit(is_prefill):
+    """More than 2^17 key slots a token are left to the fallback kernels: no
+    persistent / Split-K kernel runs, and uniform attention over 2^17 + 64 keys
+    is right."""
+    from deepklox import flash_mla_with_kvcache
+
+    if not _is_xe3p():
+        pytest.skip("V4.1 sparse attention needs an Xe3P device")
+    device = "xpu"
+    h_q, block_size, keys = 64, 64, 2**17 + 64
+    shape = (1, 33, h_q, V41_D_QK) if is_prefill else (3, 1, h_q, V41_D_QK)
+    q = torch.zeros(shape, device=device, dtype=torch.bfloat16)
+    packed_kv, _ = _pack_sparse_fp8_kv_deepseek_v41(
+        torch.ones((1, block_size, 1, V41_D_QK), device=device, dtype=torch.bfloat16)
+    )
+    indices = (
+        (torch.arange(keys, device=device, dtype=torch.int32) % block_size)
+        .expand(shape[0], shape[1], keys)
+        .contiguous()
+    )
+    with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.XPU]) as p:
+        out, lse = flash_mla_with_kvcache(
+            q,
+            packed_kv,
+            None,
+            None,
+            D_V,
+            softmax_scale=V41_D_QK**-0.5,
+            is_fp8_kvcache=True,
+            indices=indices,
+            return_softmax_lse=True,
+            is_prefill=is_prefill,
+        )
+        torch.xpu.synchronize()
+    kernel_names = [e.key for e in p.key_averages()]
+    assert not any(
+        "FlashMlaBf16DSplitKernel" in n
+        or "FlashMlaBf16HSplitKernel" in n
+        or "FlashMlaSplitK" in n
+        for n in kernel_names
+    ), kernel_names
+    torch.testing.assert_close(
+        lse, torch.full_like(lse, math.log(keys)), atol=1e-3, rtol=1e-3
+    )
+    torch.testing.assert_close(
+        out.float(), torch.ones_like(out, dtype=torch.float32), atol=1e-2, rtol=1e-2
+    )
+
+
+@pytest.mark.parametrize(
+    "block_size,extra_block_size,is_prefill",
+    V4_EXTENDED_ACTIVE_SCOPE_PARAMS["pow2_pages"],
+)
+def test_flash_mla_v4_pow2_page_size_and_padded_strides(
+    block_size, extra_block_size, is_prefill
+):
+    """Power-of-2 page sizes (including flat page_size=1), mismatched main vs
+    extra page sizes, and padded outer block strides (stride(0) > page_size *
+    row_bytes) across prefill and decode."""
+    from deepklox import flash_mla_with_kvcache
+
+    if not _is_xe3p():
+        pytest.skip("V4.1 sparse MLA needs an Xe3P device")
+    device = "xpu"
+    torch.manual_seed(3101 + block_size * 7 + extra_block_size)
+    b = 1 if is_prefill else 4
+    s_q = 40 if is_prefill else 1
+    h_q, topk, extra_topk = 64, 96, 64
+    s_kv = 256
+    sm_scale = V41_D_QK**-0.5
+
+    q = torch.randn((b, s_q, h_q, V41_D_QK), device=device, dtype=torch.bfloat16) * 0.4
+    packed_kv, dequant_kv = _pack_sparse_fp8_kv_deepseek_v41(
+        _make_logical_kv((s_kv // block_size, block_size, 1, V41_D_QK), "v41", device)
+    )
+    packed_extra, dequant_extra = _pack_sparse_fp8_kv_deepseek_v41(
+        _make_logical_kv(
+            (s_kv // extra_block_size, extra_block_size, 1, V41_D_QK), "v41", device
+        )
+    )
+    nb = packed_kv.shape[0]
+    padded_storage = torch.zeros(
+        (nb, block_size + 1, 1, V41_HEAD_BYTES), device=device, dtype=packed_kv.dtype
+    )
+    padded_storage[:, :block_size] = packed_kv
+    kv_padded = padded_storage[:, :block_size]
+    assert kv_padded.stride(0) > block_size * V41_HEAD_BYTES
+
+    indices = torch.randint(0, s_kv, (b, s_q, topk), device=device, dtype=torch.int32)
+    extra_indices = torch.randint(
+        0, s_kv, (b, s_q, extra_topk), device=device, dtype=torch.int32
+    )
+    attn_sink = torch.randn((h_q,), device=device, dtype=torch.float32) * 0.25
+
+    out, lse = flash_mla_with_kvcache(
+        q,
+        kv_padded,
+        None,
+        None,
+        D_V,
+        softmax_scale=sm_scale,
+        is_fp8_kvcache=True,
+        indices=indices,
+        attn_sink=attn_sink,
+        extra_k_cache=packed_extra,
+        extra_indices_in_kvcache=extra_indices,
+        return_softmax_lse=True,
+        is_prefill=is_prefill,
+    )
+    ref_out, ref_lse = _reference_sparse_decode(
+        q,
+        dequant_kv,
+        indices,
+        sm_scale,
+        None,
+        attn_sink,
+        dequant_extra,
+        extra_indices,
+        None,
+    )
+    torch.testing.assert_close(lse, ref_lse, atol=1e-3, rtol=1e-3)
+    torch.testing.assert_close(out, ref_out, atol=2e-2, rtol=2e-2)
+
+
+@pytest.mark.parametrize(
+    "h_q,b,s_q,is_prefill",
+    V4_EXTENDED_ACTIVE_SCOPE_PARAMS["multi_head_groups"],
+)
+def test_flash_mla_v4_multi_head_groups_with_sink(h_q, b, s_q, is_prefill):
+    """Multi-head-group h_q = 64 * 2^k (including IntraCore32 and SplitK) with
+    distinct per-head attn_sink, plus clean fallback for non-pow2 h_q=192."""
+    from deepklox import flash_mla_with_kvcache
+
+    if not _is_xe3p():
+        pytest.skip("V4.1 sparse MLA needs an Xe3P device")
+    device = "xpu"
+    torch.manual_seed(3201 + h_q + s_q)
+    num_blocks, block_size, topk, extra_topk = 4, 64, 96, 64
+    s_kv = num_blocks * block_size
+    sm_scale = V41_D_QK**-0.5
+
+    q = torch.randn((b, s_q, h_q, V41_D_QK), device=device, dtype=torch.bfloat16) * 0.4
+    packed_kv, dequant_kv = _pack_sparse_fp8_kv_deepseek_v41(
+        _make_logical_kv((num_blocks, block_size, 1, V41_D_QK), "v41", device)
+    )
+    packed_extra, dequant_extra = _pack_sparse_fp8_kv_deepseek_v41(
+        _make_logical_kv((num_blocks, block_size, 1, V41_D_QK), "v41", device)
+    )
+    indices = torch.randint(0, s_kv, (b, s_q, topk), device=device, dtype=torch.int32)
+    extra_indices = torch.randint(
+        0, s_kv, (b, s_q, extra_topk), device=device, dtype=torch.int32
+    )
+    attn_sink = torch.linspace(-2.0, 2.5, h_q, device=device, dtype=torch.float32)
+
+    out, lse = flash_mla_with_kvcache(
+        q,
+        packed_kv,
+        None,
+        None,
+        D_V,
+        softmax_scale=sm_scale,
+        is_fp8_kvcache=True,
+        indices=indices,
+        attn_sink=attn_sink,
+        extra_k_cache=packed_extra,
+        extra_indices_in_kvcache=extra_indices,
+        return_softmax_lse=True,
+        is_prefill=is_prefill,
+    )
+    ref_out, ref_lse = _reference_sparse_decode(
+        q,
+        dequant_kv,
+        indices,
+        sm_scale,
+        None,
+        attn_sink,
+        dequant_extra,
+        extra_indices,
+        None,
+    )
+    torch.testing.assert_close(lse, ref_lse, atol=1e-3, rtol=1e-3)
+    torch.testing.assert_close(out, ref_out, atol=2e-2, rtol=2e-2)
+
+
+@pytest.mark.parametrize(
+    "h_q,block_size,is_prefill",
+    V4_EXTENDED_ACTIVE_SCOPE_PARAMS["raw512_end"],
+)
+def test_flash_mla_v4_raw512_exact_end_boundary(h_q, block_size, is_prefill):
+    """V32_NO_ROPE_RAW (512 B/row, no scales) accessing the final slot s_kv - 1
+    of an exact-sized allocation must skip scale loads (no OOB read) and match
+    the independent FP32 reference across prefill and decode."""
+    from deepklox import flash_mla_with_kvcache
+
+    if not _is_xe3p():
+        pytest.skip("V32_NO_ROPE_RAW sparse MLA needs an Xe3P device")
+    device = "xpu"
+    torch.manual_seed(3301 + h_q + block_size)
+    b = 1 if is_prefill else 4
+    s_q = 40 if is_prefill else 1
+    s_kv, topk = 256, 96
+    sm_scale = RAW_D_QK**-0.5
+
+    q = torch.randn((b, s_q, h_q, RAW_D_QK), device=device, dtype=torch.bfloat16) * 0.4
+    packed_kv, dequant_kv = _pack_sparse_fp8_kv_v32_no_rope_raw(
+        _make_logical_kv(
+            (s_kv // block_size, block_size, 1, RAW_D_QK), "v32_no_rope_raw", device
+        )
+    )
+    indices = torch.randint(0, s_kv, (b, s_q, topk), device=device, dtype=torch.int32)
+    indices[..., 0] = s_kv - 1
+    attn_sink = torch.linspace(-1.5, 1.5, h_q, device=device, dtype=torch.float32)
+
+    out, lse = flash_mla_with_kvcache(
+        q,
+        packed_kv,
+        None,
+        None,
+        D_V,
+        softmax_scale=sm_scale,
+        is_fp8_kvcache=True,
+        indices=indices,
+        attn_sink=attn_sink,
+        return_softmax_lse=True,
+        is_prefill=is_prefill,
+    )
+    ref_out, ref_lse = _reference_sparse_decode(
+        q, dequant_kv, indices, sm_scale, None, attn_sink, None, None, None
+    )
+    torch.testing.assert_close(lse, ref_lse, atol=1e-3, rtol=1e-3)
+    torch.testing.assert_close(out, ref_out, atol=2e-2, rtol=2e-2)
+
+
+@pytest.mark.parametrize("is_prefill", [False, True])
+def test_flash_mla_v4_oversized_page_size_falls_back(is_prefill):
+    """A power-of-2 page_block_size above the V4 upper limit (2^16 = 65,536)
+    must bypass the V4 persistent/Split-K kernels and match the independent
+    reference via the fallback path."""
+    from deepklox import flash_mla_with_kvcache
+
+    if not _is_xe3p():
+        pytest.skip("V4.1 sparse MLA needs an Xe3P device")
+    device = "xpu"
+    torch.manual_seed(3401)
+    block_size = 1 << 17  # 131,072 > 2^16 upper limit (~66 MiB cache)
+    b, s_q, h_q, topk = (1, 16, 64, 32) if is_prefill else (2, 1, 64, 32)
+    sm_scale = V41_D_QK**-0.5
+
+    q = torch.randn((b, s_q, h_q, V41_D_QK), device=device, dtype=torch.bfloat16) * 0.4
+    packed_kv = torch.zeros(
+        (1, block_size, 1, V41_HEAD_BYTES), device=device, dtype=torch.uint8
+    )
+    packed_kv[..., V41_D_QK:] = 0x7F  # unit UE8M0 scale = 1.0
+    active_slots = torch.tensor(
+        [0, 17, 65535, 65536, block_size - 2, block_size - 1],
+        device=device,
+        dtype=torch.int32,
+    )
+    active_vals = (
+        torch.randn((len(active_slots), V41_D_QK), device=device, dtype=torch.float32)
+        .clamp(-2.0, 2.0)
+        .to(torch.float8_e4m3fn)
+    )
+    packed_kv[0, active_slots, 0, :V41_D_QK] = active_vals.view(torch.uint8)
+    slot_pick = torch.randint(0, len(active_slots), (b, s_q, topk), device=device)
+    indices = active_slots[slot_pick].to(torch.int32)
+
+    with torch.profiler.profile(
+        activities=[torch.profiler.ProfilerActivity.XPU]
+    ) as prof:
+        out, lse = flash_mla_with_kvcache(
+            q,
+            packed_kv,
+            None,
+            None,
+            D_V,
+            softmax_scale=sm_scale,
+            is_fp8_kvcache=True,
+            indices=indices,
+            return_softmax_lse=True,
+            is_prefill=is_prefill,
+        )
+        torch.xpu.synchronize()
+    kernel_names = [e.key for e in prof.key_averages()]
+    assert not any(
+        "FlashMlaBf16DSplitKernel" in n
+        or "FlashMlaBf16HSplitKernel" in n
+        or "FlashMlaSplitK" in n
+        for n in kernel_names
+    ), kernel_names
+
+    kv_active_f32 = active_vals.float()
+    k_sel = kv_active_f32[slot_pick]
+    scores = torch.einsum("bshd,bskd->bshk", q.float(), k_sel) * sm_scale
+    ref_lse = torch.logsumexp(scores, dim=-1)
+    weights = torch.exp(scores - ref_lse.unsqueeze(-1))
+    ref_out = torch.einsum("bshk,bskd->bshd", weights, k_sel).to(torch.bfloat16)
+    torch.testing.assert_close(lse, ref_lse, atol=1e-3, rtol=1e-3)
+    torch.testing.assert_close(out, ref_out, atol=2e-2, rtol=2e-2)
+
+
+@pytest.mark.parametrize(
+    "h_q,b,s_q,block_size,extra_block_size,is_prefill",
+    V4_EXTENDED_ACTIVE_SCOPE_PARAMS["extra_mxfp4"],
+)
+def test_flash_mla_v4_extra_mxfp4_hsplit_and_splitk(
+    h_q, b, s_q, block_size, extra_block_size, is_prefill
+):
+    """V4.1 MXFP8 main + V4.1 MXFP4 extra_kv routed through bf16_hsplit
+    (WholeTok / IntraCore32) and bf16_splitk across h_q=64/128, power-of-2
+    page sizes, padded outer block strides, and per-head attn_sink."""
+    from deepklox import flash_mla_with_kvcache
+
+    if not _is_xe3p():
+        pytest.skip("V4.1 MXFP4 sparse MLA needs an Xe3P device")
+    device = "xpu"
+    torch.manual_seed(3501 + h_q + s_q + extra_block_size)
+    s_kv, topk, extra_topk = 256, 96, 160
+    sm_scale = V41_D_QK**-0.5
+
+    q = torch.randn((b, s_q, h_q, V41_D_QK), device=device, dtype=torch.bfloat16) * 0.4
+    packed_kv, dequant_kv = _pack_sparse_fp8_kv_deepseek_v41(
+        _make_logical_kv((s_kv // block_size, block_size, 1, V41_D_QK), "v41", device)
+    )
+    packed_extra, dequant_extra = _pack_sparse_mxfp4_kv_deepseek_v41(
+        _make_logical_kv(
+            (s_kv // extra_block_size, extra_block_size, 1, V41_D_QK), "v41", device
+        )
+    )
+    # Add 16-byte aligned padding between MXFP4 pages to verify stride(0) indexing.
+    nb_ex = packed_extra.shape[0]
+    padded_ex = torch.zeros(
+        (nb_ex, extra_block_size + 1, 1, V41_MXFP4_HEAD_BYTES),
+        device=device,
+        dtype=packed_extra.dtype,
+    )
+    padded_ex[:, :extra_block_size] = packed_extra
+    extra_padded = padded_ex[:, :extra_block_size]
+    assert extra_padded.stride(0) > extra_block_size * V41_MXFP4_HEAD_BYTES
+
+    indices = torch.randint(0, s_kv, (b, s_q, topk), device=device, dtype=torch.int32)
+    extra_indices = torch.randint(
+        0, s_kv, (b, s_q, extra_topk), device=device, dtype=torch.int32
+    )
+    indices[..., -1] = -1
+    extra_indices[..., -1] = s_kv
+    attn_sink = torch.linspace(-1.5, 2.0, h_q, device=device, dtype=torch.float32)
+
+    with torch.profiler.profile(
+        activities=[torch.profiler.ProfilerActivity.XPU]
+    ) as prof:
+        out, lse = flash_mla_with_kvcache(
+            q,
+            packed_kv,
+            None,
+            None,
+            D_V,
+            softmax_scale=sm_scale,
+            is_fp8_kvcache=True,
+            indices=indices,
+            attn_sink=attn_sink,
+            extra_k_cache=extra_padded,
+            extra_indices_in_kvcache=extra_indices,
+            return_softmax_lse=True,
+            is_prefill=is_prefill,
+        )
+        torch.xpu.synchronize()
+    kernel_names = [e.key for e in prof.key_averages()]
+    if _v4_dispatch_enabled(is_prefill):
+        assert any(
+            "FlashMlaBf16DSplitKernel" in n
+            or "FlashMlaBf16HSplitKernel" in n
+            or "FlashMlaBf16HSplitNarrowKernel" in n
+            or "FlashMlaSplitK1Kernel" in n
+            for n in kernel_names
+        ), kernel_names
+
+    ref_out, ref_lse = _reference_sparse_decode(
+        q,
+        dequant_kv,
+        indices,
+        sm_scale,
+        None,
+        attn_sink,
+        dequant_extra,
+        extra_indices,
+        None,
+    )
+    torch.testing.assert_close(lse, ref_lse, atol=1e-3, rtol=1e-3)
+    torch.testing.assert_close(out, ref_out, atol=2e-2, rtol=2e-2)
+
+
+@pytest.mark.parametrize(
+    "h_q,b,s_q,topk,block_size,raw512,is_prefill,with_extra",
+    V4_EXTENDED_ACTIVE_SCOPE_PARAMS["narrow_heads"],
+)
+def test_flash_mla_v4_narrow_heads_hsplit_and_splitk(
+    h_q, b, s_q, topk, block_size, raw512, is_prefill, with_extra
+):
+    """Narrow-head h_q in {16, 32} V4.1 MXFP8 and V32_NO_ROPE_RAW decode &
+    prefill routed through FlashMlaBf16HSplitNarrowKernel (unsplit and
+    Split-K + FlashMlaSplitK2Kernel) with attn_sink and topk_length."""
+    from deepklox import flash_mla_with_kvcache
+
+    if not _is_xe3p():
+        pytest.skip("V4 narrow-head sparse MLA needs an Xe3P device")
+    device = "xpu"
+    torch.manual_seed(4201 + h_q + b + s_q + int(raw512) + int(with_extra))
+    sm_scale = V41_D_QK**-0.5
+    s_kv = 1024
+    num_blocks = s_kv // block_size
+
+    q = torch.randn((b, s_q, h_q, V41_D_QK), device=device, dtype=torch.bfloat16) * 0.35
+    if raw512:
+        kv_fp8 = (
+            torch.randn((s_kv, V41_D_QK), device=device, dtype=torch.float32) * 0.5
+        ).to(torch.float8_e4m3fn)
+        packed_kv = kv_fp8.view(torch.uint8).view(num_blocks, block_size, 1, 512)
+        dequant_kv = kv_fp8.to(torch.bfloat16).view(num_blocks, block_size, 1, V41_D_QK)
+    else:
+        packed_kv, dequant_kv = _pack_sparse_fp8_kv_deepseek_v41(
+            _make_logical_kv((num_blocks, block_size, 1, V41_D_QK), "v41", device)
+        )
+
+    indices = torch.randint(0, s_kv, (b, s_q, topk), device=device, dtype=torch.int32)
+    indices[:, :, -1] = -1
+    topk_length = torch.full((b,), topk, device=device, dtype=torch.int32)
+    topk_length[0] = 0  # lonely query check
+    attn_sink = torch.linspace(-1.0, 1.5, h_q, device=device, dtype=torch.float32)
+
+    packed_extra = None
+    extra_indices = None
+    dequant_extra = None
+    if with_extra:
+        extra_s_kv, extra_topk = 512, 128
+        packed_extra, dequant_extra = _pack_sparse_fp8_kv_deepseek_v41(
+            _make_logical_kv(
+                (extra_s_kv // block_size, block_size, 1, V41_D_QK), "v41", device
+            )
+        )
+        extra_indices = torch.randint(
+            0, extra_s_kv, (b, s_q, extra_topk), device=device, dtype=torch.int32
+        )
+
+    with torch.profiler.profile(
+        activities=[torch.profiler.ProfilerActivity.XPU]
+    ) as prof:
+        out, lse = flash_mla_with_kvcache(
+            q,
+            packed_kv,
+            None,
+            None,
+            D_V,
+            softmax_scale=sm_scale,
+            is_fp8_kvcache=True,
+            indices=indices,
+            attn_sink=attn_sink,
+            topk_length=topk_length,
+            extra_k_cache=packed_extra,
+            extra_indices_in_kvcache=extra_indices,
+            return_softmax_lse=True,
+            is_prefill=is_prefill,
+        )
+        torch.xpu.synchronize()
+    kernel_names = [e.key for e in prof.key_averages()]
+    if _v4_dispatch_enabled(is_prefill):
+        assert any("FlashMlaBf16HSplitNarrowKernel" in n for n in kernel_names), (
+            kernel_names
+        )
+
+    ref_out, ref_lse = _reference_sparse_decode(
+        q,
+        dequant_kv,
+        indices,
+        sm_scale,
+        topk_length,
+        attn_sink,
+        dequant_extra,
+        extra_indices,
+        None,
+    )
+    torch.testing.assert_close(lse, ref_lse, atol=1e-3, rtol=1e-3)
+    torch.testing.assert_close(out, ref_out, atol=2e-2, rtol=2e-2)
+
+
+@pytest.mark.parametrize(
+    "h_q,b,s_q,topk,block_size,is_prefill,with_extra",
+    V4_EXTENDED_ACTIVE_SCOPE_PARAMS["fp8_v32"],
+)
+def test_flash_mla_v4_fp8_v32_hsplit_and_splitk(
+    h_q, b, s_q, topk, block_size, is_prefill, with_extra
+):
+    """DeepSeek V3.2 fp8_ds_mla (656 B/token, d_qk=576, d_v=512) decode and
+    prefill routed through bf16_hsplit + Split-K2 across h_q in {16,32,64,128},
+    attn_sink, topk_length (incl. lonely query), and optional extra_kv."""
+    from deepklox import flash_mla_with_kvcache
+
+    if not _is_xe3p():
+        pytest.skip("V4 FP8 V3.2 sparse MLA needs an Xe3P device")
+    device = "xpu"
+    torch.manual_seed(6561 + h_q + b + s_q + int(is_prefill) + int(with_extra))
+    sm_scale = V32_D_QK**-0.5
+    s_kv = 1024
+    num_blocks = s_kv // block_size
+
+    q = torch.randn((b, s_q, h_q, V32_D_QK), device=device, dtype=torch.bfloat16) * 0.35
+    packed_kv, dequant_kv = _pack_sparse_fp8_kv_deepseek_v32(
+        _make_logical_kv((num_blocks, block_size, 1, V32_D_QK), "v32", device)
+    )
+    indices = torch.randint(0, s_kv, (b, s_q, topk), device=device, dtype=torch.int32)
+    indices[:, :, -1] = -1
+    topk_length = torch.full((b,), topk, device=device, dtype=torch.int32)
+    topk_length[0] = 0
+    attn_sink = torch.linspace(-1.0, 1.5, h_q, device=device, dtype=torch.float32)
+
+    packed_extra = None
+    extra_indices = None
+    dequant_extra = None
+    if with_extra:
+        extra_s_kv, extra_topk = 512, 128
+        packed_extra, dequant_extra = _pack_sparse_fp8_kv_deepseek_v32(
+            _make_logical_kv(
+                (extra_s_kv // block_size, block_size, 1, V32_D_QK), "v32", device
+            )
+        )
+        extra_indices = torch.randint(
+            0, extra_s_kv, (b, s_q, extra_topk), device=device, dtype=torch.int32
+        )
+
+    with torch.profiler.profile(
+        activities=[torch.profiler.ProfilerActivity.XPU]
+    ) as prof:
+        out, lse = flash_mla_with_kvcache(
+            q,
+            packed_kv,
+            None,
+            None,
+            D_V,
+            softmax_scale=sm_scale,
+            is_fp8_kvcache=True,
+            indices=indices,
+            attn_sink=attn_sink,
+            topk_length=topk_length,
+            extra_k_cache=packed_extra,
+            extra_indices_in_kvcache=extra_indices,
+            return_softmax_lse=True,
+            is_prefill=is_prefill,
+        )
+        torch.xpu.synchronize()
+    kernel_names = [e.key for e in prof.key_averages()]
+    if _v4_dispatch_enabled(is_prefill):
+        assert any("FlashMlaBf16HSplit" in n for n in kernel_names), kernel_names
+
+    ref_out, ref_lse = _reference_sparse_decode(
+        q,
+        dequant_kv,
+        indices,
+        sm_scale,
+        topk_length,
+        attn_sink,
+        dequant_extra,
+        extra_indices,
+        None,
+    )
+    torch.testing.assert_close(lse, ref_lse, atol=1e-3, rtol=1e-3)
+    torch.testing.assert_close(out, ref_out, atol=2e-2, rtol=2e-2)
+
+
+@pytest.mark.parametrize(
+    "h_q,is_prefill", V4_EXTENDED_ACTIVE_SCOPE_PARAMS["mxfp4_empty_extra"]
+)
+def test_flash_mla_v4_mxfp4_empty_extra_indices(h_q, is_prefill):
+    """Supplying an MXFP4 extra_k_cache with zero-width extra_indices
+    (extra_topk == 0) must succeed and match main-only attention."""
+    from deepklox import flash_mla_with_kvcache
+
+    if not _is_xe3p():
+        pytest.skip("V4.1 MXFP4 sparse MLA needs an Xe3P device")
+    device = "xpu"
+    torch.manual_seed(7101 + h_q + int(is_prefill))
+    b, s_q, s_kv, block_size, topk = 4, 1, 256, 64, 96
+    sm_scale = V41_D_QK**-0.5
+
+    q = torch.randn((b, s_q, h_q, V41_D_QK), device=device, dtype=torch.bfloat16) * 0.4
+    packed_kv, _ = _pack_sparse_fp8_kv_deepseek_v41(
+        _make_logical_kv((s_kv // block_size, block_size, 1, V41_D_QK), "v41", device)
+    )
+    packed_extra, _ = _pack_sparse_mxfp4_kv_deepseek_v41(
+        _make_logical_kv((s_kv // block_size, block_size, 1, V41_D_QK), "v41", device)
+    )
+    indices = torch.randint(0, s_kv, (b, s_q, topk), device=device, dtype=torch.int32)
+    empty_extra_indices = torch.empty((b, s_q, 0), device=device, dtype=torch.int32)
+
+    out_main, lse_main = flash_mla_with_kvcache(
+        q,
+        packed_kv,
+        None,
+        None,
+        D_V,
+        softmax_scale=sm_scale,
+        is_fp8_kvcache=True,
+        indices=indices,
+        return_softmax_lse=True,
+        is_prefill=is_prefill,
+    )
+    out_ex0, lse_ex0 = flash_mla_with_kvcache(
+        q,
+        packed_kv,
+        None,
+        None,
+        D_V,
+        softmax_scale=sm_scale,
+        is_fp8_kvcache=True,
+        indices=indices,
+        extra_k_cache=packed_extra,
+        extra_indices_in_kvcache=empty_extra_indices,
+        return_softmax_lse=True,
+        is_prefill=is_prefill,
+    )
+    torch.testing.assert_close(lse_ex0, lse_main, atol=1e-4, rtol=1e-4)
+    torch.testing.assert_close(out_ex0, out_main, atol=1e-3, rtol=1e-3)
+
+
+@pytest.mark.parametrize("kind", V4_EXTENDED_ACTIVE_SCOPE_PARAMS["midbatch_h64"])
+def test_flash_mla_v4_midbatch_h64_hsplit_splitk(kind):
+    """Mid-batch h_q=64 (cores/4 < total_units <= cores/2, b=16 on 32 cores)
+    routes d_qk=512 through 16-SG 3-slot H-split Split-K + Split-K2."""
+    from deepklox import flash_mla_sparse_fwd, flash_mla_with_kvcache
+
+    if not _is_xe3p():
+        pytest.skip("V4 mid-batch H-split Split-K needs an Xe3P device")
+    device = "xpu"
+    torch.manual_seed(7201 + hash(kind) % 1000)
+    b, h_q, s_kv, block_size, topk = 16, 64, 512, 64, 256
+    sm_scale = V41_D_QK**-0.5
+
+    q = torch.randn((b, 1, h_q, V41_D_QK), device=device, dtype=torch.bfloat16) * 0.4
+    indices = torch.randint(0, s_kv, (b, 1, topk), device=device, dtype=torch.int32)
+    indices[:, :, -1] = -1
+
+    with torch.profiler.profile(
+        activities=[torch.profiler.ProfilerActivity.XPU]
+    ) as prof:
+        if kind == "bf16_512":
+            kv = (
+                torch.randn((s_kv, 1, V41_D_QK), device=device, dtype=torch.bfloat16)
+                * 0.4
+            )
+            out, _, lse = flash_mla_sparse_fwd(
+                q[:, 0], kv, indices, sm_scale, D_V, return_softmax_lse=True
+            )
+            out = out.unsqueeze(1)
+            lse = lse.unsqueeze(1)
+            ref_out, ref_lse = _reference_sparse_decode(
+                q.float(), kv.float(), indices, sm_scale, None, None
+            )
+        else:
+            fmt = "v32_no_rope_raw" if kind == "raw512" else "v41"
+            packed_kv, dequant_kv = _pack_sparse_fp8_kv(
+                _make_logical_kv(
+                    (s_kv // block_size, block_size, 1, V41_D_QK), fmt, device
+                ),
+                fmt,
+            )
+            extra_kv = None
+            dequant_extra = None
+            extra_indices = None
+            if kind == "mxfp4":
+                extra_kv, dequant_extra = _pack_sparse_mxfp4_kv_deepseek_v41(
+                    _make_logical_kv(
+                        (s_kv // block_size, block_size, 1, V41_D_QK), "v41", device
+                    )
+                )
+                extra_indices = torch.randint(
+                    0, s_kv, (b, 1, topk), device=device, dtype=torch.int32
+                )
+                extra_indices[:, :, -1] = s_kv
+            out, lse = flash_mla_with_kvcache(
+                q,
+                packed_kv,
+                None,
+                None,
+                D_V,
+                softmax_scale=sm_scale,
+                is_fp8_kvcache=True,
+                indices=indices,
+                extra_k_cache=extra_kv,
+                extra_indices_in_kvcache=extra_indices,
+                return_softmax_lse=True,
+                is_prefill=False,
+            )
+            ref_out, ref_lse = _reference_sparse_decode(
+                q.float(),
+                dequant_kv,
+                indices,
+                sm_scale,
+                None,
+                None,
+                dequant_extra,
+                extra_indices,
+                None,
+            )
+        torch.xpu.synchronize()
+
+    if _v4_dispatch_enabled(is_prefill=(kind == "bf16_512")):
+        kernel_names = [e.key for e in prof.key_averages()]
+        assert any("FlashMlaBf16HSplitNarrowKernel" in n for n in kernel_names), (
+            kernel_names
+        )
+        assert any("FlashMlaSplitK2Kernel" in n for n in kernel_names), kernel_names
+
+    torch.testing.assert_close(lse, ref_lse, atol=1e-3, rtol=1e-3)
+    torch.testing.assert_close(out, ref_out, atol=2e-2, rtol=2e-2)
+
+
+@pytest.mark.parametrize("is_prefill", [False, True])
+def test_flash_mla_v4_raw512_streaming_l2_bypass(is_prefill):
+    """Streaming single-token V32_NO_ROPE_RAW decode (>= 2x LLC pool & read,
+    64 B aligned) dispatches BypassL2=true with exact numerics, while the
+    same shape with is_prefill=True keeps L2C (BypassL2=false)."""
+    from deepklox import flash_mla_with_kvcache
+
+    if not _is_xe3p():
+        pytest.skip("V4 RAW512 streaming L2 bypass test needs an Xe3P device")
+    device = torch.device("xpu")
+    torch.manual_seed(2026)
+
+    b, h_q, block_size, topk = 64, 16, 256, 2048
+    num_blocks = 512  # 131,072 rows x 512 B = 64 MiB (>= 2x 32 MiB L2)
+    s_kv = num_blocks * block_size
+    sm_scale = RAW_D_QK**-0.5
+
+    q = torch.randn((b, 1, h_q, RAW_D_QK), device=device, dtype=torch.bfloat16) * 0.25
+    packed_kv, dequant_kv = _pack_sparse_fp8_kv_v32_no_rope_raw(
+        _make_logical_kv(
+            (num_blocks, block_size, 1, RAW_D_QK), "v32_no_rope_raw", device
+        )
+    )
+    indices = torch.randint(0, s_kv, (b, 1, topk), device=device, dtype=torch.int32)
+    indices[:, :, -1] = -1
+
+    with torch.profiler.profile(
+        activities=[torch.profiler.ProfilerActivity.XPU]
+    ) as prof:
+        out, lse = flash_mla_with_kvcache(
+            q,
+            packed_kv,
+            None,
+            None,
+            D_V,
+            softmax_scale=sm_scale,
+            is_fp8_kvcache=True,
+            indices=indices,
+            return_softmax_lse=True,
+            is_prefill=is_prefill,
+        )
+        torch.xpu.synchronize()
+
+    if _v4_dispatch_enabled(is_prefill=is_prefill):
+        kernel_names = [e.key for e in prof.key_averages()]
+        expected_suffix = ", false>" if is_prefill else ", true>"
+        assert any(
+            "FlashMlaBf16HSplitNarrowKernel" in n and expected_suffix in n
+            for n in kernel_names
+        ), kernel_names
+
+    # Spot-check reference on a slice of batch rows to keep test memory bounded.
+    ref_out, ref_lse = _reference_sparse_decode(
+        q[:4].float(), dequant_kv, indices[:4], sm_scale, None, None
+    )
+    torch.testing.assert_close(lse[:4], ref_lse, atol=1e-3, rtol=1e-3)
+    torch.testing.assert_close(out[:4], ref_out, atol=2e-2, rtol=2e-2)
+
+
+@pytest.mark.parametrize("is_prefill", [False, True])
+@pytest.mark.parametrize("b", [16, 64])
+def test_flash_mla_v4_narrow_ragged_topk_length_splitk(b, is_prefill):
+    """Per-token topk_length clamping on narrow-head Split-K (including empty
+    splits from length 0 / negative / 1 / 31 / 32 / 33 inside a wide 2051-key
+    buffer) must match the reference without NaN or cross-split corruption."""
+    from deepklox import flash_mla_with_kvcache
+
+    if not _is_xe3p():
+        pytest.skip("V4 narrow-head sparse MLA needs an Xe3P device")
+    device = torch.device("xpu")
+    torch.manual_seed(2027 + b + int(is_prefill))
+
+    h_q, block_size, num_blocks, topk = 16, 256, 32, 2051
+    s_kv = num_blocks * block_size
+    sm_scale = 1.0 / 16
+
+    q = torch.randn((b, 1, h_q, RAW_D_QK), device=device, dtype=torch.bfloat16) * 0.25
+    packed_kv, dequant_kv = _pack_sparse_fp8_kv_v32_no_rope_raw(
+        _make_logical_kv(
+            (num_blocks, block_size, 1, RAW_D_QK), "v32_no_rope_raw", device
+        )
+    )
+    indices = torch.randint(0, s_kv, (b, 1, topk), device=device, dtype=torch.int32)
+    edge_lengths = [0, -5, 1, 31, 32, 33, 64, 512, 1024, 2051]
+    topk_length = torch.tensor(
+        (edge_lengths * ((b + len(edge_lengths) - 1) // len(edge_lengths)))[:b],
+        device=device,
+        dtype=torch.int32,
+    )
+
+    out, lse = flash_mla_with_kvcache(
+        q,
+        packed_kv,
+        None,
+        None,
+        D_V,
+        softmax_scale=sm_scale,
+        is_fp8_kvcache=True,
+        indices=indices,
+        topk_length=topk_length,
+        return_softmax_lse=True,
+        is_prefill=is_prefill,
+    )
+    n_check = len(edge_lengths)
+    ref_out, ref_lse = _reference_sparse_decode(
+        q[:n_check].float(),
+        dequant_kv,
+        indices[:n_check],
+        sm_scale,
+        topk_length[:n_check],
+        None,
+    )
+    torch.testing.assert_close(lse[:n_check], ref_lse, atol=1e-3, rtol=1e-3)
+    torch.testing.assert_close(out[:n_check], ref_out, atol=2e-2, rtol=2e-2)
+
+
+@pytest.mark.parametrize("s_q", [64, 96])
+@pytest.mark.parametrize("tl_val,etl_val", [(100, 256), (100, 0), (0, 0), (32, 33)])
+def test_flash_mla_v4_wide_h64_partial_lengths_mxfp4(s_q, tl_val, etl_val):
+    """Wide H=64 V4.1 MXFP8 + MXFP4 prefill (WholeTok and IntraCore32) with
+    partial/zero topk_length and extra_topk_length must clamp trailing tiles
+    in lockstep and match the FP32 reference."""
+    from deepklox import flash_mla_with_kvcache
+
+    if not _is_xe3p():
+        pytest.skip("V4 wide H=64 sparse prefill needs an Xe3P device")
+    device = torch.device("xpu")
+    torch.manual_seed(2028 + s_q + tl_val * 7 + etl_val)
+
+    h_q, block_size, num_blocks = 64, 64, 16
+    s_kv = num_blocks * block_size
+    topk, extra_topk = 128, 512
+    sm_scale = V41_D_QK**-0.5
+
+    q = torch.randn((1, s_q, h_q, V41_D_QK), device=device, dtype=torch.bfloat16) * 0.25
+    packed_kv, dequant_kv = _pack_sparse_fp8_kv_deepseek_v41(
+        _make_logical_kv((num_blocks, block_size, 1, V41_D_QK), "v41", device)
+    )
+    packed_extra, dequant_extra = _pack_sparse_mxfp4_kv_deepseek_v41(
+        _make_logical_kv((num_blocks, block_size, 1, V41_D_QK), "v41", device)
+    )
+    indices = torch.randint(0, s_kv, (1, s_q, topk), device=device, dtype=torch.int32)
+    extra_indices = torch.randint(
+        0, s_kv, (1, s_q, extra_topk), device=device, dtype=torch.int32
+    )
+    tl = torch.tensor([tl_val], device=device, dtype=torch.int32)
+    etl = torch.tensor([etl_val], device=device, dtype=torch.int32)
+
+    out, lse = flash_mla_with_kvcache(
+        q,
+        packed_kv,
+        None,
+        None,
+        D_V,
+        softmax_scale=sm_scale,
+        is_fp8_kvcache=True,
+        indices=indices,
+        extra_k_cache=packed_extra,
+        extra_indices_in_kvcache=extra_indices,
+        topk_length=tl,
+        extra_topk_length=etl,
+        return_softmax_lse=True,
+        is_prefill=True,
+    )
+    ref_out, ref_lse = _reference_sparse_decode(
+        q[:, :8].float(),
+        dequant_kv,
+        indices[:, :8],
+        sm_scale,
+        tl,
+        None,
+        dequant_extra,
+        extra_indices[:, :8],
+        etl,
+    )
+    torch.testing.assert_close(lse[:, :8], ref_lse, atol=1e-3, rtol=1e-3)
+    torch.testing.assert_close(out[:, :8], ref_out, atol=2e-2, rtol=2e-2)

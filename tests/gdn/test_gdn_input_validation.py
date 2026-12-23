@@ -165,8 +165,8 @@ def _prefill_args(heads=2, tokens=4, cu=None, g=None):
         None,
         1e-6,
         "silu",
-        -1,
         None,
+        "auto",
     ]
 
 
@@ -185,6 +185,15 @@ def test_prefill_rejects_short_cu_seqlens(entries):
         _C.chunk_gated_delta_rule(*_prefill_args(cu=cu))
 
 
+@pytest.mark.parametrize("bounds", [[1, 2, 4], [0, 2, 3], [0, 3, 2, 4]])
+def test_prefill_op_rejects_bad_host_offsets(bounds):
+    cu = torch.tensor(bounds, device="xpu", dtype=torch.int64)
+    args = _prefill_args(cu=cu)
+    args[-2] = cu.cpu()
+    with pytest.raises(RuntimeError, match="cu_seqlens_cpu must run from 0"):
+        _C.chunk_gated_delta_rule(*args)
+
+
 @pytest.mark.parametrize(
     "bounds, dtype, device",
     [
@@ -196,8 +205,11 @@ def test_prefill_rejects_short_cu_seqlens(entries):
 )
 def test_prefill_rejects_bad_cu_seqlens_cpu(bounds, dtype, device):
     args = _prefill_args(cu=torch.tensor([0, 2, 4], device="xpu", dtype=torch.int64))
-    args[-1] = torch.tensor(bounds, dtype=dtype, device=device)
-    with pytest.raises(RuntimeError, match="cu_seqlens_cpu must be an int32 or int64"):
+    args[-2] = torch.tensor(bounds, dtype=dtype, device=device)
+    with pytest.raises(
+        RuntimeError,
+        match="host copy of the sequence offsets",
+    ):
         _C.chunk_gated_delta_rule(*args)
 
 

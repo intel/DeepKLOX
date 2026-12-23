@@ -54,29 +54,58 @@ namespace deepklox::moe::kernel {
 
 using namespace cute;
 
+// The TV layouts a reorder between two subgroup fragments works on, and its src -> dst map.
+template <class SrcTensor, class DstTensor>
+struct MoeReorderLayouts {
+  using SL = decltype(cute::detail::subbyte_sg_tv_swizzle<typename SrcTensor::element_type>(
+      project_strides(cute::declval<SrcTensor>().tv_layout())));
+  using DL = decltype(cute::detail::subbyte_sg_tv_swizzle<typename DstTensor::element_type>(
+      project_strides(cute::declval<DstTensor>().tv_layout())));
+  using RL = decltype(coalesce(composition(right_inverse(DL{}), SL{})));   // src idx -> dst idx
+};
+
 // True when two subgroup fragments hold the tile in the same (thread, value) order.
 template <class SrcTensor, class DstTensor>
 CUTE_HOST_DEVICE constexpr bool moe_same_order() {
-  using SType = typename SrcTensor::element_type;
-  using DType = typename DstTensor::element_type;
-  using SL = decltype(cute::detail::subbyte_sg_tv_swizzle<SType>(
-      project_strides(cute::declval<SrcTensor>().tv_layout())));
-  using DL = decltype(cute::detail::subbyte_sg_tv_swizzle<DType>(
-      project_strides(cute::declval<DstTensor>().tv_layout())));
-  using RL = decltype(coalesce(composition(right_inverse(DL{}), SL{})));   // src idx -> dst idx
+  using L = MoeReorderLayouts<SrcTensor, DstTensor>;
+  using RL = typename L::RL;
   if constexpr (!is_static_v<RL> || decltype(rank(RL{}))::value != 1) {
     return false;
   } else {
     return is_constant_v<1, decltype(stride<0>(RL{}))> &&
-           decltype(size(RL{}))::value == decltype(size(SL{}))::value;
+           decltype(size(RL{}))::value == decltype(size(typename L::SL{}))::value;
   }
 }
 
-// fp32 accumulator -> D: reorder into the store fragment, then the 2D store.
+// True for an fp32 -> bf16 reorder that runs as the unit-stride (UU) Xe reorder atom.
+template <class SrcTensor, class DstTensor>
+CUTE_HOST_DEVICE constexpr bool moe_unit_bf16_reorder() {
+  using SType = typename SrcTensor::element_type;
+  using DType = typename DstTensor::element_type;
+  using RL = typename MoeReorderLayouts<SrcTensor, DstTensor>::RL;
+  if constexpr (!std::is_same_v<SType, float> || !std::is_same_v<DType, bfloat16_t> ||
+                !is_static_v<RL>) {
+    return false;
+  } else {
+    return cute::classify_xe_reorder<32 / sizeof_bits_v<SType>, 32 / sizeof_bits_v<DType>, RL>() ==
+           cute::ReorderKind::UU;
+  }
+}
+
+// fp32 accumulator -> D: reorder into the store fragment, then the 2D store. The UU bf16 reorder
+// rounds by adding half an ulp and truncating, as plain reorder() does on older sycl-tla; newer
+// sycl-tla's round-to-nearest-even default is slower in this store. Pins without rounding-style
+// reorders, and every other reorder, take plain reorder().
 template <class TiledCopyD, class Accumulator, class StoreFragment, class GTensor>
 CUTE_DEVICE void moe_store_tile(TiledCopyD const &tiled_copy_d, Accumulator const &acc,
                                 StoreFragment &tCrD_final, GTensor &tCgD) {
-  reorder(acc, tCrD_final);
+  constexpr auto kHalfUlp = cutlass::FloatRoundStyle::round_half_ulp_truncate_unguarded;
+  if constexpr (moe_unit_bf16_reorder<Accumulator, StoreFragment>() &&
+                requires { cute::reorder<kHalfUlp>(acc, tCrD_final); }) {
+    cute::reorder<kHalfUlp>(acc, tCrD_final);
+  } else {
+    reorder(acc, tCrD_final);
+  }
   copy(tiled_copy_d, tCrD_final, tCgD);
 }
 

@@ -11,10 +11,210 @@ ROOT = Path(__file__).resolve().parents[4]
 
 MHA_API_DIR = "build/generated/mha"
 GENERATED_MHA_API_FILES = set()
+DISPATCH_HEADER = "csrc/mha/xe_3/device/mha_fwd_dispatch.hpp"
+
+# The lists below only change build time and compile memory, never the kernels: entries that match
+# no generated part are ignored. Keys are generated file stems without the `_f<part>` suffix.
+
+# Parts that compile their non-causal and causal kernels in two translation units (> 10 GB of
+# compile memory as one).
+CAUSAL_SPLIT_PARTS = {
+    "decode_base_h64_rows16": (0, 1, 2),
+    "decode_base_h64_rows24": (0, 1, 2),
+    "decode_base_h64_rows32": (0, 1, 2),
+    "decode_base_h64_rows40": (0, 1, 2),
+    "decode_base_h64_rows48": (0, 1, 2),
+    "decode_base_h64_rows64": (0, 1, 2),
+    "decode_base_h128_rows8": (0, 1, 2),
+    "decode_base_h128_rows16": (0, 1, 2),
+    "decode_base_h128_rows32": (0, 1, 2, 3),
+    "decode_mixed_precision_h128_rows8": (0, 1, 2, 3),
+    "decode_mixed_precision_h128_rows40": (0, 1, 2, 3),
+    "prefill_mixed_precision_h256": (0, 1, 2),
+}
+# Parts whose causal kernels also split by Q tile (three causal tiles, one non-causal).
+TILE_SPLIT_PARTS = {
+    "prefill_mixed_precision_h128": (0, 1, 2),
+    "prefill_varlen_h128": (7, 8),
+}
+# (name suffix, split-group mask) of the TUs of a split part; groups as fmha_fwd_split_group in
+# device/mha_fwd_entry.hpp: 0 non-causal, causal 1 (Q tile <= 64), 2 (<= 128), 3 (larger).
+_CAUSAL_SPLIT = (("noncausal", 0b0001), ("causal", 0b1110))
+_TILE_SPLIT = (
+    ("noncausal", 0b0001),
+    ("causal_q64", 0b0010),
+    ("causal_q128", 0b0100),
+    ("causal_qlarge", 0b1000),
+)
+_SPLIT_GROUPS = 4
 
 
-def get_mha_api_prefill_sources(enabled_head_dims, varlen_variants=(False, True)):
-    """Generate wrappers that instantiate the local Flash Attention V2 prefill API."""
+def _group_entries(names_masks, entry):
+    """Entry function per split group for the TUs `names_masks` of the part `entry`."""
+    return tuple(
+        next(f"{entry}_{name}" for name, mask in names_masks if mask >> group & 1)
+        for group in range(_SPLIT_GROUPS)
+    )
+
+# Parts that need >= 6 GB of compile memory. MHA-only builds compile them in a smaller job pool.
+HEAVY_PARTS = {
+    "decode_base_h64_rows8": "0 1 2",
+    "decode_base_h64_rows16": "0 1 2 3",
+    "decode_base_h64_rows24": "0 1 2 3",
+    "decode_base_h64_rows32": "0 1 2 3",
+    "decode_base_h64_rows40": "0 1 2 3",
+    "decode_base_h64_rows48": "0 1 2 3",
+    "decode_base_h64_rows64": "0 1 2 3",
+    "decode_base_h128_bf16_kv256_v128_rows16_8sg": "0",
+    "decode_base_h128_bf16_kv256_v64_rows16_8sg": "0",
+    "decode_base_h128_bf16_kv256_v64_rows8_4sg": "0",
+    "decode_base_h128_fp8_kv256_v128_rows16_8sg": "1 2",
+    "decode_base_h128_fp8_kv512_v32_rows8": "1 2",
+    "decode_base_h128_fp8_kv512_v64_rows16": "1 2",
+    "decode_base_h128_fp8_kv512_v64_rows8": "1 2",
+    "decode_base_h128_fp8_q32": "2",
+    "decode_base_h128_fp8_r64_q32_2x8": "1 2",
+    "decode_base_h128_fp8_v64_rows32": "1 2",
+    "decode_base_h128_rows8": "0 1 2",
+    "decode_base_h128_rows8_kv128": "1 2",
+    "decode_base_h128_rows16": "0 1 2",
+    "decode_base_h128_rows16_kv128": "1 2",
+    "decode_base_h128_rows24": "0 1 2",
+    "decode_base_h128_rows32": "0 1 2 3",
+    "decode_base_h128_rows32_8sg": "1 2",
+    "decode_base_h128_rows40": "0 1 2",
+    "decode_base_h128_rows40_10sg": "1 2",
+    "decode_base_h128_rows48": "0 1 2",
+    "decode_base_h128_rows64": "0 1 2",
+    "decode_base_h256_rows40": "3",
+    "decode_base_h256_rows48": "3",
+    "decode_base_h512_rows8": "1 2",
+    "decode_base_h512_rows32": "1 2",
+    "decode_base_h512_rows64": "1 2",
+    "decode_mixed_precision_h128_mixed_r64_q32_16sg_split": "2",
+    "decode_mixed_precision_h128_rows8": "0 1 2 3",
+    "decode_mixed_precision_h128_rows8kv256": "0 1 2 3",
+    "decode_mixed_precision_h128_rows16": "0 1 2 3",
+    "decode_mixed_precision_h128_rows16_preload_v": "0 1 2",
+    "decode_mixed_precision_h128_rows16kv256": "0 1 2 3",
+    "decode_mixed_precision_h128_rows16kv256_preload_v": "0 1 2",
+    "decode_mixed_precision_h128_rows24": "0 1 2 3",
+    "decode_mixed_precision_h128_rows32": "0 1 2 3",
+    "decode_mixed_precision_h128_rows40": "0 1 2 3",
+    "decode_mixed_precision_h128_rows48": "0 1 2 3",
+    "decode_mixed_precision_h128_rows64": "0 1 2 3",
+    "decode_mixed_precision_h256_rows8": "0 1 2 3",
+    "decode_mixed_precision_h256_rows16": "0 1 2 3",
+    "decode_mixed_precision_h256_rows24": "0 1 2 3",
+    "decode_mixed_precision_h256_rows32": "0 1 2 3",
+    "decode_mixed_precision_h256_rows40": "0 1 2",
+    "decode_mixed_precision_h256_rows48": "0 1 2",
+    "decode_mixed_precision_h256_rows64": "0 1 2 3",
+    "decode_mixed_precision_h512_rows8_kvfp8": "3",
+    "decode_mixed_precision_h512_rows32": "3",
+    "decode_mixed_precision_h512_rows64": "3",
+    "decode_mxfp_h128_rows8": "0 1",
+    "decode_mxfp_h128_rows16": "0 1",
+    "decode_mxfp_h128_rows32": "0 1",
+    "decode_mxfp_h128_rows32_split": "0 1",
+    "decode_mxfp_h128_rows40": "0 1",
+    "decode_mxfp_h128_rows48": "0 1",
+    "decode_mxfp_h128_rows64": "0 1",
+    "decode_mxfp_h256_rows64": "0 1 2",
+    "decode_mxfp_h512_rows32": "0 1",
+    "prefill_base_h128": "0 1 1_fast 2 2_fast 3",
+    "prefill_base_h256": "0 1 1_fast 2 2_fast",
+    "prefill_mixed_precision_h64": "0 1 2",
+    "prefill_mixed_precision_h96": "0 1 2",
+    "prefill_mixed_precision_h128": "0 1 2 3",
+    "prefill_mixed_precision_h192": "0 1 2",
+    "prefill_mixed_precision_h256": "0 1 2",
+    "prefill_mixed_precision_h512": "0 1 2",
+    "prefill_varlen_h64": "7 8",
+    "prefill_varlen_h128": "0 1 1_fast 2 2_fast 3 7 8",
+    "prefill_varlen_h256": "1 1_fast 2 2_fast",
+}
+_PART_STEM = re.compile(r"(.+)_f(\d+(?:_fast)?)(?:_noncausal|_causal(?:_q\w+)?)?")
+
+
+def compile_tier(source):
+    """'heavy' for a generated part listed in HEAVY_PARTS (or a causal half of one), else 'light'."""
+    match = _PART_STEM.fullmatch(Path(source).stem)
+    heavy = match and match[2] in HEAVY_PARTS.get(match[1], "").split()
+    return "heavy" if heavy else "light"
+
+
+def compile_order(source):
+    """Sort key that starts the longest compiles first (ninja runs them in manifest order)."""
+    stem = Path(source).stem
+    return ("_h128" not in stem, not stem.startswith("prefill"), source)
+
+
+
+def _selector_formats(header, struct_name, head_dim):
+    """Data-format names of <struct_name><head_dim>::Formats (dtype::*Dtypes), indexed by part."""
+    dispatch = (ROOT / DISPATCH_HEADER).read_text()
+    names = dict(
+        re.findall(
+            r'struct\s+(\w+)\s*:[^{]*\{\s*static\s+constexpr\s+char\s+const\s*\*\s*name\s*=\s*"([^"]+)"',
+            dispatch,
+        )
+    )
+    lists = {}
+    for name, items, base, more in re.findall(
+        r"using\s+(\w+)\s*=\s*(?:List<([^>]*)>|(\w+)::Append<([^>]*)>)\s*;", dispatch
+    ):
+        lists[name] = [item.strip() for item in (items or more).split(",")]
+        if base:
+            lists[name] = lists[base] + lists[name]
+    match = re.search(
+        rf"\bstruct\s+{struct_name}\s*<\s*{head_dim}\s*>\s*\{{\s*using\s+Formats\s*=\s*dtype::(\w+)\s*;",
+        (ROOT / header).read_text(),
+    )
+    if not match or match[1] not in lists or not set(lists[match[1]]) <= set(names):
+        raise ValueError(
+            f"{header}: cannot find the data formats of {struct_name}<{head_dim}> in {DISPATCH_HEADER}"
+        )
+    return [names[item] for item in lists[match[1]]]
+
+
+def _unbuilt_parts(header, struct_name, head_dim, enabled_dtypes):
+    """{part: format name} of the parts whose data format DEEPKLOX_MHA_DTYPES leaves out."""
+    if enabled_dtypes is None:
+        return {}
+    formats = _selector_formats(header, struct_name, head_dim)
+    return {
+        part: name for part, name in enumerate(formats) if name not in enabled_dtypes
+    }
+
+
+def _unbuilt_stubs(detail, select, unbuilt):
+    """Entry TU functions replacing the part TUs of formats that are not built: they reject the
+    call like fmha_dispatch_dtype() does. The static_assert checks the part's format name."""
+    lines = []
+    for part, name in unbuilt.items():
+        lines += (
+            f"static_assert(std::string_view({detail}::FormatList<{select}::Formats>::at<{part}>::name)"
+            f' == "{name}");',
+            f"static int unbuilt_f{part}(MHA_NAMESPACE::device::FmhaFwdArguments const& args) {{",
+            f'  {detail}::fmha_reject(args, "Error: data format {name} is not built into this '
+            'binary (DEEPKLOX_MHA_DTYPES).");',
+            "  return -1;",
+            "}",
+            "",
+        )
+    return lines
+
+
+def get_mha_api_prefill_sources(
+    enabled_head_dims,
+    varlen_variants=(False, True),
+    enabled_dtypes=None,
+):
+    """Generate wrappers that instantiate the local Flash Attention V2 prefill API.
+
+    `enabled_dtypes` (DEEPKLOX_MHA_DTYPES, None: all) leaves out the parts of the other formats.
+    """
     supported_head_dims = {64, 72, 96, 128, 192, 256, 512}
     # hdim72 has only BF16 fixed-length and varlen prefill entry points; hdim512 has no varlen.
     head_dim_families = {72: {"base", "varlen"}, 512: {"base", "mxfp", "mixed_precision"}}
@@ -59,8 +259,37 @@ def get_mha_api_prefill_sources(enabled_head_dims, varlen_variants=(False, True)
                 "namespace fmha_detail = MHA_NAMESPACE::device::detail;",
                 "",
             )
-            part_entries = [f"{entry}_f{part}" for part in range(parts)]
+            header = f"csrc/mha/xe_3/device/prefill/mha_fwd_prefill_{family}.hpp"
+            unbuilt = _unbuilt_parts(header, select, head_dim, enabled_dtypes)
+            part_entries = [
+                f"unbuilt_f{part}" if part in unbuilt else f"{entry}_f{part}"
+                for part in range(parts)
+            ]
+            key = f"prefill_{family}_h{head_dim}"
+            splits = {part: _CAUSAL_SPLIT for part in CAUSAL_SPLIT_PARTS.get(key, ()) if part < parts}
+            splits.update(
+                {part: _TILE_SPLIT for part in TILE_SPLIT_PARTS.get(key, ()) if part < parts}
+            )
             for part, part_entry in enumerate(part_entries):
+                if part in unbuilt:
+                    splits.pop(part, None)
+                    continue
+                for name, mask in splits.get(part, ()):
+                    text = "\n".join(
+                        prelude
+                        + (
+                            f"int {part_entry}_{name}(FmhaFwdArguments const& args) {{",
+                            f"  return fmha_detail::fmha_fwd_run_part<{str(varlen).lower()}, "
+                            f"fmha_detail::{select}<{head_dim}>, {part}, false, false, {mask}>(args);",
+                            "}",
+                            "",
+                        )
+                    )
+                    sources.append(
+                        write(out_dir / f"prefill_{family}_h{head_dim}_f{part}_{name}.cpp", text)
+                    )
+                if part in splits:
+                    continue
                 text = "\n".join(
                     prelude
                     + (
@@ -77,7 +306,9 @@ def get_mha_api_prefill_sources(enabled_head_dims, varlen_variants=(False, True)
             # Full-fp8 QKV formats (Fp8E5M2, Fp8E4M3 = parts 1, 2 of Base/VarlenDtypes)
             # additionally get a fast_exp instantiation; every other format has none.
             fp8_parts = (1, 2) if family in ("base", "varlen") and parts > 2 else ()
-            fast_entries = {part: f"{entry}_f{part}_fast" for part in fp8_parts}
+            fast_entries = {
+                part: f"{entry}_f{part}_fast" for part in fp8_parts if part not in unbuilt
+            }
             for part, fast_entry in sorted(fast_entries.items()):
                 text = "\n".join(
                     prelude
@@ -109,13 +340,38 @@ def get_mha_api_prefill_sources(enabled_head_dims, varlen_variants=(False, True)
                     f"  return fmha_detail::fmha_fwd_dispatch_parts<fmha_detail::{select}<{head_dim}>>("
                     "args, parts);",
                 )
+            routers = tuple(
+                line
+                for part, names_masks in sorted(splits.items())
+                for line in (
+                    *(
+                        f"int {part_entries[part]}_{name}(FmhaFwdArguments const& args);"
+                        for name, _ in names_masks
+                    ),
+                    f"int {part_entries[part]}(FmhaFwdArguments const& args) {{",
+                    "  static constexpr fmha_detail::FmhaFwdPartEntry groups[] = {"
+                    + ", ".join(_group_entries(names_masks, part_entries[part]))
+                    + "};",
+                    f"  return fmha_detail::fmha_fwd_run_split_parts<fmha_detail::{select}<{head_dim}>, "
+                    f"{part}>(args, groups);",
+                    "}",
+                )
+            )
             text = "\n".join(
                 prelude
+                + (("#include <string_view>", "") if unbuilt else ())
                 + tuple(
                     f"int {part_entry}(FmhaFwdArguments const& args);"
-                    for part_entry in part_entries
+                    for part, part_entry in enumerate(part_entries)
+                    if part not in unbuilt
+                )
+                + tuple(
+                    _unbuilt_stubs(
+                        "fmha_detail", f"fmha_detail::{select}<{head_dim}>", unbuilt
+                    )
                 )
                 + fast_decls
+                + routers
                 + (
                     "",
                     f"int {entry}(FmhaFwdArguments const& args) {{",
@@ -301,6 +557,12 @@ def _decode_branches(text, struct_name, head_dim, source_name):
         end = _statement_end(masked, begin)
         if not DECODE_KERNEL_RETURN.search(masked[begin:end]):
             continue
+        if branches and begin < branches[-1][1]:
+            line = text.count("\n", 0, begin) + 1
+            raise ValueError(
+                f"{source_name}:{line}: kernel launch nested in another launching return of "
+                f"{struct_name}<{head_dim}>::select(); the decode split cannot separate them"
+            )
         boundary = max(masked.rfind(char, 0, begin) for char in ";{}")
         marker = DECODE_SPLIT_LABEL.search(text[boundary + 1:begin])
         rows = DECODE_ROWS_GUARD.search(masked[boundary + 1:begin])
@@ -363,26 +625,39 @@ def _split_copy(text, struct_name, function, suffix, spans, replacements, source
 # Part indices of the hdim256 varlen decode formats that run on the bf16 MMA with fp8 K/V
 # (dtype::DecodeVarlenD256Dtypes: the two entries appended to VarlenDtypes).
 _VARLEN_QBF16_KVFP8_MMABF16_PARTS = (9, 10)
+# Part indices of the fp16 Q, fp8 K/V formats on the fp16 MMA in dtype::VarlenDtypes.
+_VARLEN_QFP16_KVFP8_MMAFP16_PARTS = (7, 8)
 
 
-def _decode_label_parts(family, label, parts):
+def _decode_label_parts(family, head_dim, label, parts):
     """Parts (data formats) of a decode split label that hold a kernel, None for all of them.
 
     A label whose select() branch sits under `if constexpr (dtype::is_bf16<D>)` (a `bf16` word in
-    the label) or `is_qbf16_kvfp8_mmabf16<D>` (varlen `mixed_*`) compiles to an empty body for every
-    other format, so its TU is skipped. The entry point's static_assert fails the build if a skipped
-    part is reachable.
+    the label) or a mixed-format guard (varlen `mixed_*`: `is_qbf16_kvfp8_mmabf16<D>` for hdim256,
+    `is_qfp16_kvfp8_mmafp16<D>` otherwise) compiles to an empty body for every other format, so its
+    TU is skipped. The entry point's static_assert fails the build if a skipped part is reachable.
     """
     words = label.split("_")
     if family in ("base", "varlen") and "bf16" in words:
         return (0,)
     if family == "varlen" and words[0] == "mixed":
-        return tuple(part for part in _VARLEN_QBF16_KVFP8_MMABF16_PARTS if part < parts)
+        mixed_parts = (
+            _VARLEN_QBF16_KVFP8_MMABF16_PARTS if head_dim == 256
+            else _VARLEN_QFP16_KVFP8_MMAFP16_PARTS
+        )
+        return tuple(part for part in mixed_parts if part < parts)
     return None
 
 
-def get_mha_api_decode_sources(enabled_head_dims, varlen_variants=(False,)):
-    """Generate the local Flash Attention V2 decode API, split per select() branch."""
+def get_mha_api_decode_sources(
+    enabled_head_dims,
+    varlen_variants=(False,),
+    enabled_dtypes=None,
+):
+    """Generate the local Flash Attention V2 decode API, split per select() branch.
+
+    `enabled_dtypes` leaves out the parts of the other data formats like the prefill parts.
+    """
     supported_head_dims = {64, 96, 128, 192, 256, 512}
     # hdim512 has no varlen decode entry point.
     head_dim_families = {512: {"base", "mxfp", "mixed_precision"}}
@@ -452,15 +727,35 @@ def get_mha_api_decode_sources(enabled_head_dims, varlen_variants=(False,)):
             branches = _decode_branches(text, struct_name, head_dim, header)
             spans = [(begin, end) for begin, end, _ in branches]
             entry = f"deepklox_xe3_decode_{family}_h{head_dim}"
+            unbuilt = _unbuilt_parts(header, struct_name, head_dim, enabled_dtypes)
             built_parts = [
-                range(parts) if label_parts is None else label_parts
+                [
+                    part
+                    for part in (range(parts) if label_parts is None else label_parts)
+                    if part not in unbuilt
+                ]
                 for label_parts in (
-                    _decode_label_parts(family, label, parts) for _, _, label in branches
+                    _decode_label_parts(family, head_dim, label, parts)
+                    for _, _, label in branches
                 )
             ]
-            calls = [
-                [f"{entry}_{label}_f{part}" if part in built else "nullptr" for part in range(parts)]
+            split_parts = [
+                set(CAUSAL_SPLIT_PARTS.get(f"decode_{family}_h{head_dim}_{label}", ())) & set(built)
                 for (_, _, label), built in zip(branches, built_parts)
+            ]
+            # calls[branch][part][group] = entry of the part's TU that builds the split group.
+            calls = [
+                [
+                    (f"unbuilt_f{part}",) * _SPLIT_GROUPS
+                    if part in unbuilt
+                    else _group_entries(_CAUSAL_SPLIT, f"{entry}_{label}_f{part}")
+                    if part in split
+                    else (f"{entry}_{label}_f{part}",) * _SPLIT_GROUPS
+                    if part in built
+                    else ("nullptr",) * _SPLIT_GROUPS
+                    for part in range(parts)
+                ]
+                for (_, _, label), built, split in zip(branches, built_parts, split_parts)
             ]
 
             for index, (_, _, label) in enumerate(branches):
@@ -471,43 +766,56 @@ def get_mha_api_decode_sources(enabled_head_dims, varlen_variants=(False,)):
                     for other, (begin, end) in enumerate(spans)
                 ]
                 for part in built_parts[index]:
-                    suffix = f"h{head_dim}_{label}_f{part}"
-                    body = _split_copy(
-                        text, struct_name, function, suffix, spans, replacements, header,
-                    )
-                    # Paged calls always run the paged-KV kernels. Fixed-length calls without a
-                    # page table (contiguous K/V) run the non-paged kernels when those are built.
-                    run_part = (
-                        "MHA_NAMESPACE::device::detail::fmha_fwd_run_part<"
-                        f"{str(varlen).lower()}, "
-                        f"MHA_NAMESPACE::device::detail::{struct_name}_{suffix}<{head_dim}>, "
-                        f"{part}"
-                    )
-                    contiguous = () if varlen else (
-                        "  if constexpr (kDeepKLOXMhaNonPagedEnabled) {",
-                        "    if (args.page_table == nullptr) {",
-                        f"      return {run_part}>(args);",
-                        "    }",
-                        "  }",
-                    )
-                    body += "\n".join(
-                        (
-                            "",
-                            f"int {calls[index][part]}(",
-                            "    MHA_NAMESPACE::device::FmhaFwdArguments const& args) {",
-                            *contiguous,
-                            f"  return {run_part}, /*PagedKVOnly=*/true>(args);",
-                            "}",
-                            "",
+                    names_masks = _CAUSAL_SPLIT if part in split_parts[index] else ((None, -1),)
+                    for name, mask in names_masks:
+                        suffix = f"h{head_dim}_{label}_f{part}"
+                        call = f"{entry}_{label}_f{part}"
+                        tail = ""
+                        if name is not None:
+                            suffix += f"_{name}"
+                            call += f"_{name}"
+                            tail = f", /*FastExp=*/false, /*SplitMask=*/{mask}"
+                        body = _split_copy(
+                            text, struct_name, function, suffix, spans, replacements, header,
                         )
-                    )
-                    sources.append(
-                        write(out_dir / f"decode_{family}_{suffix}.cpp", body)
-                    )
+                        # Paged calls always run the paged-KV kernels. Fixed-length calls without a
+                        # page table (contiguous K/V) run the non-paged kernels when those are built.
+                        run_part = (
+                            "MHA_NAMESPACE::device::detail::fmha_fwd_run_part<"
+                            f"{str(varlen).lower()}, "
+                            f"MHA_NAMESPACE::device::detail::{struct_name}_{suffix}<{head_dim}>, "
+                            f"{part}"
+                        )
+                        contiguous = () if varlen else (
+                            "  if constexpr (kDeepKLOXMhaNonPagedEnabled) {",
+                            "    if (args.page_table == nullptr) {",
+                            f"      return {run_part}{', false' + tail if tail else ''}>(args);",
+                            "    }",
+                            "  }",
+                        )
+                        body += "\n".join(
+                            (
+                                "",
+                                f"int {call}(",
+                                "    MHA_NAMESPACE::device::FmhaFwdArguments const& args) {",
+                                *contiguous,
+                                f"  return {run_part}, /*PagedKVOnly=*/true{tail}>(args);",
+                                "}",
+                                "",
+                            )
+                        )
+                        sources.append(
+                            write(out_dir / f"decode_{family}_{suffix}.cpp", body)
+                        )
 
+            # A branch with split parts also hands its launch to the probe, which runs it with a
+            # visitor that only records the split group (select() reaches kernels only via visit).
             replacements = [
-                f"return visit(std::integral_constant<int, {index}>{{}});"
-                for index in range(len(branches))
+                f"return visit(std::integral_constant<int, {index}>{{}}, [&](auto&& visit) {{\n"
+                f"{text[begin:end]}\n}});"
+                if split_parts[index]
+                else f"return visit(std::integral_constant<int, {index}>{{}});"
+                for index, (begin, end) in enumerate(spans)
             ]
             body = _split_copy(
                 text, struct_name, function, f"h{head_dim}_entry",
@@ -517,13 +825,16 @@ def get_mha_api_decode_sources(enabled_head_dims, varlen_variants=(False,)):
             body += "\n".join(
                 (
                     "",
+                    *(("#include <string_view>", "") if unbuilt else ()),
                     *(
                         f"int {call}(MHA_NAMESPACE::device::FmhaFwdArguments const& args);"
-                        for row in calls
-                        for call in row
-                        if call != "nullptr"
+                        for call in dict.fromkeys(
+                            call for row in calls for groups in row for call in groups
+                        )
+                        if call != "nullptr" and not call.startswith("unbuilt_")
                     ),
                     "",
+                    *_unbuilt_stubs("MHA_NAMESPACE::device::detail", select, unbuilt),
                     f"int {entry}(MHA_NAMESPACE::device::FmhaFwdArguments const& args) {{",
                     f"  using Select = {select};",
                     "  using Formats = MHA_NAMESPACE::device::detail::FormatList<typename Select::Formats>;",
@@ -531,21 +842,35 @@ def get_mha_api_decode_sources(enabled_head_dims, varlen_variants=(False,)):
                     "decode parts: raise the part count of this family in "
                     "csrc/mha/xe_3/tools/mha_build_helper.py\");",
                     "  static constexpr MHA_NAMESPACE::device::detail::FmhaFwdPartEntry "
-                    f"parts[{len(calls)}][{parts}] = {{",
-                    *("    {" + ", ".join(row) + "}," for row in calls),
+                    f"parts[{len(calls)}][{parts}][{_SPLIT_GROUPS}] = {{",
+                    *(
+                        "    {" + ", ".join("{" + ", ".join(groups) + "}" for groups in row) + "},"
+                        for row in calls
+                    ),
                     "  };",
                     "  int branch = -1;",
                     "  int part = -1;",
+                    "  int group = 0;",
+                    "  auto record_group = [&](auto config, auto...) {",
+                    "    group = MHA_NAMESPACE::device::detail::fmha_fwd_split_group<decltype(config)>::value;",
+                    "    return cutlass::Status::kSuccess;",
+                    "  };",
                     "  int const found = MHA_NAMESPACE::device::detail::fmha_dispatch_dtype(",
                     "      typename Select::Formats{}, args.dtype_q, args.dtype_kv, args.mma_dtype,",
                     "      [&](auto format) {",
-                    "        Select::template select<decltype(format)>(args, [&](auto taken) {",
+                    "        Select::template select<decltype(format)>(args, [&](auto taken, auto&&... launch) {",
                     "          static_assert(parts[decltype(taken)::value]"
-                    "[Formats::template index_of<decltype(format)>()] != nullptr,",
+                    "[Formats::template index_of<decltype(format)>()][0] != nullptr,",
                     "                        \"A split label is reachable for a data format whose part the build "
                     "helper skipped: see _decode_label_parts in "
                     "csrc/mha/xe_3/tools/mha_build_helper.py\");",
+                    "          static_assert(sizeof...(launch) == 0 || !MHA_NAMESPACE::device::detail::"
+                    "has_select_sku1<Select, decltype(format), decltype(record_group)>::value,",
+                    "                        \"Causal-split parts run select_sku1, which this probe does not: "
+                    "remove the entry from CAUSAL_SPLIT_PARTS in "
+                    "csrc/mha/xe_3/tools/mha_build_helper.py\");",
                     "          branch = decltype(taken)::value;",
+                    "          (launch(record_group), ...);",
                     "          return cutlass::Status::kSuccess;",
                     "        });",
                     "        part = Formats::template index_of<decltype(format)>();",
@@ -555,7 +880,8 @@ def get_mha_api_decode_sources(enabled_head_dims, varlen_variants=(False,)):
                     "    return found;",
                     f"  if (branch < 0 || branch >= {len(calls)} || part < 0)",
                     "    return -1;",
-                    "  return parts[branch][part](args);",
+                    "  return MHA_NAMESPACE::device::detail::fmha_fwd_run_split_group(",
+                    "      args, parts[branch][part], group);",
                     "}",
                     "",
                 )
@@ -602,6 +928,7 @@ def get_sources(
     page_sizes,
     varlen_variants,
     paged_variants,
+    enabled_dtypes=None,
 ):
     """(interface_sources, instantiation_sources) of the XE3 MHA kernels."""
     interface_sources = []
@@ -611,7 +938,7 @@ def get_sources(
     if prefill_enabled:
         interface_sources.append("csrc/mha/xe_3/mha_prefill_interface.cpp")
         instantiation_sources += get_mha_api_prefill_sources(
-            api_head_dims, varlen_variants
+            api_head_dims, varlen_variants, enabled_dtypes
         )
     if decode_enabled:
         interface_sources.append("csrc/mha/xe_3/mha_decode_interface.cpp")
@@ -619,7 +946,10 @@ def get_sources(
         instantiation_sources += get_mha_api_decode_sources(
             api_head_dims,
             varlen_variants if has_paged else set(varlen_variants) - {True},
+            enabled_dtypes,
         )
+    if prefill_enabled and decode_enabled:
+        interface_sources.append("csrc/mha/xe_3/mha_pd_mixed_interface.cpp")
     return interface_sources, instantiation_sources
 
 

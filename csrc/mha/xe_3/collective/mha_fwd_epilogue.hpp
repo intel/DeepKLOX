@@ -41,6 +41,7 @@
 #include "cute/algorithm/reorder.hpp"
 #include "cute/algorithm/subgroup_algorithms.hpp"
 #include "cute/algorithm/tensor_algorithms.hpp"
+#include "cute/container/array_aligned.hpp"
 
 #include "utils/mha_copy_slm.hpp"
 #include "utils/mha_varlen.hpp"
@@ -49,6 +50,17 @@
 namespace MHA_NAMESPACE::collective {
 
 using namespace cute;
+
+namespace detail {
+
+template <class Mainloop, class = void>
+struct has_full_sum_in_mainloop : std::false_type {};
+
+template <class Mainloop>
+struct has_full_sum_in_mainloop<Mainloop, std::void_t<decltype(Mainloop::kFullSumInMainloop)>>
+    : std::bool_constant<Mainloop::kFullSumInMainloop> {};
+
+} // namespace detail
 
 template <class CollectiveMainloop, // Attention mainloop
           class TileShapeO_,        // Shape of output tile, may be larger than P*V GEMM
@@ -124,21 +136,35 @@ public:
         TiledMMAPV{}, ReduceFragA{}.tv_layout(), ReduceSGLayout{}, tensor_o);
   }
 
-  template <class TensorOCopy>
+  template <bool IsPackedBlhdO = false, class TensorOCopy>
   static auto make_default_tiled_copy_O(TensorOCopy const& tensor_o) {
     auto default_copy = make_default_tiled_copy_O_base(tensor_o);
     // For 16-bit outputs, pack two values into each d32 block2D(d32.16x8nn).
     // This increases bytes per message and avoids the slower d16 store(d16.16x8nn).
     using DefaultStoreOp = typename decltype(default_copy)::CopyOp;
+    // Packed BLHD runs are guaranteed multiples of kBlhdQCopyRows (4) rows, so cap store
+    // atom height at 4 when ReduceK == 1 (8-row SG tile) to avoid crossing a run boundary.
+    constexpr int kAtomH = (IsPackedBlhdO && DefaultStoreOp::AtomHeight > 4)
+        ? 4 : DefaultStoreOp::AtomHeight;
     if constexpr (sizeof_bits_v<ElementO> == 16 && DefaultStoreOp::AtomWidth <= 16) {
       static_assert(DefaultStoreOp::CopyBits == 16 && DefaultStoreOp::AtomWidth % 2 == 0);
-      using D32StoreOp = XE_STORE_2D<32, DefaultStoreOp::AtomHeight,
+      using D32StoreOp = XE_STORE_2D<32, kAtomH,
                                     DefaultStoreOp::AtomWidth, StoreCachePolicy_>;
       if constexpr (ReduceK{} == _1{}) {
         return make_block_2d_copy_CD(D32StoreOp{}, TiledMMAPV{}, tensor_o);
       } else {
         return make_block_2d_copy_CD_subtiled<ElementO>(
           D32StoreOp{}, TiledMMAPV{}, atuple_coshape(ReduceFragA{}.tv_layout()),
+          ReduceSGLayout{}, tensor_o.stride()).with(tensor_o);
+      }
+    } else if constexpr (kAtomH != DefaultStoreOp::AtomHeight) {
+      using ClampedStoreOp = XE_STORE_2D<DefaultStoreOp::CopyBits, kAtomH,
+                                         DefaultStoreOp::AtomWidth, StoreCachePolicy_>;
+      if constexpr (ReduceK{} == _1{}) {
+        return make_block_2d_copy_CD(ClampedStoreOp{}, TiledMMAPV{}, tensor_o);
+      } else {
+        return make_block_2d_copy_CD_subtiled<ElementO>(
+          ClampedStoreOp{}, TiledMMAPV{}, atuple_coshape(ReduceFragA{}.tv_layout()),
           ReduceSGLayout{}, tensor_o.stride()).with(tensor_o);
       }
     } else {
@@ -175,8 +201,8 @@ public:
 
   struct SharedStorageNone {};
   struct SharedStorageReduceK {
-    cute::array<ElementA, size(SGTileShapeA{}) * SGPerWG{}> a_data;
-    cute::array<ElementA,   AlignedSGTileA_Q{} * SGPerWG{}> a_sum_data, a_max_data;
+    cute::array_aligned<ElementA, size(SGTileShapeA{}) * SGPerWG{}, 16> a_data;
+    cute::array_aligned<ElementA,   AlignedSGTileA_Q{} * SGPerWG{}, 16> a_sum_data, a_max_data;
   };
 
   using SharedStorage = conditional_t<(ReduceK{} > _1{}), SharedStorageReduceK, SharedStorageNone>;
@@ -289,10 +315,21 @@ public:
 
     using namespace cute;
     using ElementA = typename FragA::element_type;
-    auto tA_sum_full = reduce<0, ReduceMode::Horizontal>(tA_sum, sycl::plus<void>{});
+    auto tA_sum_full = [&]() {
+      if constexpr (detail::has_full_sum_in_mainloop<CollectiveMainloop>::value) {
+        return tA_sum;
+      } else {
+        return reduce<0, ReduceMode::Horizontal>(tA_sum, sycl::plus<void>{});
+      }
+    }();
 
     // Reduce k-blocks of A and A_sum across WG, if needed.
-    auto [rA, rA_max, rA_sum, active] = reduce_A(tArA, tA_max, tA_sum_full, thr_id);
+    int const q_tile_base = int(get<0>(blk_qv)) * int(get<0>(TileShapeO{}))
+                          + (ShiftQRows ? q_row_shift : 0);
+    int const total_q_rows = (!ShiftQRows && !CollectiveMainloop::AlignedHeadWindow)
+                           ? int(size<0>(O))
+                           : -1;
+    auto [rA, rA_max, rA_sum, active] = reduce_A(tArA, tA_max, tA_sum_full, thr_id, q_tile_base, total_q_rows);
 
     /* Some subgroups may not have any work to do; if so, quit early. */
     if (!active) return;
@@ -315,11 +352,12 @@ public:
           continue;
         }
       }
+      ElementA const inv_sum = ElementA(sycl::native::recip(float(rA_sum(i))));
       if constexpr (CollectiveMainloop::PerTensorScale ||
                     (CollectiveMainloop::F8kvF16mma && !CollectiveMainloop::BlockScale))
-        rA_sum(i) = ElementA(v_scale) / rA_sum(i);
+        rA_sum(i) = ElementA(v_scale) * inv_sum;
       else
-        rA_sum(i) = ElementA(1) / rA_sum(i);
+        rA_sum(i) = inv_sum;
     }
 
     constexpr bool IsPackedBlhdO =
@@ -377,7 +415,7 @@ public:
       if constexpr (IsPackedBlhdO) {
         static_assert(is_void_v<TiledCopyO_>,
                       "Packed BLHD output requires the default stride-aware copy");
-        return make_default_tiled_copy_O(copy_surface);
+        return make_default_tiled_copy_O<true>(copy_surface);
       } else {
         return TiledCopyO{copy_surface};
       }
@@ -430,10 +468,17 @@ public:
 
     using namespace cute;
     using ElementA = typename FragA::element_type;
-    auto tA_sum_full = reduce<0, ReduceMode::Horizontal>(tA_sum, sycl::plus<void>{});
+    auto tA_sum_full = [&]() {
+      if constexpr (detail::has_full_sum_in_mainloop<CollectiveMainloop>::value) {
+        return tA_sum;
+      } else {
+        return reduce<0, ReduceMode::Horizontal>(tA_sum, sycl::plus<void>{});
+      }
+    }();
 
     // Reduce k-blocks of A, A_max and A_sum across WG, if needed.
-    auto [rA, rA_max, rA_sum, active] = reduce_A(tArA, tA_max, tA_sum_full, thr_id);
+    int const q_tile_base = int(get<0>(blk_qv)) * int(get<0>(TileShapeO{}));
+    auto [rA, rA_max, rA_sum, active] = reduce_A(tArA, tA_max, tA_sum_full, thr_id, q_tile_base, num_packed_rows);
 
     /* Some subgroups may not have any work to do; if so, quit early. */
     if (!active) return;
@@ -448,39 +493,31 @@ public:
     auto tOrO = thr_copy_o.partition_sg_fragment_S(gO);
     auto tOgO = thr_copy_o.partition_D(gO);
 
-    // Match the output fragment ordering before using output coordinates. rA
-    // and tOrO do not necessarily enumerate their values in the same order.
-    auto rA_sum_expanded = make_subgroup_tensor(
-      make_fragment_like<ElementLSE>(rA.tensor()), rA.tv_layout());
-    auto rA_max_expanded = make_subgroup_tensor(
-      make_fragment_like<ElementLSE>(rA.tensor()), rA.tv_layout());
-    CUTLASS_PRAGMA_UNROLL
-    for (int i = 0; i < rA.size(); i++) {
-      rA_sum_expanded(i) = static_cast<ElementLSE>(broadcast<0>(rA_sum, rA, i));
-      rA_max_expanded(i) = static_cast<ElementLSE>(broadcast<0>(rA_max, rA, i));
-    }
-
-    auto tOrSum = make_subgroup_tensor(
-      make_fragment_like<ElementLSE>(tOrO.tensor()), tOrO.tv_layout());
-    auto tOrMax = make_subgroup_tensor(
-      make_fragment_like<ElementLSE>(tOrO.tensor()), tOrO.tv_layout());
-    if constexpr (ReduceK{} == _1{} || get<0>(SGTileShapeO{}) == _1{}) {
-      copy(rA_sum_expanded, tOrSum);
-      copy(rA_max_expanded, tOrMax);
-    } else {
-      cute::reorder(rA_sum_expanded, tOrSum);
-      cute::reorder(rA_max_expanded, tOrMax);
-    }
-
-    // Store one copy of the softmax statistics per packed Q row, selecting the
-    // unique output fragment at V coordinate zero.
-    CUTLASS_PRAGMA_UNROLL
-    for (int i = 0; i < tOrSum.size(); i++) {
-      auto coord = tOgO(i);
-      int stats_row = int(get<0>(coord));
-      if (int(get<1>(coord)) == 0 && stats_row < num_packed_rows) {
-        exp_sums(stats_row, partition_id) = tOrSum(i);
-        max_logits(stats_row, partition_id) = tOrMax(i);
+    // Store the softmax statistics per packed Q row directly from the 1D row fragments rA_sum / rA_max,
+    // selecting only subgroups whose output tile starts at V coordinate 0.
+    {
+      auto sg = sycl::ext::oneapi::this_work_item::get_sub_group();
+      int const lane = int(sg.get_local_linear_id());
+      int const q_base = sycl::group_broadcast(sg, int(get<0>(tOgO(0))), 0);
+      int const v_base = sycl::group_broadcast(sg, int(get<1>(tOgO(0))), 0);
+      constexpr int kSGTileO_Q = decltype(size<0>(SGTileShapeO{}))::value;
+      using SumTV = decltype(rA_sum.tv_layout());
+      using MaxTV = decltype(rA_max.tv_layout());
+      static_assert(rank_v<SumTV> == 1 &&
+                    decltype(size(SumTV{}))::value == kSGTileO_Q &&
+                    is_same_v<SumTV, MaxTV> &&
+                    decltype(rA_sum.size())::value == ceil_div(kSGTileO_Q, intel::sg_size),
+                    "Direct split-KV stats store requires 1D subgroup-interleaved row fragments");
+      if (v_base == 0) {
+        CUTLASS_PRAGMA_UNROLL
+        for (int i = 0; i < rA_sum.size(); i++) {
+          int const local_q = i * intel::sg_size + lane;
+          int const stats_row = q_base + local_q;
+          if (local_q < kSGTileO_Q && stats_row < num_packed_rows) {
+            exp_sums(stats_row, partition_id) = static_cast<ElementLSE>(rA_sum(i));
+            max_logits(stats_row, partition_id) = static_cast<ElementLSE>(rA_max(i));
+          }
+        }
       }
     }
 
@@ -495,11 +532,12 @@ public:
           continue;
         }
       }
+      ElementA const inv_sum = ElementA(sycl::native::recip(float(rA_sum(i))));
       if constexpr (CollectiveMainloop::PerTensorScale ||
                     (CollectiveMainloop::F8kvF16mma && !CollectiveMainloop::BlockScale))
-        rA_sum(i) = ElementA(v_scale) / rA_sum(i);
+        rA_sum(i) = ElementA(v_scale) * inv_sum;
       else
-        rA_sum(i) = ElementA(1) / rA_sum(i);
+        rA_sum(i) = inv_sum;
     }
 
     /* Rescale + reorder */
@@ -569,7 +607,9 @@ public:
   reduce_A(FragA        & tArA,     // O accumulator:   (q,v)
            FragARow     & tA_max,   // Softmax row-wise max accumulator
            FragSPRow    & tA_sum,   // Softmax row-wise partial sum (per-lane)
-           int            thr_id) { // Work-item ID
+           int            thr_id,   // Work-item ID
+           int            q_tile_base = 0,
+           int            total_q_rows = -1) {
 
     using namespace sycl::ext::oneapi::this_work_item;
 
@@ -578,7 +618,7 @@ public:
     } else {
       /* Identify A tile ID and k block for this subgroup. */
       int sg_thr_id = assert_uniform(thr_id);
-      __builtin_assume(sg_thr_id >= 0);
+      MHA_ASSUME(sg_thr_id >= 0);
       auto thr_vak = group<1,3>(TiledMMAPV{}.get_thr_layout_vmnk()).get_flat_coord(sg_thr_id);
       auto a_tile = get<1>(thr_vak);
       auto k_blk = get<2>(thr_vak);
@@ -615,6 +655,14 @@ public:
 
       bool active = (k_blk      < size(ReduceSGLayout{}))
                  || (ReduceK{} == size(ReduceSGLayout{}));    // help compiler out
+      if constexpr (ReduceK{} >= 8 && size<0>(TileShapeO{}) == 16) {
+        // On 16-row 8-way reductions (e.g. GQA=10 padded to BLK_Q=16), each active subgroup owns
+        // 1 row, so skipping OOB Q rows saves full 8-way SLM reduction + store traffic
+        auto thr_vmnk = TiledMMAPV{}.get_thr_layout_vmnk().get_flat_coord(sg_thr_id);
+        int const sg_q_base = q_tile_base + int(get<1>(thr_vmnk)) * int(get<0>(SGTileShapeA{}));
+        int const sg_q_start = sg_q_base + (int(k_blk) % int(ReduceSGQ{})) * int(get<0>(SGTileShapeO{}));
+        active = active && ((total_q_rows < 0) || (sg_q_start < total_q_rows));
+      }
 
       /* Wait for maxima to be available, signal other data available */
       barrier_wait(ScopeWorkgroup, SemanticsAcquire | SemanticsWGMemory);
@@ -650,29 +698,56 @@ public:
 
       if (active) {
         /* Read A/A_sum back from SLM, align scaling to new maxima, and reduce. */
-        clear(rA_sum);
-
+        ReduceFragARow rA_sum_read[ReduceK{}];
         CUTLASS_PRAGMA_UNROLL
         for (int kr = 0; kr < ReduceK{}; kr++) {
-          ReduceFragARow rA_sum_read;
-          copy_block_s2r(sA_sum(_,k_blk,kr,a_tile), sA_row_coords(_,0), rA_sum_read);
-
+          copy_block_s2r(sA_sum(_,k_blk,kr,a_tile), sA_row_coords(_,0), rA_sum_read[kr]);
+        }
+        CUTLASS_PRAGMA_UNROLL
+        for (int i = 0; i < rA_sum.size(); i++) {
+          rA_sum(i) = rA_sum_read[0](i) * rA_kmax[0](i);
+        }
+        CUTLASS_PRAGMA_UNROLL
+        for (int kr = 1; kr < ReduceK{}; kr++) {
           CUTLASS_PRAGMA_UNROLL
-          for (int i = 0; i < rA_sum_read.size(); i++) {
-            rA_sum(i) += rA_sum_read(i) * rA_kmax[kr](i);
+          for (int i = 0; i < rA_sum.size(); i++) {
+            rA_sum(i) += rA_sum_read[kr](i) * rA_kmax[kr](i);
           }
         }
 
-        clear(rA);
-
-        CUTLASS_PRAGMA_UNROLL
-        for (int kr = 0; kr < ReduceK{}; kr++) {
-          ReduceFragA rA_read;
-          copy_block_s2r(sA(_,_,k_blk,kr,a_tile), sA_coords(_,_,0), rA_read);
-
+        if constexpr (ReduceK{} >= 8) {
+          // Double-buffer sA SLM reads on 8-way reductions (ReduceFragA is 1x128 = 8 GRFs)
+          // after rA_sum finishes so rA_read does not overlap rA_sum_read live ranges.
+          ReduceFragA rA_read[2];
+          copy_block_s2r(sA(_,_,k_blk,0,a_tile), sA_coords(_,_,0), rA_read[0]);
           CUTLASS_PRAGMA_UNROLL
-          for (int i = 0; i < rA_read.size(); i++) {
-            rA(i) += rA_read(i) * broadcast<0>(rA_kmax[kr], rA, i);
+          for (int kr = 0; kr < ReduceK{}; kr++) {
+            if (kr + 1 < ReduceK{}) {
+              copy_block_s2r(sA(_,_,k_blk,kr + 1,a_tile), sA_coords(_,_,0), rA_read[(kr + 1) & 1]);
+            }
+            auto const& cur = rA_read[kr & 1];
+            CUTLASS_PRAGMA_UNROLL
+            for (int i = 0; i < cur.size(); i++) {
+              if (kr == 0) {
+                rA(i) = cur(i) * broadcast<0>(rA_kmax[0], rA, i);
+              } else {
+                rA(i) += cur(i) * broadcast<0>(rA_kmax[kr], rA, i);
+              }
+            }
+          }
+        } else {
+          CUTLASS_PRAGMA_UNROLL
+          for (int kr = 0; kr < ReduceK{}; kr++) {
+            ReduceFragA rA_read;
+            copy_block_s2r(sA(_,_,k_blk,kr,a_tile), sA_coords(_,_,0), rA_read);
+            CUTLASS_PRAGMA_UNROLL
+            for (int i = 0; i < rA_read.size(); i++) {
+              if (kr == 0) {
+                rA(i) = rA_read(i) * broadcast<0>(rA_kmax[0], rA, i);
+              } else {
+                rA(i) += rA_read(i) * broadcast<0>(rA_kmax[kr], rA, i);
+              }
+            }
           }
         }
       }

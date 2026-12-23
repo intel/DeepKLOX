@@ -6,7 +6,7 @@ on:
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
   push:
-    branches: [main, dev/preview-opensource]
+    branches: [main, dev/preview-opensource, sync/initial-release]
   workflow_dispatch:
     inputs:
       pr_number:
@@ -102,7 +102,7 @@ jobs:
                 skipReason = 'PR is a draft; CI runs when it is marked ready for review';
               } else if (pr.title.toLowerCase().includes('wip')) {
                 skipReason = 'PR title contains WIP';
-              } else if (!['main', 'dev/preview-opensource'].includes(baseRef)) {
+              } else if (!['main', 'dev/preview-opensource', 'sync/initial-release'].includes(baseRef)) {
                 skipReason = 'PR does not target a supported CI branch';
               }
 
@@ -388,7 +388,7 @@ jobs:
       - name: Build or reuse merge Docker image
         id: image
         env:
-          BASE_IMAGE: pytorch/manylinux2_28-builder:xpu-v2.16.0-rc2
+          BASE_IMAGE: pytorch/manylinux2_28-builder:xpu-v2.16.0-rc4
           IGC_RUNTIME_IMAGE: ubuntu:24.04
           CACHE_VERSION: ${{ vars.DEEPKLOX_IMAGE_CACHE_VERSION || 'v1' }}
         run: |

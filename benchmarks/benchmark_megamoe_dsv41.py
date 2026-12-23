@@ -179,6 +179,8 @@ def make_set(seed: int, need_shared: bool, need_router: bool):
             num_experts=E,
             gemm1_clamp_limit=SWIGLU_LIMIT,
         )
+        if hasattr(moe, "prepack_weights"):
+            moe.prepack_weights()
         st.update(
             moe=moe,
             w13=moe.w13.data.view(torch.uint8),

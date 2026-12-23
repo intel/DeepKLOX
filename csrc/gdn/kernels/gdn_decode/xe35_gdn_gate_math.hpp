@@ -10,6 +10,7 @@
 #pragma once
 
 #include <sycl/sycl.hpp>
+#include "gdn/kernels/xe35_bf16.hpp"
 
 #include <cute/config.hpp>
 
@@ -30,7 +31,8 @@ CUTE_DEVICE float act_softplus(float x) {
 // Stable sigmoid: exp's argument is never positive, so it cannot overflow.
 CUTE_DEVICE float act_sigmoid(float x) {
   const float z = sycl::exp(-sycl::fabs(x));
-  return x >= 0.0f ? 1.0f / (1.0f + z) : z / (1.0f + z);
+  // One reciprocal for both signs of x.
+  return (x >= 0.0f ? 1.0f : z) * sycl::native::recip(1.0f + z);
 }
 
 // -exp(A_log) of a v-head; the kernels compute it once, outside the tokens.
@@ -50,7 +52,7 @@ CUTE_DEVICE float inv_l2norm(float sum_sq) { return sycl::rsqrt(sum_sq + eps); }
 template <int kTokens, class GateT>
 CUTE_DEVICE float gather_gate(int lane, GateT const* a, GateT const* b, int64_t index) {
   GateT const* const src = lane < kTokens ? a : b;
-  return static_cast<float>(src[index]);
+  return to_float(src[index]);
 }
 
 /* Every lane takes the alpha and beta of each token from the lanes of gather_gate's layout;

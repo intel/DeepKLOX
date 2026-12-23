@@ -192,7 +192,8 @@ std::vector<at::Tensor> add_rms_norm_mxfp4_quant(
 std::vector<torch::Tensor> fused_norm_rope_quant(
         torch::Tensor, const torch::Tensor&, const torch::Tensor&,
         const torch::Tensor&, double, const c10::optional<torch::Tensor>&,
-        const std::string&);
+      const std::string&, bool, const c10::optional<std::string>&, int64_t,
+      const c10::optional<int64_t>&);
 at::Tensor head_rms_norm_forward(
         at::Tensor, const at::Tensor&, int64_t, int64_t, double);
 std::tuple<at::Tensor, at::Tensor> head_rms_norm_dynamic_quant_forward(
@@ -303,7 +304,8 @@ void sageattn_v2_fwd(
     int64_t precision,
     at::Tensor lse,
     at::Tensor qk_rotation_signs,
-    at::Tensor qk_rotation_mask);
+    at::Tensor qk_rotation_mask,
+    bool bf16_scores);
 
 // Per-tensor MXFP8 quantizer. kind: 0 = Q, 1 = K, 2 = V, 3 = Q and K fused.
 // Returns {payload, scale, v_mean} for one operand (v_mean empty for Q/K), or
@@ -345,6 +347,7 @@ void sageattn_v2_mxfp8_attend_fwd(
     bool is_causal,
     float softmax_scale,
     bool smooth_v,
+    bool bf16_scores,
     at::Tensor lse);
 #endif  // DEEPKLOX_ENABLED_SAGEATTN_V2
 
@@ -664,6 +667,13 @@ std::vector<at::Tensor> flash_mla_sparse_attn_prefill_interface(
     const std::optional<at::Tensor> &extra_indices,
     const std::optional<at::Tensor> &extra_topk_length,
     const std::optional<at::Tensor> &lse = std::nullopt);
+
+std::vector<at::Tensor> flash_mla_window_prefill_interface(
+    const at::Tensor &q, const at::Tensor &kv_cache,
+    const at::Tensor &block_table, const at::Tensor &cu_seqlens_q,
+    const at::Tensor &seq_lens, int64_t window, double sm_scale,
+    const std::optional<at::Tensor> &attn_sink,
+    const std::optional<at::Tensor> &out);
 #endif
 
 #ifdef DEEPKLOX_ENABLED_KERNELS_SPARSE_MLA_DECODE
@@ -1059,38 +1069,31 @@ void moe_softmax_topk(
         const bool renormalize,
         const c10::optional<at::Tensor>& bias);
 
-void megamoe_decode(
-        const torch::Tensor& x,
-        const torch::Tensor& logits,
-        const torch::Tensor& w13,
-        const torch::Tensor& w13_scale,
-        const torch::Tensor& w2,
-        const torch::Tensor& w2_scale,
-        torch::Tensor& out,
-        torch::Tensor& act,
-        torch::Tensor& y,
-        torch::Tensor& sync,
-        bool renormalize,
-        double routed_scaling_factor,
-        int64_t workers,
-        const std::optional<at::Tensor>& router_w,
-        const std::optional<at::Tensor>& shared_w13,
-        const std::optional<at::Tensor>& shared_w2,
-        const std::optional<at::Tensor>& shared_gate,
-        const std::optional<at::Tensor>& topk_ids,
-        const std::optional<at::Tensor>& topk_weights,
-        const std::optional<at::Tensor>& x_scale,
-        const std::optional<double>& swiglu_limit,
-        const std::optional<at::Tensor>& shared_w13_scale,
-        const std::optional<at::Tensor>& shared_w2_scale,
-        const std::optional<at::Tensor>& router_bias,
-        int64_t expert_start,
-        const std::optional<at::Tensor>& router_x,
-        int64_t shared_mod,
-        int64_t shared_rem,
-        const std::optional<at::Tensor>& shared_expert,
-        int64_t router_scoring,
-        bool clamp_shared);
+void megamoe_decode(const torch::Tensor &x, const torch::Tensor &logits,
+                    const torch::Tensor &w13, const torch::Tensor &w13_scale,
+                    const torch::Tensor &w2, const torch::Tensor &w2_scale,
+                    torch::Tensor &out, torch::Tensor &act, torch::Tensor &y,
+                    torch::Tensor &sync, bool renormalize,
+                    double routed_scaling_factor, int64_t workers,
+                    const std::optional<at::Tensor> &router_w,
+                    const std::optional<at::Tensor> &shared_w13,
+                    const std::optional<at::Tensor> &shared_w2,
+                    const std::optional<at::Tensor> &shared_gate,
+                    const std::optional<at::Tensor> &topk_ids,
+                    const std::optional<at::Tensor> &topk_weights,
+                    const std::optional<at::Tensor> &x_scale,
+                    const std::optional<double> &swiglu_limit,
+                    const std::optional<at::Tensor> &shared_w13_scale,
+                    const std::optional<at::Tensor> &shared_w2_scale,
+                    const std::optional<at::Tensor> &router_bias,
+                    int64_t expert_start,
+                    const std::optional<at::Tensor> &router_x,
+                    int64_t shared_mod, int64_t shared_rem,
+                    const std::optional<at::Tensor> &shared_expert,
+                    int64_t router_scoring, bool clamp_shared,
+                    const std::optional<at::Tensor> &is_padding,
+                    const std::optional<at::Tensor> &bias13,
+                    const std::optional<at::Tensor> &bias2, bool is_per_expert);
 
 std::vector<std::tuple<std::string, int64_t, int64_t, int64_t, int64_t>>
 megamoe_kernel_check();
@@ -1137,6 +1140,17 @@ void moe_permute(
         at::Tensor& permuted_idx,
         at::Tensor& workspace,
         const c10::optional<at::Tensor>& expert_scale_desc);
+void moe_a_scale_desc(
+        const at::Tensor& m_counts,
+        int64_t total_rows,
+        int64_t scale_k,
+        int64_t scale_bytes,
+        at::Tensor& expert_scale_desc);
+void moe_pack_a_scales(
+        const at::Tensor& a_scale,
+        const at::Tensor& m_counts,
+        at::Tensor& out,
+        at::Tensor& expert_scale_desc);
 void moe_unpermute(
         const at::Tensor& permuted_hidden_states,
         const at::Tensor& topk_weights,
@@ -1190,7 +1204,11 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
                   pybind11::arg("k_weight"), pybind11::arg("cos_sin"),
                   pybind11::arg("epsilon"),
                   pybind11::arg("positions") = c10::nullopt,
-                  pybind11::arg("ring_precision") = "mxfp4");
+                  pybind11::arg("ring_precision") = "mxfp4",
+                  pybind11::arg("smooth_v") = false,
+                  pybind11::arg("qk_rotation") = "none",
+                  pybind11::arg("rotation_seed") = 42,
+                  pybind11::arg("valid_kv_len") = c10::nullopt);
           m.def("head_rms_norm_forward", &FLASH_NAMESPACE::head_rms_norm_forward);
           m.def("head_rms_norm_dynamic_quant_forward",
                   &FLASH_NAMESPACE::head_rms_norm_dynamic_quant_forward,
@@ -1319,6 +1337,9 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
               py::arg("return_softmax_lse") = false,
               py::arg("extra_kv") = py::none(), py::arg("extra_indices") = py::none(), py::arg("extra_topk_length") = py::none(),
               py::arg("lse") = py::none());
+        m.def("mla_window_prefill_fwd",
+              &FLASH_NAMESPACE::flash_mla_window_prefill_interface,
+              "Sliding-window MLA prefill over a paged fp8_ds_mla cache");
 #endif
 #ifdef DEEPKLOX_ENABLED_KERNELS_SPARSE_MLA_DECODE
         m.def("sparse_decode_fwd", &FLASH_NAMESPACE::flash_mla_sparse_attn_decode_interface, "Sparse attention decode interface",
@@ -1375,6 +1396,14 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
               py::arg("checkpoint_cu_starts") = py::none(),
               py::arg("checkpoint_indices") = py::none(),
               py::arg("checkpoint_every_n_tokens") = 0);
+#ifdef DEEPKLOX_ENABLED_KERNELS_CAUSAL_CONV1D
+        m.def("kda_prefill_with_conv", &::kda_prefill_with_conv,
+              "KDA short conv + prefill over a fused qkv projection");
+#endif
+        m.def("kda_mask_state_indices", &::kda_mask_state_indices,
+              "KDA slot indices bounded to a pool (-1 outside)");
+        m.def("kda_flashkda_built", &FLASH_NAMESPACE::flash_kda_built,
+              "Whether this build contains the FlashKDA kernels");
         m.def("kda_decode", &::kda_decode, "KDA single-token decode");
         m.def("kda_mtp", &::kda_mtp,
               "KDA speculative-decoding (MTP verify) recurrent step");
@@ -1393,6 +1422,10 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
             "hc_combine_norm",
             &hc_combine_norm,
             "HyperConnection combine and grouped norm");
+        m.def(
+            "hc_up_gate_mix",
+            &hc_up_gate_mix,
+            "HyperConnection up projection, sigmoid gate and stream mix");
 #endif
 #ifdef DEEPKLOX_ENABLED_KERNELS_PLE
         m.def(
@@ -1439,7 +1472,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
               py::arg("out") = std::nullopt, py::arg("k_scale") = std::nullopt,
               py::arg("v_scale") = std::nullopt,
               py::arg("output_gate") = std::nullopt,
-              py::arg("round_before_gate") = false);
+              py::arg("round_before_gate") = false,
+              py::arg("blocks_ascending") = false);
         m.def("qsa_mqa_paged", &FLASH_NAMESPACE::qsa_mqa_paged,
               "QSA indexer scoring over a paged compressed-key cache",
               py::arg("q"), py::arg("k_cache"), py::arg("page_table"),
@@ -1523,7 +1557,9 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
               "Fused SwiGLU + smooth scale + per-token dynamic quantization",
               pybind11::arg("tokens"), pybind11::arg("smooth_scale"),
               pybind11::arg("expert_ids"), pybind11::arg("quant_tokens"),
-              pybind11::arg("per_token_scale"));
+              pybind11::arg("per_token_scale"),
+              pybind11::arg("expert_scale_desc") = pybind11::none(),
+              pybind11::arg("group_size") = 0);
         m.def("scale_dynamic_quant_forward",
               &FLASH_NAMESPACE::scale_dynamic_quant_forward,
               "Scale dynamic quantization (Xe3P/CRI)");
@@ -1536,26 +1572,44 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
               "Group routed tokens by expert for moe_gemm (Xe3P)");
         m.def("moe_unpermute", &FLASH_NAMESPACE::moe_unpermute,
               "Restore token order with fused top-K weighting and reduction (Xe3P)");
+        m.def("moe_a_scale_desc", &FLASH_NAMESPACE::moe_a_scale_desc,
+              "Per-expert row and padded A-scale block starts for moe_gemm (Xe3P)");
+        m.def("moe_pack_a_scales", &FLASH_NAMESPACE::moe_pack_a_scales,
+              "Pack expert-grouped A scales into moe_gemm's padded surface on the device (Xe3P)");
         m.def("moe_permute_workspace_size", &FLASH_NAMESPACE::moe_permute_workspace_size,
               "int32 elements of moe_permute workspace for (max_routes, num_local_experts)");
         m.def("moe_softmax_topk", &FLASH_NAMESPACE::moe_softmax_topk,
               "Fused MoE softmax and top-k selection (Xe3P/CRI)");
         m.def("megamoe_decode", &FLASH_NAMESPACE::megamoe_decode,
-              "MegaMOE: MoE block decode (router, top-k, routed and shared experts) in one kernel (Xe3P/CRI)",
-              pybind11::arg("x"), pybind11::arg("logits"), pybind11::arg("w13"), pybind11::arg("w13_scale"),
-              pybind11::arg("w2"), pybind11::arg("w2_scale"), pybind11::arg("out"), pybind11::arg("act"),
-              pybind11::arg("y"), pybind11::arg("sync"), pybind11::arg("renormalize"),
+              "MegaMOE: MoE block decode (router, top-k, routed and shared "
+              "experts) in one kernel (Xe3P/CRI)",
+              pybind11::arg("x"), pybind11::arg("logits"), pybind11::arg("w13"),
+              pybind11::arg("w13_scale"), pybind11::arg("w2"),
+              pybind11::arg("w2_scale"), pybind11::arg("out"),
+              pybind11::arg("act"), pybind11::arg("y"), pybind11::arg("sync"),
+              pybind11::arg("renormalize"),
               pybind11::arg("routed_scaling_factor"), pybind11::arg("workers"),
-              pybind11::arg("router_w") = pybind11::none(), pybind11::arg("shared_w13") = pybind11::none(),
-              pybind11::arg("shared_w2") = pybind11::none(), pybind11::arg("shared_gate") = pybind11::none(),
-              pybind11::arg("topk_ids") = pybind11::none(), pybind11::arg("topk_weights") = pybind11::none(),
-              pybind11::arg("x_scale") = pybind11::none(), pybind11::arg("swiglu_limit") = pybind11::none(),
-              pybind11::arg("shared_w13_scale") = pybind11::none(), pybind11::arg("shared_w2_scale") = pybind11::none(),
-              pybind11::arg("router_bias") = pybind11::none(), pybind11::arg("expert_start") = 0,
-              pybind11::arg("router_x") = pybind11::none(), pybind11::arg("shared_mod") = 0,
-              pybind11::arg("shared_rem") = 0, pybind11::arg("shared_expert") = pybind11::none(),
+              pybind11::arg("router_w") = pybind11::none(),
+              pybind11::arg("shared_w13") = pybind11::none(),
+              pybind11::arg("shared_w2") = pybind11::none(),
+              pybind11::arg("shared_gate") = pybind11::none(),
+              pybind11::arg("topk_ids") = pybind11::none(),
+              pybind11::arg("topk_weights") = pybind11::none(),
+              pybind11::arg("x_scale") = pybind11::none(),
+              pybind11::arg("swiglu_limit") = pybind11::none(),
+              pybind11::arg("shared_w13_scale") = pybind11::none(),
+              pybind11::arg("shared_w2_scale") = pybind11::none(),
+              pybind11::arg("router_bias") = pybind11::none(),
+              pybind11::arg("expert_start") = 0,
+              pybind11::arg("router_x") = pybind11::none(),
+              pybind11::arg("shared_mod") = 0, pybind11::arg("shared_rem") = 0,
+              pybind11::arg("shared_expert") = pybind11::none(),
               pybind11::arg("router_scoring") = -1,
-              pybind11::arg("clamp_shared") = true);
+              pybind11::arg("clamp_shared") = true,
+              pybind11::arg("is_padding") = pybind11::none(),
+              pybind11::arg("bias13") = pybind11::none(),
+              pybind11::arg("bias2") = pybind11::none(),
+              pybind11::arg("is_per_expert") = false);
         // The former name, kept for callers that have not moved yet.
         m.attr("megamoe_decode_mxfp4") = m.attr("megamoe_decode");
         m.def("megamoe_kernel_check", &FLASH_NAMESPACE::megamoe_kernel_check,
@@ -1725,11 +1779,11 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
                  at::Tensor& o, int layout_code, bool is_causal,
                  float softmax_scale, bool smooth_v, int64_t precision,
                  at::Tensor lse, at::Tensor qk_rotation_signs,
-                 at::Tensor qk_rotation_mask) {
+                 at::Tensor qk_rotation_mask, bool bf16_scores) {
                 FLASH_NAMESPACE::sageattn_v2_fwd(
                     q, k, v, o, layout_code, is_causal, softmax_scale,
                     smooth_v, precision, lse, qk_rotation_signs,
-                    qk_rotation_mask);
+                    qk_rotation_mask, bf16_scores);
               },
               "SageAttention V2 forward (FP8 / MXFP8, optional V smooth, fused rh128 Q/K rotation)",
               pybind11::arg("q"), pybind11::arg("k"), pybind11::arg("v"),
@@ -1737,7 +1791,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
               pybind11::arg("is_causal"), pybind11::arg("softmax_scale"),
               pybind11::arg("smooth_v"), pybind11::arg("precision"),
               pybind11::arg("lse"), pybind11::arg("qk_rotation_signs"),
-              pybind11::arg("qk_rotation_mask") = at::Tensor());
+              pybind11::arg("qk_rotation_mask") = at::Tensor(),
+              pybind11::arg("bf16_scores") = false);
         // kind 3 fuses Q and K into one launch; `partner` carries K.
         m.def("sageattn_mxfp8_quantize",
               [](const at::Tensor& x, int64_t kind, bool nhd, int64_t batch,
@@ -1774,11 +1829,12 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
                  const at::Tensor& v_data, const at::Tensor& v_scale,
                  const at::Tensor& v_mean, at::Tensor& o, int64_t layout_code,
                  int64_t heads_kv, int64_t kv_seq_len, bool is_causal,
-                 float softmax_scale, bool smooth_v, at::Tensor lse) {
+                 float softmax_scale, bool smooth_v, bool bf16_scores,
+                 at::Tensor lse) {
                 FLASH_NAMESPACE::sageattn_v2_mxfp8_attend_fwd(
                     q_data, q_scale, k_data, k_scale, v_data, v_scale, v_mean,
                     o, layout_code, heads_kv, kv_seq_len, is_causal,
-                    softmax_scale, smooth_v, lse);
+                    softmax_scale, smooth_v, bf16_scores, lse);
               },
               "SageAttention V2 MXFP8 attention over per-tensor-quantized "
               "operands; no quantizer, no FP32 staging (CRI)",
@@ -1789,6 +1845,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
               pybind11::arg("layout_code"), pybind11::arg("heads_kv"),
               pybind11::arg("kv_seq_len"), pybind11::arg("is_causal"),
               pybind11::arg("softmax_scale"), pybind11::arg("smooth_v"),
+              pybind11::arg("bf16_scores") = false,
               pybind11::arg("lse") = at::Tensor());
 #endif  // DEEPKLOX_ENABLED_SAGEATTN_V2
 #if defined(DEEPKLOX_ENABLED_SAGEATTN_V3_HYBRID)

@@ -1,5 +1,6 @@
 # Copyright (C) 2026 Intel Corporation, All rights reserved.
 # SPDX-License-Identifier: BSD-3-Clause
+import os
 import torch
 import pytest
 from .utils import get_scope_params
@@ -695,3 +696,143 @@ def test_flash_mla_sparse_prefill_fp8_raw512_rejects_strided_or_misaligned():
     assert misaligned.is_contiguous() and misaligned.data_ptr() % 16 == 8
     with pytest.raises(RuntimeError, match="aligned"):
         run(misaligned)
+
+
+V4_BF16_FULL_SCOPE_PARAMS = {
+    "cases": [
+        (512, 16, 4, 512, 1),  # SplitK BF16_512 h_q=16
+        (512, 32, 4, 512, 1),  # SplitK BF16_512 h_q=32
+        (512, 64, 4, 512, 1),  # SplitK BF16_512
+        (512, 128, 4, 512, 1),  # SplitK BF16_512 h_q=128
+        (512, 16, 80, 512, 1),  # HSplit narrow h_q=16 BF16_512
+        (512, 32, 80, 512, 2),  # HSplit narrow h_q=32 + strided BF16_512 KV
+        (512, 64, 80, 512, 1),  # HSplit IntraCore32 BF16_512
+        (512, 128, 40, 256, 2),  # HSplit h_q=128 + strided BF16_512 KV
+        (576, 16, 4, 512, 1),  # SplitK BF16_576 h_q=16
+        (576, 32, 4, 512, 1),  # SplitK BF16_576 h_q=32
+        (576, 16, 160, 512, 1),  # HSplit narrow h_q=16 BF16_576
+        (576, 32, 120, 512, 2),  # HSplit narrow h_q=32 + strided BF16_576 KV
+    ],
+    "reject_multi_kv": [
+        (d_qk, h_q, s_q)
+        for d_qk in (512, 576)
+        for h_q, s_q in ((16, 4), (32, 4), (64, 4), (64, 80))
+    ],
+}
+V4_BF16_CI_SCOPE_PARAMS = {
+    "cases": [
+        (512, 16, 4, 512, 1),  # SplitK BF16_512 h_q=16
+        (512, 64, 80, 512, 1),  # HSplit IntraCore32 BF16_512
+        (512, 128, 40, 256, 2),  # HSplit h_q=128 + strided BF16_512 KV
+        (576, 16, 4, 512, 1),  # SplitK BF16_576 h_q=16
+        (576, 16, 160, 512, 1),  # HSplit narrow h_q=16 BF16_576
+        (576, 32, 120, 512, 2),  # HSplit narrow h_q=32 + strided BF16_576 KV
+    ],
+    "reject_multi_kv": [(512, 16, 4), (576, 16, 80)],
+}
+V4_BF16_ACTIVE_SCOPE_PARAMS = get_scope_params(
+    {"default": V4_BF16_FULL_SCOPE_PARAMS},
+    {"default": V4_BF16_CI_SCOPE_PARAMS},
+)
+
+
+@pytest.mark.parametrize(
+    "d_qk,h_q,s_q,topk,kv_step",
+    V4_BF16_ACTIVE_SCOPE_PARAMS["cases"],
+)
+def test_flash_mla_v4_bf16_hsplit_and_splitk(d_qk, h_q, s_q, topk, kv_step):
+    """Flat BF16 d_qk in {512, 576} sparse prefill routed through bf16_hsplit
+    (wide + narrow h_q=16/32) and Split-K with per-head attn_sink, topk_length
+    (including 0 / lonely query), and strided 16-byte-aligned KV rows."""
+    import deepklox
+    from deepklox import flash_mla_sparse_fwd
+
+    if not deepklox._C.is_xe3p():
+        pytest.skip("V4 BF16 sparse prefill needs an Xe3P device")
+    device = "xpu"
+    torch.manual_seed(3601 + d_qk + h_q + s_q + kv_step)
+    s_kv, d_v = 2048, 512
+    sm_scale = d_qk**-0.5
+
+    q = torch.randn((s_q, h_q, d_qk), device=device, dtype=torch.bfloat16) * 0.4
+    kv_base = (
+        torch.randn((s_kv * kv_step, 1, d_qk), device=device, dtype=torch.bfloat16)
+        * 0.4
+    )
+    kv = kv_base[::kv_step]
+    indices = torch.randint(0, s_kv, (s_q, 1, topk), device=device, dtype=torch.int32)
+    topk_length = torch.randint(1, topk + 1, (s_q,), device=device, dtype=torch.int32)
+    topk_length[0] = 0  # lonely query: out == 0, lse == +inf, max_logits == -inf
+    attn_sink = torch.linspace(-1.5, 2.0, h_q, device=device, dtype=torch.float32)
+
+    with torch.profiler.profile(
+        activities=[torch.profiler.ProfilerActivity.XPU]
+    ) as prof:
+        out, max_logits, lse = flash_mla_sparse_fwd(
+            q,
+            kv,
+            indices,
+            sm_scale,
+            d_v=d_v,
+            attn_sink=attn_sink,
+            topk_length=topk_length,
+            return_softmax_lse=True,
+        )
+        torch.xpu.synchronize()
+    kernel_names = [e.key for e in prof.key_averages()]
+    disable_fused = os.environ.get(
+        "DEEPKLOX_SPARSE_PREFILL_DISABLE_FUSED", ""
+    ).startswith("1")
+    disable_v4 = os.environ.get("DEEPKLOX_SPARSE_PREFILL_V4", "").startswith("0")
+    disable_splitk = os.environ.get(
+        "DEEPKLOX_SPARSE_PREFILL_V4_SPLITK", ""
+    ).startswith("0")
+    cores = torch.xpu.get_device_properties(device).gpu_subslice_count
+    units = s_q * max(1, h_q // 64)
+    tiles = (topk + 31) // 32
+    splitk_fallback = (
+        disable_splitk
+        and 4 * units < 3 * cores
+        and tiles > 4 * max(units - 1, 1)
+    )
+    ran_v4e = any(
+        "FlashMlaBf16HSplit" in n or "FlashMlaSplitK1Kernel" in n
+        for n in kernel_names
+    )
+    if not disable_v4 and not disable_fused and not splitk_fallback:
+        assert ran_v4e, kernel_names
+
+    ref_out, _, ref_max_logits, ref_lse = reference_mla_sparse_prefill(
+        q, kv, indices, sm_scale, d_v, topk_length=topk_length, attn_sink=attn_sink
+    )
+    if not ran_v4e:
+        # Legacy prefill fallbacks (used when V4, fused prefill, or V4 Split-K
+        # small-grid dispatch is disabled) write a finite negative sentinel for
+        # lonely rows (topk_length == 0); check non-empty rows for max_logits.
+        torch.testing.assert_close(
+            max_logits[1:], ref_max_logits[1:], atol=1e-3, rtol=1e-3
+        )
+    else:
+        torch.testing.assert_close(max_logits, ref_max_logits, atol=1e-3, rtol=1e-3)
+    torch.testing.assert_close(lse, ref_lse, atol=1e-3, rtol=1e-3)
+    torch.testing.assert_close(out, ref_out, atol=1e-2, rtol=1e-2)
+
+
+@pytest.mark.parametrize("d_qk,h_q,s_q", V4_BF16_ACTIVE_SCOPE_PARAMS["reject_multi_kv"])
+def test_flash_mla_v4_bf16_rejects_multi_kv_head(d_qk, h_q, s_q):
+    """Flat BF16 V4 gate must require h_kv == 1 so multi-KV-head inputs reach
+    the existing rejection instead of silently reading only KV head 0."""
+    import deepklox
+    from deepklox import flash_mla_sparse_fwd
+
+    if not deepklox._C.is_xe3p():
+        pytest.skip("V4 BF16 sparse prefill needs an Xe3P device")
+    device = "xpu"
+    h_kv, s_kv, topk = 2, 64, 32
+    q = torch.randn((s_q, h_q, d_qk), device=device, dtype=torch.bfloat16)
+    kv = torch.randn((s_kv, h_kv, d_qk), device=device, dtype=torch.bfloat16)
+    indices = torch.randint(
+        0, s_kv, (s_q, h_kv, topk), device=device, dtype=torch.int32
+    )
+    with pytest.raises(RuntimeError, match="h_kv"):
+        flash_mla_sparse_fwd(q, kv, indices, d_qk**-0.5, d_v=512)

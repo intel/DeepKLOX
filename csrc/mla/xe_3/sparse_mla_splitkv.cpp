@@ -154,6 +154,8 @@ struct PrefillReduceAdapter {
     CUTLASS_DEVICE
     static float load_max_logits(const Params& params,
                                  const ReduceCoord& coord, int split) {
+        if (params.max_logits_accum == nullptr)
+            return -INFINITY;
         return params.max_logits_accum[
             static_cast<int64_t>(split)
                 * params.stride_max_logits_accum_split
@@ -168,8 +170,10 @@ struct PrefillReduceAdapter {
         const int64_t offset =
             static_cast<int64_t>(coord.seq_idx) * params.h_q
             + coord.head_idx;
-        params.lse[offset] = merged_lse;
-        params.max_logits[offset] = max_logits;
+        if (params.lse != nullptr)
+            params.lse[offset] = merged_lse;
+        if (params.max_logits != nullptr)
+            params.max_logits[offset] = max_logits;
     }
 
     CUTLASS_DEVICE

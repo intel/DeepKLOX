@@ -30,7 +30,8 @@
  ***************************************************************************************************/
 
 /*! \file
-    \brief The mid decision's generated data: the swept table and the fitted formula. */
+    \brief The mid decision's data: the swept table, the fitted formula, the dtype defaults
+   and the (N,K) overrides. Shared by the main picker and mxfp4_down. */
 
 #pragma once
 
@@ -38,6 +39,7 @@
 #include <cstdint>
 #include <iterator>
 
+#include "grouped_gemm/xe_3/kernels/moe_grouped_gemm/collective/greedy_tile_rules.hpp"  // kernel::MidMask
 #include "grouped_gemm/xe_3/kernels/moe_grouped_gemm/runner/moe_api.hpp"            // MemoryConfig
 #include "grouped_gemm/xe_3/kernels/moe_grouped_gemm/runner/moe_setup_inputs.hpp"   // ScaleKind
 
@@ -1360,6 +1362,84 @@ inline constexpr MidFormula kMidFormulas[] = {
         {-1.73845f, -1.36016f, -0.320298f, 1.3812f, 0.250856f, 1.12388f, 0.108349f, 1.39564f, 2.3714f, 2.27312f, 1.00475f},  // [641,705): 758 points
         {0.0170196f, -2.40859f, -2.44514f, 0.991153f, 0.255132f, 0.947221f, -0.226466f, 1.70724f, 1.25467f, 1.62052f, 0.624548f},  // [705,761): 514 points
     }},
+};
+
+struct MidMaskDefault {
+  ScaleKind scale_kind;
+  int elem_bits;
+  int weight_bits;
+  int min_k;           // K gate: below it mid's per-tile overhead does not amortize, mid OFF
+  deepklox::moe::kernel::MidMask mask;
+};
+// One bit of deepklox::moe::kernel::MidMask covers an 8-row M bucket starting at M=129 (kMidMaskFirstM,
+// kMidMaskRowsPerBit, greedy_tile_rules.hpp): bit b is set for M in [129 + 8*b, 129 + 8*(b+1)).
+// The masks below come from the mid-tiling tuning sweep; each row's trailing `// [a,b)`
+// comment is the M range the row's bits set.
+// The dtypes without a formula (kMidFormulas).
+inline constexpr MidMaskDefault kMidMaskDefaults[] = {
+    {ScaleKind::BlockFp8, 8, 8, 2048, {0x0000000000ffffff, 0}}, // [129,321), the pre-sweep window
+};
+struct MidMaskOverride {
+  ScaleKind scale_kind;
+  int elem_bits;
+  int N;
+  int K;
+  deepklox::moe::kernel::MidMask mask;   // the comment after each row says which M/e it covers
+};
+// One table per memory configuration: the masks do not carry over between the two.
+// Per (N,K) a window [min,max) is stored as a mask, one bit per 8 M/e, each bit taking the
+// window's answer at its last row.
+inline constexpr MidMaskOverride kMidMaskOverridesLargeMemory[] = {
+    // bf16
+    {ScaleKind::Plain, 16, 1536, 1536, {0xffffffffffffffff, 0x7fff}},   // [129,761)
+    {ScaleKind::Plain, 16, 1536, 4096, {0xffffffffffffffff, 0x7fff}},   // [129,761)
+    {ScaleKind::Plain, 16, 2048, 4096, {0xff807fffffffffff, 0x001f}},   // [129,681) minus [505,569)
+    {ScaleKind::Plain, 16, 2560, 3584, {0xffffffffffffffff, 0x001f}},   // [129,681)
+    {ScaleKind::Plain, 16, 3072, 1536, {0xff8000007fffffff, 0x7fff}},   // [129,761) minus [377,569)
+    {ScaleKind::Plain, 16, 3072, 4096, {0xffffff807fffffff, 0x7fff}},   // [129,761) minus [377,441)
+    {ScaleKind::Plain, 16, 3584, 1280, {0xffffffffffffffff, 0x007f}},   // [129,697)
+    {ScaleKind::Plain, 16, 4096, 1536, {0x7ffffffe7fffffff, 0x0000}},   // [129,633) minus [377,393)
+    {ScaleKind::Plain, 16, 4096, 2048, {0x7f807fffffffffff, 0x0000}},   // [129,633) minus [505,569)
+    {ScaleKind::Plain, 16, 4096, 4096, {0xff807fffffffffff, 0x001f}},   // [129,681) minus [505,569)
+    // fp8_tensor
+    {ScaleKind::Tensor, 8, 1536, 1536, {0x7fffffffffffffff, 0x7f80}},   // [129,761) minus [633,697)
+    {ScaleKind::Tensor, 8, 1536, 4096, {0xffffffffffffffff, 0x001f}},   // [129,681)
+    {ScaleKind::Tensor, 8, 2048, 4096, {0x7f807fffffffffff, 0x0000}},   // [129,633) minus [505,569)
+    {ScaleKind::Tensor, 8, 2560, 1536, {0xffffffffffffffff, 0x7fff}},   // [129,761)
+    {ScaleKind::Tensor, 8, 2560, 3584, {0xffffffffffffffff, 0x001f}},   // [129,681)
+    {ScaleKind::Tensor, 8, 2560, 4096, {0xffffffffff807fff, 0x001f}},   // [129,681) minus [249,313)
+    {ScaleKind::Tensor, 8, 3072, 1536, {0xff8000007fffffff, 0x7fff}},   // [129,761) minus [377,569)
+    {ScaleKind::Tensor, 8, 3072, 4096, {0xff8000007fffffff, 0x7fff}},   // [129,761) minus [377,569)
+    {ScaleKind::Tensor, 8, 3584, 1280, {0x7fffff9fffffffff, 0x0000}},   // [129,633) minus [425,441)
+    {ScaleKind::Tensor, 8, 4096, 1536, {0x7f8000007fffffff, 0x0000}},   // [129,633) minus [377,569)
+    {ScaleKind::Tensor, 8, 4096, 2048, {0x7fffffff7fffffff, 0x0000}},   // [129,633) minus [377,385)
+    {ScaleKind::Tensor, 8, 4096, 4096, {0x7f807fffffffffff, 0x0000}},   // [129,633) minus [505,569)
+};
+inline constexpr MidMaskOverride kMidMaskOverridesSmallMemory[] = {
+    // bf16
+    {ScaleKind::Plain, 16, 1536, 1536, {0x7fffffffffffffff, 0x7fc0}},   // [129,761) minus [633,689)
+    {ScaleKind::Plain, 16, 1536, 4096, {0xffffffff807fffff, 0x001f}},   // [129,681) minus [313,377)
+    {ScaleKind::Plain, 16, 2048, 4096, {0xffffffff7fffffff, 0x001f}},   // [129,681) minus [377,385)
+    {ScaleKind::Plain, 16, 2560, 3584, {0xffffffffffffffff, 0x7fff}},   // [129,761)
+    {ScaleKind::Plain, 16, 3072, 1536, {0xffff8000ffffffff, 0x7fff}},   // [129,761) minus [385,505)
+    {ScaleKind::Plain, 16, 3072, 4096, {0xffff8000ffffffff, 0x001f}},   // [129,681) minus [385,505)
+    {ScaleKind::Plain, 16, 3584, 1280, {0xffffffffffffffff, 0x001f}},   // [129,681)
+    {ScaleKind::Plain, 16, 4096, 1536, {0x7f807fffffffffff, 0x0000}},   // [129,633) minus [505,569)
+    {ScaleKind::Plain, 16, 4096, 2048, {0x7f807fffffffffff, 0x0000}},   // [129,633) minus [505,569)
+    {ScaleKind::Plain, 16, 4096, 4096, {0xff807fffffffffff, 0x001f}},   // [129,681) minus [505,569)
+    // fp8_tensor
+    {ScaleKind::Tensor, 8, 1536, 1536, {0x7fffffffffffffff, 0x7fc0}},   // [129,761) minus [633,689)
+    {ScaleKind::Tensor, 8, 1536, 4096, {0xffffffffffffffff, 0x001f}},   // [129,681)
+    {ScaleKind::Tensor, 8, 2048, 4096, {0x7fffffffffffffff, 0x0000}},   // [129,633)
+    {ScaleKind::Tensor, 8, 2560, 1536, {0x7fffffffffffffff, 0x7fc0}},   // [129,761) minus [633,689)
+    {ScaleKind::Tensor, 8, 2560, 3584, {0xffffffffffffffff, 0x001f}},   // [129,681)
+    {ScaleKind::Tensor, 8, 2560, 4096, {0xffffffffffffffff, 0x001f}},   // [129,681)
+    {ScaleKind::Tensor, 8, 3072, 1536, {0xffffffff807fffff, 0x7fff}},   // [129,761) minus [313,377)
+    {ScaleKind::Tensor, 8, 3072, 4096, {0xffff8000ffffffff, 0x7fff}},   // [129,761) minus [385,505)
+    {ScaleKind::Tensor, 8, 3584, 1280, {0x7fffffff807fffff, 0x0000}},   // [129,633) minus [313,377)
+    {ScaleKind::Tensor, 8, 4096, 1536, {0x7f8000007fffffff, 0x0000}},   // [129,633) minus [377,569)
+    {ScaleKind::Tensor, 8, 4096, 2048, {0x7f807fffffffffff, 0x0000}},   // [129,633) minus [505,569)
+    {ScaleKind::Tensor, 8, 4096, 4096, {0x7f807fffffffffff, 0x0000}},   // [129,633) minus [505,569)
 };
 
 }  // namespace deepklox::moe

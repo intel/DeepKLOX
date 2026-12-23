@@ -14,21 +14,21 @@ Unless noted otherwise, examples below use `uv pip install --no-build-isolation 
 
 Notes:
 
-- DeepKLOX only builds for Xe3P (CRI). The former Xe2 targets (`pvc`, `bmg`,
+- DeepKLOX only builds for Intel GPU D-Series (formerly Crescent Island) (Xe3P). The former Xe2 targets (`pvc`, `bmg`,
   `bmg-g21-a0`, `bmg-g31-a0`) are no longer accepted.
 - The resolved arch sets `TORCH_XPU_ARCH_LIST`.
 
 Examples:
 
 ```shell
-# Default: AOT build for CRI
+# Default: AOT build for Intel GPU D-Series
 uv pip install --no-build-isolation -e . -v
 
 # Explicit
 GPU_ARCHS=cri uv pip install --no-build-isolation -e . -v
 ```
 
-## 2. CRI build flow
+## 2. Intel GPU D-Series build flow
 
 Notes:
 
@@ -139,7 +139,7 @@ uv pip install --no-build-isolation -e . -v
 DEEPKLOX_ENABLED_KERNELS=sageattn \
 uv pip install --no-build-isolation -e . -v
 
-# SageAttention V2 MXFP8, D128, BF16 only (CRI)
+# SageAttention V2 MXFP8, D128, BF16 only (Intel GPU D-Series)
 DEEPKLOX_ENABLED_KERNELS=sageattn DEEPKLOX_SAGEATTN_V1=0 DEEPKLOX_SAGEATTN_V2=1 \
   DEEPKLOX_SAGEATTN_V3=0 DEEPKLOX_SAGEATTN_V3_HYBRID=0 DEEPKLOX_SAGEATTN_PHYBRID=0 \
   DEEPKLOX_SAGEATTN_V2_BACKENDS=mxfp8 DEEPKLOX_SAGEATTN_V2_HEAD_DIMS=128 \
@@ -159,12 +159,13 @@ For host toolchain discovery, isolated builds, device mapping checks, and
 The QSA sparse-attention kernels (`qsa_sparse_paged_attention`) are
 specialized on the exact query-heads per KV-head ratio and sized for
 Qwen3.8-Flash-Next (head_dim 256).  `DEEPKLOX_QSA_HEAD_GROUP_NUMS` picks which
-ratios to build, from `3`, `6` (TP4), `12` (TP1/TP2), `16`, `all` (default)
-or `none`. BF16 queries support ratios 6/12 with head_dim 256. Full-FP8
+ratios to build, from `3`, `4` (TP4), `6` (TP4), `8` (TP1/TP2), `12` (TP1/TP2), `16`, `all` (default)
+or `none`. BF16 queries support ratios 4/6/8/12 with head_dim 256 (including
+native OCP MXFP4 KV caches for 4/8/12). Full-FP8
 Q/K/V additionally supports ratios 3/16 and head_dim 64/128/256.
 
 ```shell
-# Build only QSA, for Qwen3.8-Flash-Next on CRI at TP2
+# Build only QSA, for Qwen3.8-Flash-Next on Intel GPU D-Series at TP2
 DEEPKLOX_ENABLED_KERNELS=qsa DEEPKLOX_QSA_HEAD_GROUP_NUMS=12 \
 uv pip install --no-build-isolation -e . -v
 ```
@@ -267,7 +268,7 @@ links:
   variant (`1`/`0`). Default `1`.
   Standalone path (never selected
   by `sageattn()`), adds `deepklox.sageattn_v3_hybrid`.
-  The variant runs a CRI MXFP4 Q/K + MXFP8 E4M3 P/V hybrid FMHA: BF16
+  The variant runs an Intel GPU D-Series MXFP4 Q/K + MXFP8 E4M3 P/V hybrid FMHA: BF16
   HND/NHD in and out, B=1, Hq=Hkv, D=128/256, non-causal, arbitrary positive
   S (non-64-aligned tails are padded and masked internally). Q/K/V tensors
   must have equal physical lengths; `valid_kv_len` can mask a shorter logical
@@ -297,7 +298,7 @@ links:
 `DEEPKLOX_SAGEATTN_V2_BACKENDS` is what tells FP8 apart from MXFP8 at build
 time. Without it, the build compiles *both* `sageattn_v2_fp8_k*.cpp` and
 `sageattn_v2_mxfp8_k*.cpp`; the runtime Python API then picks one via the
-`precision` argument (CRI defaults to MXFP8). The generated filename prefix
+`precision` argument (Intel GPU D-Series defaults to MXFP8). The generated filename prefix
 (`_fp8_` vs `_mxfp8_`) is the marker for which kernel each TU is.
 
 SageAttention V1 (INT8 QK + MXFP8 PV) is a Xe3P engine that is **off by default**
@@ -325,13 +326,13 @@ uv pip install --no-build-isolation -e . -v
 DEEPKLOX_SAGEATTN_V3_HYBRID_ONLY=1 \
 uv pip install --no-build-isolation -e . -v
 
-# ONLY Sage V3 pure-MXFP4 on CRI
+# ONLY Sage V3 pure-MXFP4 on Intel GPU D-Series
 DEEPKLOX_ENABLED_KERNELS=sageattn \
 DEEPKLOX_SAGEATTN_V2=0 DEEPKLOX_SAGEATTN_V3_HYBRID=0 \
 DEEPKLOX_SAGEATTN_V3=1 \
 uv pip install --no-build-isolation -e . -v
 
-# ONLY per-head hybrid (CRI; BF16 Q/K/V -> per-tensor FP8 main + BF16 outliers)
+# ONLY per-head hybrid (Intel GPU D-Series; BF16 Q/K/V -> per-tensor FP8 main + BF16 outliers)
 DEEPKLOX_ENABLED_KERNELS=sageattn \
 DEEPKLOX_SAGEATTN_V2=0 DEEPKLOX_SAGEATTN_V3_HYBRID=0 \
 DEEPKLOX_SAGEATTN_PHYBRID=1 \
@@ -431,7 +432,62 @@ DEEPKLOX_MHA_HEAD_DIMS='128,192,256' \
 uv pip install --no-build-isolation -e . -v
 ```
 
-## 5. Selectively compile XE3 MHA page-size specializations
+## 5. Selectively compile MHA data-format specializations
+
+`DEEPKLOX_MHA_DTYPES` controls which MHA decode/prefill data-format
+instantiations are compiled into the XPU extension.
+
+Supported values:
+
+- `bf16`
+- `fp8_e5m2`
+- `fp8_e4m3`
+- `fp4_e2m1`
+- `mxfp8_e5m2`
+- `mxfp8_e4m3`
+- `mxfp4_e2m1`
+- `qfp16_kvfp8_e4m3_mmafp16`
+- `qfp16_kvmxfp8_e4m3_mmafp16`
+- `qbf16_kvfp8_e4m3_mmabf16`
+- `qbf16_kvfp8_e5m2_mmabf16`
+
+Special values:
+
+- `all`
+
+Notes:
+
+- This option only affects XPU MHA decode/prefill kernels.
+- The values are the data-format names of `dtype::<Format>::name` in
+  `csrc/mha/xe_3/device/mha_fwd_dispatch.hpp`.
+- The default is `all`, so all data formats are compiled unless the variable is set.
+  Multiple values may be separated by commas, semicolons, or spaces.
+- The selection only narrows the data formats each entry point supports; the
+  formats a family and head dimension support are unchanged.
+- The data format of each per-format translation unit (see the head dimension
+  notes) is read from `mha_fwd_dispatch.hpp` and the entry point headers; the
+  translation units of unselected formats are not generated.
+- If runtime requests an MHA data format that was not compiled, the extension
+  raises runtime error with a clear `TORCH_CHECK` message.
+
+Examples:
+
+```shell
+# Default behavior: build all MHA data formats
+uv pip install --no-build-isolation -e . -v
+
+# Build MHA kernels only for bf16 and head_dim 128
+DEEPKLOX_ENABLED_KERNELS='mha_decode,mha_prefill' \
+DEEPKLOX_MHA_HEAD_DIMS=128 \
+DEEPKLOX_MHA_DTYPES=bf16 \
+uv pip install --no-build-isolation -e . -v
+
+# Build MHA kernels only for scalar-scaled FP8
+DEEPKLOX_MHA_DTYPES='fp8_e4m3,fp8_e5m2' \
+uv pip install --no-build-isolation -e . -v
+```
+
+## 6. Selectively compile XE3 MHA page-size specializations
 
 `DEEPKLOX_MHA_PAGE_SIZES` controls which XE3 MHA page-size
 instantiations are compiled into the XPU extension.
@@ -464,7 +520,7 @@ DEEPKLOX_MHA_PAGE_SIZES=none \
 uv pip install --no-build-isolation -e . -v
 ```
 
-## 6. Selectively compile MHA varlen and paged variants
+## 7. Selectively compile MHA varlen and paged variants
 
 `DEEPKLOX_MHA_PAGED` controls whether the paged and/or non-paged MHA
 specializations are compiled.
@@ -491,6 +547,9 @@ Notes:
 - `all` compiles both true and false variants.
 - If runtime requests a variant path that was not built, the extension raises
   a clear `TORCH_CHECK` message.
+- A paged `flash_attn_varlen_func` batch with `seqused_k` that mixes prefill
+  and decode requests (`max_seqlen_q > 1`) needs both `mha_decode` and
+  `mha_prefill`, built with the variable-length and paged variants.
 
 Examples:
 
@@ -515,9 +574,9 @@ DEEPKLOX_ENABLED_KERNELS='mha_decode,mha_prefill' \
 uv pip install --no-build-isolation -e . -v
 ```
 
-## 7. KDA build options
+## 8. KDA build options
 
-Build KDA for CRI/Xe3P with:
+Build KDA for Intel GPU D-Series (Xe3P) with:
 
 ```shell
 DEEPKLOX_ENABLED_KERNELS=kda \
@@ -533,7 +592,7 @@ default dispatch, and explicitly selecting FlashKDA raises
 See [kda.md](kda.md) for the API, runtime prefill backend selection, tests
 and benchmarks.
 
-## 8. Native build backend and ccache
+## 9. Native build backend and ccache
 
 `DEEPKLOX_BUILD_BACKEND` selects the native build implementation:
 
@@ -584,13 +643,20 @@ The launcher enables ccache depend mode for compile commands and bypasses
 ccache for device-link commands. The default cache size is 20 GB unless
 `CCACHE_MAXSIZE` is already set. `CCACHE_DIR` can select a custom cache.
 
-## 9. Build parallelism and memory pressure
+## 10. Build parallelism and memory pressure
 
 `setup.py` uses these knobs to control build parallelism:
 
 - `MAX_JOBS`: maximum number of parallel Ninja compile jobs. If unset,
   `setup.py` selects the minimum of 64, the logical CPU count, and
   available memory divided by approximately 16 GB per compile job.
+- `DEEPKLOX_MHA_MAX_JOBS`: CMake-backend-only. MHA kernel sources compile before
+  the other families in two Ninja pools, `N` light (< 6 GB) and `N / 2` heavy
+  (< 10 GB) jobs, where `N` is this value (`N = 1` compiles both tiers one at a
+  time). Default: the larger of `MAX_JOBS`
+  and the minimum of 64, the logical CPU count, and available memory divided by
+  11 GB. Set it to change MHA compile parallelism without changing the other
+  families.
 - `DEEPKLOX_LINK_JOBS`: total SYCL device post-link/AOT job budget. Default:
   `64`, independent of `MAX_JOBS`. Reduce it if device-link causes memory pressure.
 - `DEEPKLOX_PARALLEL_LINKS`: CMake-backend-only maximum number of family
@@ -629,7 +695,7 @@ DEEPKLOX_PARALLEL_LINKS=3 DEEPKLOX_LINK_JOBS=24 \
 uv pip install --no-build-isolation -e . -v
 ```
 
-## 10. Faster edit/build/test loop
+## 11. Faster edit/build/test loop
 
 For an edit/build/test loop, skip the pip packaging steps and pin `MAX_JOBS`
 (the auto heuristic drops to `1` when free memory is low — check the
@@ -668,7 +734,7 @@ Notes:
   backend relinks all device code in one command; the CMake backend relinks
   only affected family libraries according to Ninja dependencies.
 
-## 11. Notes
+## 12. Notes
 
 - `setup.py` sets `TORCH_XPU_ARCH_LIST` from resolved `GPU_ARCHS` internally.
 - MHA instantiation files are generated under `csrc/mha/instantiations` during

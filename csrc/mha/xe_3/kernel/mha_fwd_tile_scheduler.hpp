@@ -79,29 +79,41 @@ inline int fmha_dynamic_num_partitions(
 CUTLASS_HOST_DEVICE
 int fmha_varlen_num_partitions(int local_k_blocks, int partition_capacity) {
   // Both arguments are positive; empty KV requests are rejected by the caller.
-  int target = cute::min(local_k_blocks, partition_capacity);
-  int blocks = cute::ceil_div(local_k_blocks, target);
+  if (partition_capacity <= 1) { return 1; }
+  if (local_k_blocks <= partition_capacity) { return local_k_blocks; }
+  if (local_k_blocks >= partition_capacity * (partition_capacity - 1)) {
+    return partition_capacity;
+  }
+  int blocks = cute::ceil_div(local_k_blocks, partition_capacity);
   return cute::ceil_div(local_k_blocks, blocks);
 }
 
 // Split-K saturation core count ladder
 inline int estimate_saturation_cores(int base_units, int kv_blocks) {
   int total = cute::max(1, base_units) * cute::max(1, kv_blocks);
-  if      (total < 16)  { return 8;  }
-  else if (total < 60)  { return 16; }
-  else if (total < 150) { return 22; }
-  else if (total < 400) { return 26; }
-  else                  { return 32; }
+  if      (total < 16)       { return 8;  }
+  else if (total < 60)       { return 16; }
+  // Long caches (kv_blocks >= 40) with total >= 60 can saturate all 32 cores via split-K.
+  else if (kv_blocks >= 40)  { return 32; }
+  else if (total < 150)      { return 22; }
+  else if (total < 400)      { return 26; }
+  else                       { return 32; }
 }
 
 // TODO: Need to refine new saturation core estimation strategy for split-K, currently using a simple heuristic based on total.
 inline int estimate_saturation_cores_for_shape(
     int batch, int num_heads_kv, int seq_len_qo, int seq_len_kv,
-    int seq_len_kv_cache, int kv_tile_size) {
+    int seq_len_kv_cache, int kv_tile_size, int num_heads_q) {
   int base_units = batch * num_heads_kv;
   // For small kv length, we will split workgroup across q rows
   if (seq_len_qo <= 8 && seq_len_kv == seq_len_qo &&
       seq_len_kv_cache > 0 && seq_len_kv_cache <= 1024) {
+    // Severely under-occupied 1K-cache decode
+    if (seq_len_kv_cache >= 1024 && kv_tile_size <= 128 &&
+        batch * num_heads_q <= 12 &&
+        (num_heads_q / cute::max(1, num_heads_kv)) * seq_len_qo <= 24) {
+      return 32;
+    }
     return base_units;
   }
   int kv_blocks = cute::ceil_div(seq_len_kv_cache + seq_len_kv, kv_tile_size);
@@ -136,9 +148,13 @@ CUTLASS_HOST_DEVICE constexpr bool fmha_gqa_disable_kv_prefetch(KVBlocks... kv_b
 template <bool OneBatch = false, bool NoGQA = false, bool CausalMask = false,
           bool GqaFusion = false, bool DisablePrefetchV = false,
           bool DisableKVPrefetch = true,
-          bool InterleaveCausalQTiles = DisablePrefetchV>
+          bool InterleaveCausalQTiles = DisablePrefetchV,
+          bool CoLocateQV = false>
 struct XeFHMAIndividualTileScheduler {
   static constexpr bool kGqaFusion = GqaFusion;
+  static constexpr bool kCoLocateQV = CoLocateQV;
+  static constexpr bool kCausalBHInner = CausalMask && !(GqaFusion && CoLocateQV);
+  static constexpr bool kPersistentBh = GqaFusion && !OneBatch;
   static constexpr bool kHeadPacked = false;
   static constexpr bool kDisablePrefetchV = DisablePrefetchV;
   static constexpr bool kDisableKVPrefetch = DisableKVPrefetch;
@@ -146,7 +162,13 @@ struct XeFHMAIndividualTileScheduler {
   using NumHeadsDivmod   = cute::conditional_t<OneBatch, detail::EmptyDivmod, cutlass::FastDivmod>;
   using HeadGroupDivmod  = cute::conditional_t<NoGQA || GqaFusion, detail::EmptyDivmod, cutlass::FastDivmod>;
 
-  struct Params {
+  struct PersistentBhParams {
+    int total_bh;
+    int bh_stride;
+  };
+  struct EmptyBhParams {};
+
+  struct Params : cute::conditional_t<kPersistentBh, PersistentBhParams, EmptyBhParams> {
     cutlass::dim3 grid;
     NumHeadsDivmod  divmod_num_heads;
     HeadGroupDivmod divmod_head_group_q;
@@ -154,15 +176,21 @@ struct XeFHMAIndividualTileScheduler {
   };
 
   bool valid_ = true;
+  int cur_bh_ = 0;
   Params params;
 
   CUTLASS_DEVICE
-  XeFHMAIndividualTileScheduler(Params const& params) : params(params) {}
+  XeFHMAIndividualTileScheduler(Params const& params) : params(params) {
+    if constexpr (kPersistentBh) {
+      cur_bh_ = kCausalBHInner ? int(BlockIdxY()) : int(BlockIdxZ());
+      valid_ = cur_bh_ < params.total_bh;
+    }
+  }
 
   template <class ProblemShape, class TileShape>
   static Params to_underlying_arguments(
       ProblemShape const& shape, cutlass::KernelHardwareInfo hw_info,
-      TileShape const& tile_shape)
+      TileShape const& tile_shape, int persistent_bh_wgs = 0)
   {
     using namespace cute;
 
@@ -173,22 +201,33 @@ struct XeFHMAIndividualTileScheduler {
       q_rows_in_grid *= gqa_group_size;
     }
 
+    int const v_tiles = int(size(ceil_div(shape.head_size_vo, get<1>(tile_shape))));
+    int const q_tiles = int(size(ceil_div(q_rows_in_grid, get<0>(tile_shape))));
+    int const total_bh = int(size(shape.batch * heads_in_grid));
+    int grid_bh = total_bh;
+    if constexpr (GqaFusion && !OneBatch) {
+      if (persistent_bh_wgs > 0 && total_bh > persistent_bh_wgs && v_tiles == 1 && q_tiles == 1) {
+        grid_bh = persistent_bh_wgs;
+      }
+    }
+
     cutlass::dim3 grid;
-    if constexpr (CausalMask) {
+    if constexpr (kCausalBHInner) {
       // Causal: grid layout (V, batch*heads, Q) groups all heads for the same
       // Q tile adjacent, enabling wave-level load balancing under causal mask.
-      grid = cutlass::dim3(size(ceil_div(shape.head_size_vo, get<1>(tile_shape))),   // V
-            size(shape.batch * heads_in_grid),                         // (h,b)
-                  size(ceil_div(q_rows_in_grid,     get<0>(tile_shape))));  // Q
+      grid = cutlass::dim3(v_tiles, grid_bh, q_tiles);
     } else {
-      // Non-causal: original grid layout (V, Q, batch*heads).
-      grid = cutlass::dim3(size(ceil_div(shape.head_size_vo, get<1>(tile_shape))),   // V
-                  size(ceil_div(q_rows_in_grid,     get<0>(tile_shape))),   // Q
-            size(shape.batch * heads_in_grid));                        // (h,b)
+      // Non-causal & CoLocateQV GQA decode: grid (V, Q, batch*heads) keeps
+      // all V (and Q, when q_tiles > 1) tiles of the same KV head adjacent.
+      grid = cutlass::dim3(v_tiles, q_tiles, grid_bh);
     }
     Params p{};
     p.grid = grid;
     p.gqa_group_size = gqa_group_size;
+    if constexpr (kPersistentBh) {
+      p.total_bh = total_bh;
+      p.bh_stride = grid_bh;
+    }
     if constexpr (!OneBatch) {
       p.divmod_num_heads = cutlass::FastDivmod(heads_in_grid);
     }
@@ -209,18 +248,27 @@ struct XeFHMAIndividualTileScheduler {
   }
 
   CUTLASS_DEVICE
+  bool has_next() const {
+    if constexpr (GqaFusion && !OneBatch) {
+      return cur_bh_ + params.bh_stride < params.total_bh;
+    } else {
+      return false;
+    }
+  }
+
+  CUTLASS_DEVICE
   auto get_block_coord() {
     using namespace cute;
     int head;
     int idx_b;
-    if constexpr (CausalMask) {
+    if constexpr (kCausalBHInner) {
       // Causal grid layout: (V, batch*heads, Q).
       if constexpr (OneBatch) {
         // Single batch: grid.y == num_heads_q. No divmod needed.
         head  = BlockIdxY();
         idx_b = 0;
       } else {
-        idx_b = BlockIdxY();
+        idx_b = GqaFusion ? cur_bh_ : int(BlockIdxY());
         params.divmod_num_heads(idx_b, head, idx_b);
       }
 
@@ -247,7 +295,7 @@ struct XeFHMAIndividualTileScheduler {
         head  = BlockIdxZ();
         idx_b = 0;
       } else {
-        idx_b = BlockIdxZ();
+        idx_b = GqaFusion ? cur_bh_ : int(BlockIdxZ());
         params.divmod_num_heads(idx_b, head, idx_b);
       }
       // Reverse Q dispatch: last Q tile first.
@@ -270,7 +318,12 @@ struct XeFHMAIndividualTileScheduler {
 
   CUTLASS_DEVICE
   XeFHMAIndividualTileScheduler& operator++() {
-    valid_ = false;
+    if constexpr (GqaFusion && !OneBatch) {
+      cur_bh_ += params.bh_stride;
+      valid_ = cur_bh_ < params.total_bh;
+    } else {
+      valid_ = false;
+    }
     return *this;
   }
 };
@@ -278,10 +331,12 @@ struct XeFHMAIndividualTileScheduler {
 template <bool CausalMask = false, int SubgroupRows = 16>
 struct XeFHMAHeadPackedTileScheduler {
   static constexpr bool kGqaFusion = false;
+  static constexpr bool kPersistentBh = false;
   static constexpr bool kHeadPacked = true;
   static constexpr bool kDisablePrefetchV = false;
   static constexpr bool kDisableKVPrefetch = false;
   static constexpr bool kInterleaveCausalQTiles = false;
+  static constexpr bool kCoLocateQV = false;
 
   struct Params {
     cutlass::dim3 grid;
@@ -392,6 +447,7 @@ struct XeFHMAHeadPackedTileScheduler {
 };
 
 struct XeFHMAIndividualPersistentTileScheduler {
+  static constexpr bool kPersistentBh = false;
   static constexpr bool kHeadPacked = false;
 
   struct Params {

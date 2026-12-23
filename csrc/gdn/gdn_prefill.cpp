@@ -18,6 +18,7 @@
 #include "../flash_common_xpu.hpp"
 #include "../utils.h"
 #include "gdn_interface.h"
+#include "common/gdn_seq_offsets.h"
 #include "xe_3/gdn_prefill_xe3.h"
 
 namespace FLASH_NAMESPACE {
@@ -57,11 +58,12 @@ chunk_gated_delta_rule(
     std::optional<at::Tensor> &norm_weight,
     double norm_eps,
     const std::string &norm_activation,
-    int64_t max_seqlen_hint,
-    const std::optional<at::Tensor> &cu_seqlens_cpu
+    const std::optional<at::Tensor> &cu_seqlens_cpu,
+    const std::string &launch_mode
 ) {
     TORCH_CHECK(q.is_xpu() && is_xe3p_arch(q.device().index()),
                 "chunk_gated_delta_rule: requires an Xe3P (CRI) device");
+    const auto launches = gdn_xe3::parse_prefill_launches(launch_mode);
     // ---- Input validation ----
     if (use_fused_gdn_gating) {
         // Fused gating derives g/beta from the raw a/b projections via the
@@ -125,6 +127,12 @@ chunk_gated_delta_rule(
     TORCH_CHECK(q.is_contiguous() && k.is_contiguous() && v.is_contiguous(),
                 "q, k, and v must be contiguous");
     TORCH_CHECK(cu_seqlens.is_contiguous(), "cu_seqlens must be contiguous");
+    // cu_seqlens_cpu, if given, must equal cu_seqlens; it routes tiny batches.
+    const HostSeqOffsets host_offsets = read_host_seq_offsets(
+        cu_seqlens_cpu, num_seqs, total_seq_len,
+        gdn_xe3::kPrefillCheckpointAlignment);
+    TORCH_CHECK(host_offsets.bounds_ok,
+                "cu_seqlens_cpu must run from 0 to total_seq_len, nondecreasing");
 
     // Validate g / a. In the default path this is the fp32 decay g; when
     // use_fused_gdn_gating is set it carries the raw a projection
@@ -218,7 +226,9 @@ chunk_gated_delta_rule(
         CHECK_DEVICE(state_checkpoints);
         TORCH_CHECK(state_checkpoints.device() == q.device(),
                     "state_checkpoints must be on q's device");
-        CHECK_DTYPE(state_checkpoints, torch::kFloat32);
+        TORCH_CHECK(state_checkpoints.scalar_type() == at::kFloat ||
+                        state_checkpoints.scalar_type() == at::kBFloat16,
+                    "state_checkpoints must be float32 or bfloat16");
         TORCH_CHECK(state_checkpoints.dim() == 4 &&
                         state_checkpoints.size(1) == num_sab_heads &&
                         state_checkpoints.size(2) == value_size &&
@@ -238,16 +248,6 @@ chunk_gated_delta_rule(
         // Even with zero rows: the request, not the row count, picks the route.
         checkpoints = gdn_xe3::PrefillCheckpoints{
             state_checkpoints, cu_starts, checkpoint_every_n_tokens};
-    }
-
-    if (num_seqs > 1 && cu_seqlens_cpu.has_value()) {
-        const at::Tensor& host = cu_seqlens_cpu.value();
-        TORCH_CHECK(host.device().is_cpu() && host.dim() == 1 &&
-                        host.size(0) == num_seqs + 1 &&
-                        (host.scalar_type() == at::kLong ||
-                         host.scalar_type() == at::kInt),
-                    "cu_seqlens_cpu must be an int32 or int64 host tensor "
-                    "shaped like cu_seqlens");
     }
 
     // ---- Allocate outputs ----
@@ -301,6 +301,10 @@ chunk_gated_delta_rule(
         TORCH_CHECK(initial_state.value().scalar_type() == output_state.scalar_type(),
                     "initial_state and output_state must have the same dtype");
     }
+    TORCH_CHECK(!checkpoints.has_value() ||
+                    checkpoints->state.scalar_type() == at::kFloat ||
+                    output_state.scalar_type() == at::kBFloat16,
+                "bfloat16 state_checkpoints need a bfloat16 state");
 
     std::optional<at::Tensor> kernel_initial_state;
     if (initial_state.has_value() && initial_state_indices.has_value()) {
@@ -393,22 +397,21 @@ chunk_gated_delta_rule(
             }
         }
         auto& queue = at::xpu::getCurrentXPUStream().queue();
-        // Route tiny prefills to MTP to avoid two launches and chunk padding.
-        // Batched lengths come from cu_seqlens_cpu, else from the caller's
-        // hint. Every route but this one stores checkpoints.
-        int64_t max_seqlen = num_seqs == 1 ? total_seq_len : max_seqlen_hint;
-        // cu_seqlens_cpu read once, as int64, for max_seqlen and the split.
+        // Route tiny prefills to MTP to avoid two launches and chunk padding;
+        // a forced launch mode keeps the chunked kernels. Batched lengths
+        // require cu_seqlens_cpu. This route stores no checkpoints, so it
+        // takes a checkpointed call only when the call holds fewer tokens
+        // than the interval: then no sequence reaches a checkpoint, whatever
+        // the host lengths say.
+        const int64_t max_seqlen = host_offsets.max_seqlen;
+        // The ragged split of a batch reads the offsets as contiguous int64.
         std::optional<at::Tensor> host_starts;
-        if (num_seqs > 1 && cu_seqlens_cpu.has_value()) {
+        if (num_seqs > 1 && cu_seqlens_cpu.has_value() &&
+            launches == gdn_xe3::PrefillLaunches::kAuto) {
             host_starts = cu_seqlens_cpu.value().to(at::kLong).contiguous();
-            const int64_t* b = host_starts->const_data_ptr<int64_t>();
-            max_seqlen = 0;
-            for (int64_t i = 0; i < num_seqs && max_seqlen >= 0; ++i) {
-                const int64_t len = b[i + 1] - b[i];
-                max_seqlen = len >= 1 ? std::max(max_seqlen, len) : -1;
-            }
         }
-        if (!checkpoints.has_value() &&
+        if (launches == gdn_xe3::PrefillLaunches::kAuto &&
+            (!checkpoints.has_value() || total_seq_len < checkpoints->every) &&
             gdn_xe3::can_run_chunk_gated_delta_rule_recurrent(
                 queue, output, q, k, v, g_eff, beta_eff, kernel_initial_state,
                 output_state, cu_seqlens, num_seqs, max_seqlen,
@@ -421,7 +424,7 @@ chunk_gated_delta_rule(
             gdn_xe3::chunk_gated_delta_rule(
                 queue, output, output_state, q, k, v, g_eff, beta_eff,
                 kernel_initial_state, cu_seqlens, use_qk_l2norm_in_kernel,
-                _scale, gating, max_seqlen, checkpoints, host_starts);
+                _scale, gating, max_seqlen, checkpoints, launches, host_starts);
         }
     }
 

@@ -510,10 +510,12 @@ The tiny-prefill recurrent route keeps priority, and
 `chunk_gated_delta_rule_with_conv` is not affected. With state checkpoints
 the consumers also store the fp32 state after every chunk that ends a
 multiple of `checkpoint_every` tokens into its sequence, in separate instances
-(`Ckpt`). A checkpointed call skips the recurrent route and otherwise takes
-the route one without checkpoints would, unless its checkpoint rows are off a
-64 B line or the device does not load the `Ckpt` instances: then it runs the
-two launches. The full rule list is at
+(`Ckpt`; bf16 rows with a bf16 state in the `Bf16Rows` instance, G = 2
+only, as whole lines). A checkpointed call takes the recurrent route
+only when the call holds fewer tokens than the interval, and otherwise takes the
+route one without checkpoints would, unless its checkpoint rows are off a
+64 B line, are bf16 at V/K ratio 3, or the device does not load the
+checkpoint instances: then it runs the two launches. The full rule list is at
 `chunk_gated_delta_rule` in [`csrc/gdn/xe_3/gdn_prefill_xe3.h`](../xe_3/gdn_prefill_xe3.h).
 
 # Appendix A: Chunk Algorithm Reference
@@ -559,7 +561,7 @@ is the order in which the kernels run them. Legend for the **unit · dtype ·
 storage** column:
 - **DPAS**: `XE_DPAS_TT<8, float, bf16>` systolic MMA, with bf16 operands and an fp32 accumulator.
 - **EU**: SIMD16 vector ALU work per sub-group (scalar math, reductions, masks).
-- **GRF**: data held in registers. Both launches run at 512 GRF on CRI.
+- **GRF**: data held in registers. Both launches run at 512 GRF on Intel GPU D-Series (formerly Crescent Island).
 - **SLM**: shared local memory of the work-group.
 - **gmem**: global memory, loaded and stored with block-2D messages. Prefill stores use cache policy `WB.UC.UC`, except launch 1's A store before the inverse, `WB.WB.UC` (it is read back after the mask loop, when eight groups' A tiles can outgrow L1).
 
@@ -1007,10 +1009,11 @@ q/k/v tiles, its `A_inv` / `o2` tiles, the gates and the `O` store. The state
 touches gmem twice per WG: once at the start and once at the end. With state
 checkpoints (`GDNArguments::checkpoint_every`), pass B runs separate
 instances (`Ckpt`, head_k_dim 128 only) that also store the fp32 state after
-every chunk that ends `checkpoint_every` real tokens into the sequence:
+every chunk that ends `checkpoint_every` real tokens into the sequence; bf16
+rows (a bf16 state only) are stored by `ChunkFwdOBf16RowsKernel`:
 
 ```
- checkpoint chunk:  checkpoint_state[cu_starts[b] + j, vh] <------ S^T   (fp32)
+ checkpoint chunk:  checkpoint_state[cu_starts[b] + j, vh] <------ S^T   (fp32 or bf16)
 ```
 
 ### State-only pass

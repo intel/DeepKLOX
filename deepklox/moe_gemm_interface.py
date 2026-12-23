@@ -143,7 +143,10 @@ def moe_gemm(
         pick the scaling: a one-element float32 tensor is the raw per-tensor
         scale (b_scale then float32 [num_experts], one per expert; out =
         a_scale * b_scale[e] * (a @ b[e].T) in fp32, then bias), any other
-        float32 the 128x128 block scale, 1D float8_e8m0fnu (packed with
+        float32 the 128x128 block scale, taken unpacked: contiguous
+        [total_m, ceil(k/128)], with b_scale contiguous float32
+        [num_experts, ceil(n/128), ceil(k/128)] (pack_moe_scales_xe3 returns
+        them as is); 1D float8_e8m0fnu (packed with
         is_tensor=True) the tensor scale, 2D float8_e8m0fnu the MX
         (32-wide) block scale. mxfp4 and W4A8 take float8_e8m0fnu MX block
         scales. INT4 x INT8 takes float32 or float16, one value per token,
@@ -187,8 +190,7 @@ def moe_gemm(
         routed into a (T of moe_permute's [T, topk] topk_ids). Speed only:
         no expert holds more than num_tokens rows, which lets a small batch
         use the decode plan when a.shape[0] (T * topk) alone would not. -1
-        is the same as None; a value below -1 raises RuntimeError. Any
-        other value gives correct results, even a wrong T.
+        is the same as None; a value below -1 raises RuntimeError.
       decode: None (the default) or a bool, a speed hint, e.g. from the
         caller's scheduler: True prefers the decode plan, False the prefill
         one; None picks from num_tokens and a.shape[0]. Any of these gives

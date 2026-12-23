@@ -10,8 +10,7 @@
 # applies it element by element, or with one pivot per 16-token block, past that:
 # the exact path. The other prefill tests draw gates whose chunks stay on the
 # factored path (_rand_gate in test_gdn_prefill.py floors them), so this file is
-# where the exact path is checked, with the precomputed gates that
-# benchmarks/benchmark_gdn_prefill.py draws.
+# where the exact path is checked, with precomputed gates.
 #
 # From test_prefill_fused_gating_per_head_paths on, each test asserts every v-head's
 # path by the kernel's rule on the host (_chunk_paths); the constants test guards that

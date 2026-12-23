@@ -1,0 +1,79 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 980 430" width="980" height="430" role="img" aria-label="GDN Xe3P Decode SLM-RMW and Verify MTP StepDpas Architecture">
+  <defs>
+    <style>
+      .bg { fill: #ffffff; }
+      .title { font: 700 17px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; fill: #0f172a; }
+      .subtitle { font: 600 13.5px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; fill: #1e293b; }
+      .label { font: 600 12px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; fill: #0f172a; }
+      .small { font: 400 11px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; fill: #334155; }
+      .mono { font: 600 10.5px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: #1e293b; }
+      .dec-bg { fill: #fff7ed; stroke: #ea580c; stroke-width: 1.5; rx: 8; }
+      .mtp-bg { fill: #fdf2f8; stroke: #db2777; stroke-width: 1.5; rx: 8; }
+      .box-w { fill: #ffffff; stroke: #94a3b8; stroke-width: 1.2; rx: 6; }
+      .bar { fill: #fee2e2; stroke: #dc2626; stroke-width: 1.2; rx: 5; }
+      .bar-t { font: 700 10.5px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: #991b1b; }
+      .arrow { stroke: #475569; stroke-width: 1.6; fill: none; marker-end: url(#ah2); }
+    </style>
+    <marker id="ah2" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto">
+      <polygon points="0 0, 8 3, 0 6" fill="#475569"/>
+    </marker>
+  </defs>
+
+  <rect class="bg" width="980" height="430" rx="10"/>
+
+  <!-- Header -->
+  <text class="title" x="24" y="32">GDN Xe3P Decode (T = 1) &amp; Unified Verify / MTP (T = 2, 3, 4, 8) Architecture</text>
+  <text class="small" x="24" y="50">Memory-bound regimes use 192 GRF (8 threads / EU) for maximum latency hiding; supports all HV % HK == 0</text>
+
+  <!-- Left: Decode SLM-RMW -->
+  <rect class="dec-bg" x="20" y="66" width="445" height="346"/>
+  <text class="subtitle" x="36" y="90">Decode — GdnDecodeSlmRmwKernel (T = 1)</text>
+  <text class="small" x="36" y="106">192 GRF  |  1.6 KiB SLM  |  kBV = 32 V-rows / WG (8 or 16 SGs)</text>
+
+  <rect class="box-w" x="36" y="118" width="413" height="62"/>
+  <text class="label" x="48" y="136">1. Cooperative Prolog + Pre-Barrier State Load</text>
+  <text class="small" x="48" y="152">SG 0..3: load &amp; L2-norm Q, K, compute g, beta, load V -&gt; SLM</text>
+  <text class="mono" x="48" y="168">All SGs: issue state H DRAM loads BEFORE barrier</text>
+
+  <rect class="bar" x="36" y="188" width="413" height="22"/>
+  <text class="bar-t" x="242" y="203" text-anchor="middle">Single Prolog WG barrier(local_space)</text>
+
+  <rect class="box-w" x="36" y="218" width="413" height="84"/>
+  <text class="label" x="48" y="236">2. In-Register State Read-Modify-Write (FP32)</text>
+  <text class="small" x="48" y="252">Each SG owns 4 rows (8 SG) or 2 rows (16 SG) of V=32 tile:</text>
+  <text class="mono" x="48" y="268">kv_mem = dot(H, K)  -&gt;  delta = (v - kv_mem * exp(g)) * beta</text>
+  <text class="mono" x="48" y="284">H_new  = H * exp(g) + delta * K  |  o = dot(H_new, Q)</text>
+  <text class="small" x="48" y="297">Zero-copy SLM reads of shared Q, K vectors</text>
+
+  <rect class="box-w" x="36" y="310" width="413" height="88"/>
+  <text class="label" x="48" y="328">3. Output &amp; Adaptive Cache-Policy State Commit</text>
+  <text class="mono" x="48" y="346">Working set &lt;= L2/2: kST_CA_UC / kUC_WB_WB (L2 WB)</text>
+  <text class="mono" x="48" y="362">Working set &gt;  L2/2: kST_UC_UC / kST_UC_UC (streaming)</text>
+  <text class="small" x="48" y="379">64 B-aligned state writeback (BF16 or FP32) + BF16 O store</text>
+
+  <!-- Right: Verify / MTP StepDpas -->
+  <rect class="mtp-bg" x="485" y="66" width="475" height="346"/>
+  <text class="subtitle" x="501" y="90">Verify &amp; MTP — GdnStepDpasKernel (T = 2, 3, 4, 8)</text>
+  <text class="small" x="501" y="106">192 GRF  |  16 SGs / WG (8 V-rows/SG, V=128)  |  9-28 KiB SLM  |  3 local barriers</text>
+
+  <rect class="box-w" x="501" y="118" width="443" height="72"/>
+  <text class="label" x="513" y="136">Phase 1 &amp; 2 (Parallel across 16 SGs) + Bar 1 &amp; 2</text>
+  <text class="small" x="513" y="152">SG 0..T-1: load Q,K,V, gates -&gt; prefix decays + Gram A_kk, A_qk (+ R_kk/R_qk)</text>
+  <text class="small" x="513" y="167">SG 8..15:  pack DPAS B-tiles [K_0..K_{T-1}, Q_0..Q_{T-1}] into SLM</text>
+  <text class="mono" x="513" y="182">All 16 SGs: issue 1D 512 B block state loads before Barrier 2</text>
+
+  <rect class="box-w" x="501" y="198" width="443" height="60"/>
+  <text class="label" x="513" y="216">Step 6a — State Projection: C[8 x 16] = S_init @ [K, Q]</text>
+  <text class="mono" x="513" y="232">BF16 state: 2x BF16 DPAS  |  FP32 state: exact IEEE FP32 FMA</text>
+  <text class="small" x="513" y="248">Exact FP32 accumulation (OP-7 compliant)</text>
+
+  <rect class="box-w" x="501" y="266" width="443" height="62"/>
+  <text class="label" x="513" y="284">Step 6b — Exact FP32 T-Step Recurrence + Bar 3</text>
+  <text class="small" x="513" y="300">Lower-triangular T-step solve in FP32 registers (with Verify replay folding)</text>
+  <text class="mono" x="513" y="316">Stage BF16 O (and Verify w_1..w_{T-1}) to SLM -&gt; coalesced GMEM store</text>
+
+  <rect class="box-w" x="501" y="336" width="443" height="62"/>
+  <text class="label" x="513" y="354">Step 6c — Zero-Shuffle 512 B Block State Commit</text>
+  <text class="small" x="513" y="370">BF16: unified DPAS rank-update + 4x 512 B stores; FP32: 8x 512 B stores</text>
+  <text class="mono" x="513" y="386">Cache policy switches at L2/2 (kUC_WB_WB vs kUC_UC_UC)</text>
+</svg>

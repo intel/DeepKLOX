@@ -180,7 +180,7 @@ def rope_quant(tokens, heads, precision, a):
             else:
                 # Quantized layouts have no cheap oracle here (the test's MXFP4
                 # decoder is ~300 lines): check the documented layout and scales.
-                qk_bytes = HEAD_DIM // 2
+                qk_bytes = HEAD_DIM if precision == "mxfp8" else HEAD_DIM // 2
                 assert all(t.dtype == torch.uint8 for t in outs), "quantized outputs must be uint8"
                 assert outs[0].shape == (heads, padded, qk_bytes), tuple(outs[0].shape)
                 assert outs[3].shape == (heads, HEAD_DIM // 32, padded), tuple(outs[3].shape)

@@ -203,6 +203,37 @@ class TestSageAttnV2Correctness:
         cos, ok = report(out, ref, f"fp8   {dtype} {cfg}")
         assert ok, f"cos={cos:.6f} for fp8 {cfg} {dtype}"
 
+    @pytest.mark.parametrize("bf16_scores", [False, True], ids=["fp32", "bf16"])
+    def test_v2_mxfp8_bf16_scores_opt_in(self, bf16_scores):
+        """The BF16-score kernel is opt-in; both variants must run finite."""
+        _skip_unless_xpu()
+        q, k, v = _mk_tensors(1, 2, 2, 128, 128, 128, "HND",
+                              torch.bfloat16)
+        out = _sageattn_or_skip(q, k, v, tensor_layout="HND", precision="mxfp8",
+                                bf16_scores=bf16_scores)
+        assert torch.isfinite(out).all()
+
+    def test_v2_bf16_scores_rejects_fp8(self):
+        _skip_unless_xpu()
+        q, k, v = _mk_tensors(1, 2, 2, 128, 128, 128, "HND",
+                              torch.bfloat16)
+        with pytest.raises(ValueError, match="only supported"):
+            sageattn(q, k, v, tensor_layout="HND", precision="fp8",
+                     bf16_scores=True)
+
+    def test_v2_mxfp8_large_logits_default_fp32_scores(self):
+        """The default FP32-score path must stay finite on large logits."""
+        _skip_unless_xpu()
+        S = 512
+        q = torch.zeros((1, S, 1, 128), dtype=torch.bfloat16, device="xpu")
+        k = torch.zeros_like(q)
+        v = torch.randn_like(q)
+        q[..., 0] = 120.0
+        k[0, 0, 0, 0] = 180.0
+        out = _sageattn_or_skip(q, k, v, tensor_layout="NHD",
+                                precision="mxfp8")
+        assert torch.isfinite(out).all()
+
 
 class TestSageAttnV2ScalePadding:
     """Partial Q/K scale tiles must not read beyond their physical storage."""

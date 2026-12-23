@@ -260,6 +260,8 @@ FORCE_BUILD = os.getenv("DEEPKLOX_FORCE_BUILD", "FALSE") == "TRUE"
 FORCE_CXX11_ABI = os.getenv("DEEPKLOX_FORCE_CXX11_ABI", "FALSE") == "TRUE"
 DEFAULT_MAX_JOBS = 64
 DEFAULT_LINK_JOBS = 64
+# Per MHA job: one light (< 6 GB) plus half a heavy (< 10 GB) compile job.
+MHA_COMPILE_GB_PER_JOB = 11
 
 
 def get_positive_int_env(name, default):
@@ -385,12 +387,25 @@ XPU_KERNEL_GROUPS = {
 
 XPU_MHA_HEAD_DIMS = (64, 72, 96, 128, 192, 256, 512)
 XPU_MHA_PAGE_SIZES = (16, 32, 64, 128, 256, 512, 1024)
+XPU_MHA_DTYPES = (
+    "bf16",
+    "fp8_e5m2",
+    "fp8_e4m3",
+    "fp4_e2m1",
+    "mxfp8_e5m2",
+    "mxfp8_e4m3",
+    "mxfp4_e2m1",
+    "qfp16_kvfp8_e4m3_mmafp16",
+    "qfp16_kvmxfp8_e4m3_mmafp16",
+    "qbf16_kvfp8_e4m3_mmabf16",
+    "qbf16_kvfp8_e5m2_mmabf16",
+)
 XPU_GENERATED_SAGE_INSTANTIATION_FILES = set()
 # QSA attention's HEAD_GROUP_NUM is the exact num_heads_q/num_heads_kv ratio,
 # not a rounded-up bucket. Qwen3.8-Flash-Next needs 12 (TP=1 and TP=2) and 6
 # (TP=4), and 3 (TP=8 with replicated KV); full-FP8 also supports16.
 # Only the Xe3P attention instantiations depend on it.
-XPU_QSA_HEAD_GROUP_NUMS = (3, 6, 12, 16)
+XPU_QSA_HEAD_GROUP_NUMS = (3, 4, 6, 8, 12, 16)
 XPU_GENERATED_QSA_INSTANTIATION_FILES = set()
 
 
@@ -515,6 +530,29 @@ def get_xpu_mha_head_dim_macros(enabled_head_dims):
         f"-DDEEPKLOX_ENABLED_MHA_HEAD_DIM_{head_dim}=1"
         for head_dim in sorted(enabled_head_dims)
     ]
+
+
+def get_xpu_mha_dtypes():
+    """Selected MHA data formats; None (`all`) builds every format, unfiltered."""
+    raw_dtypes = os.getenv("DEEPKLOX_MHA_DTYPES", "all")
+    requested = {
+        value.strip().lower()
+        for value in re.split(r"[,;\s]+", raw_dtypes)
+        if value.strip()
+    }
+
+    if not requested or "all" in requested:
+        return None
+
+    invalid_values = sorted(requested - set(XPU_MHA_DTYPES))
+    if invalid_values:
+        raise ValueError(
+            "Unsupported DEEPKLOX_MHA_DTYPES value(s): "
+            f"{', '.join(invalid_values)}. Supported values are: "
+            f"{', '.join(XPU_MHA_DTYPES + ('all',))}"
+        )
+
+    return requested
 
 
 def get_xpu_mha_page_sizes():
@@ -736,6 +774,8 @@ DEEPKLOX_CMAKE_FAMILIES = (
     "core",
 )
 DEEPKLOX_ENABLED_CMAKE_FAMILIES = ()
+# Non-empty MHA compile tiers ("light", "heavy"), set by write_cmake_source_manifest().
+DEEPKLOX_MHA_COMPILE_TIERS = ()
 
 
 def classify_cmake_family(source):
@@ -755,8 +795,15 @@ def classify_cmake_family(source):
     if (
         source == "csrc/sparse_mla_fwd.cpp"
         or source.startswith("csrc/mla/instantiations/sparse_mla_")
+        or source == "csrc/mla/xe_3/mla_window_prefill.cpp"
         or source == "csrc/mla/xe_3/sparse_mla_splitkv.cpp"
         or source == "csrc/mla/xe_3/sparse_mla_prefill_v4.cpp"
+        or source == "csrc/mla/xe_3/flash_mla_bf16_dsplit.cpp"
+        or source == "csrc/mla/xe_3/flash_mla_bf16_hsplit.cpp"
+        or source == "csrc/mla/xe_3/flash_mla_bf16_hsplit_narrow.cpp"
+        or source == "csrc/mla/xe_3/flash_mla_bf16_hsplit_576.cpp"
+        or source == "csrc/mla/xe_3/flash_mla_bf16_hsplit_v32.cpp"
+        or source == "csrc/mla/xe_3/flash_mla_bf16_splitk.cpp"
         or source.startswith("csrc/qsa/")
     ):
         return "sparse_attn"
@@ -773,7 +820,7 @@ def classify_cmake_family(source):
 
 def write_cmake_source_manifest(sycl_sources, host_sources, compile_macros):
     """Write stable CMake source lists after all generators have run."""
-    global DEEPKLOX_ENABLED_CMAKE_FAMILIES
+    global DEEPKLOX_ENABLED_CMAKE_FAMILIES, DEEPKLOX_MHA_COMPILE_TIERS
     normalized_sycl = [source.replace(os.sep, "/") for source in sycl_sources]
     normalized_host = [source.replace(os.sep, "/") for source in host_sources]
     all_sources = normalized_sycl + normalized_host
@@ -810,14 +857,25 @@ def write_cmake_source_manifest(sycl_sources, host_sources, compile_macros):
         if families[family] or host_families[family]
     )
 
+    # MHA kernels compile in two job pools by compile memory, before the other families.
+    mha_tiers = {"light": [], "heavy": []}
+    rest = []
+    for source in families["mha"]:
+        if source.startswith(("build/generated/mha/", "csrc/mha/")):
+            mha_tiers[mha_build_helper.compile_tier(source)].append(source)
+        else:
+            rest.append(source)
+    families["mha"] = rest
+    DEEPKLOX_MHA_COMPILE_TIERS = tuple(tier for tier in mha_tiers if mha_tiers[tier])
+
     definitions = []
     for macro in compile_macros:
         if macro.startswith("-D"):
             definitions.append(macro[2:])
 
-    def emit_list(name, values):
+    def emit_list(name, values, key=None):
         lines = [f"set({name}\n"]
-        lines.extend(f"  [==[{value}]==]\n" for value in sorted(values))
+        lines.extend(f"  [==[{value}]==]\n" for value in sorted(values, key=key))
         lines.append(")\n")
         return "".join(lines)
 
@@ -829,6 +887,16 @@ def write_cmake_source_manifest(sycl_sources, host_sources, compile_macros):
         )
         content.append(
             emit_list(f"DEEPKLOX_{cmake_name}_HOST_SOURCES", host_families[family])
+        )
+    # An empty list would unset the CMake variable, so only non-empty tiers are listed.
+    content.append(emit_list("DEEPKLOX_MHA_COMPILE_TIERS", DEEPKLOX_MHA_COMPILE_TIERS))
+    for tier in DEEPKLOX_MHA_COMPILE_TIERS:
+        content.append(
+            emit_list(
+                f"DEEPKLOX_MHA_{tier.upper()}_SOURCES",
+                mha_tiers[tier],
+                key=mha_build_helper.compile_order,
+            )
         )
     content.append(emit_list("DEEPKLOX_COMPILE_DEFINITIONS", sorted(set(definitions))))
 
@@ -861,6 +929,27 @@ def ensure_max_jobs():
         "a lower `MAX_JOBS=N` value."
     )
     return max_jobs
+
+
+def get_mha_max_jobs(max_jobs):
+    if os.getenv("DEEPKLOX_MHA_MAX_JOBS") is not None:
+        return get_positive_int_env("DEEPKLOX_MHA_MAX_JOBS", max_jobs)
+    psutil = importlib.import_module("psutil")
+    free_memory_gb = psutil.virtual_memory().available / (1024**3)
+    mha_jobs = max(
+        max_jobs,
+        min(
+            DEFAULT_MAX_JOBS,
+            os.cpu_count() or 1,
+            int(free_memory_gb / MHA_COMPILE_GB_PER_JOB),
+        ),
+    )
+    print(
+        f"Auto set DEEPKLOX_MHA_MAX_JOBS to `{mha_jobs}` assuming each MHA job may "
+        f"require about {MHA_COMPILE_GB_PER_JOB}GB of memory. If you see memory "
+        "pressure, please use a lower `DEEPKLOX_MHA_MAX_JOBS=N` value."
+    )
+    return mha_jobs
 
 
 def cleanup_generated_build_sources():
@@ -1012,6 +1101,7 @@ if IS_XPU:
         print("Building block-sparse XE3 MHA prefill (CRI).")
     xpu_mha_head_dims = get_xpu_mha_head_dims()
     xpu_mha_head_dim_macros = get_xpu_mha_head_dim_macros(xpu_mha_head_dims)
+    xpu_mha_dtypes = get_xpu_mha_dtypes()
     xpu_mha_page_sizes = get_xpu_mha_page_sizes()
     xpu_mha_page_size_macros = get_xpu_mha_page_size_macros(xpu_mha_page_sizes)
     xpu_mha_varlen_variants = get_xpu_mha_varlen_variants()
@@ -1048,6 +1138,10 @@ if IS_XPU:
     write_build_config_header("deepklox_kda_config.h", kda_config_macros)
     print(f"Building XPU kernel groups: {sorted(xpu_kernel_groups)}")
     print(f"Building XPU MHA head dims: {sorted(xpu_mha_head_dims)}")
+    print(
+        "Building XPU MHA data formats: "
+        f"{'all' if xpu_mha_dtypes is None else sorted(xpu_mha_dtypes)}"
+    )
     print(f"Building XPU MHA page sizes: {sorted(xpu_mha_page_sizes)}")
     print(f"Building XPU MHA varlen variants: {sorted(xpu_mha_varlen_variants)}")
     print(f"Building XPU MHA paged variants: {sorted(xpu_mha_paged_variants)}")
@@ -1132,7 +1226,23 @@ if IS_XPU:
             "csrc/mla/instantiations/sparse_mla_prefill_fwd_topklen_k512.cpp",
             "csrc/mla/instantiations/sparse_mla_prefill_fwd_k576.cpp",
             "csrc/mla/instantiations/sparse_mla_prefill_fwd_topklen_k576.cpp",
+            "csrc/mla/instantiations/sparse_mla_prefill_v4_v41.cpp",
+            "csrc/mla/instantiations/sparse_mla_prefill_v4_v41_mxfp4.cpp",
+            "csrc/mla/instantiations/sparse_mla_prefill_v4_raw512.cpp",
+            "csrc/mla/instantiations/sparse_mla_prefill_v4_bf16.cpp",
+            "csrc/mla/instantiations/sparse_mla_prefill_v4_fp8_v32.cpp",
+            "csrc/mla/instantiations/sparse_mla_prefill_v4_bf16_576.cpp",
+            "csrc/mla/instantiations/sparse_mla_prefill_v4_v41_h32.cpp",
+            "csrc/mla/instantiations/sparse_mla_prefill_v4_raw512_h32.cpp",
+            "csrc/mla/instantiations/sparse_mla_prefill_v4_bf16_h32.cpp",
+            "csrc/mla/instantiations/sparse_mla_prefill_v4_fp8_v32_h32.cpp",
+            "csrc/mla/instantiations/sparse_mla_prefill_v4_bf16_576_h32.cpp",
+            "csrc/mla/instantiations/sparse_mla_prefill_v4_v41_h16.cpp",
+            "csrc/mla/instantiations/sparse_mla_prefill_v4_raw512_h16.cpp",
+            "csrc/mla/instantiations/sparse_mla_prefill_v4_bf16_h16.cpp",
+            "csrc/mla/instantiations/sparse_mla_prefill_v4_fp8_v32_h16.cpp",
             "csrc/mla/xe_3/sparse_mla_prefill_v4.cpp",
+            "csrc/mla/xe_3/mla_window_prefill.cpp",
         ]
     if xpu_sparse_mla_decode_enabled:
         instantiation_sources += [
@@ -1192,6 +1302,12 @@ if IS_XPU:
     if xpu_sparse_mla_prefill_enabled or xpu_sparse_mla_decode_enabled:
         instantiation_sources += [
             "csrc/mla/xe_3/sparse_mla_splitkv.cpp",
+            "csrc/mla/xe_3/flash_mla_bf16_dsplit.cpp",
+            "csrc/mla/xe_3/flash_mla_bf16_hsplit.cpp",
+            "csrc/mla/xe_3/flash_mla_bf16_hsplit_narrow.cpp",
+            "csrc/mla/xe_3/flash_mla_bf16_hsplit_576.cpp",
+            "csrc/mla/xe_3/flash_mla_bf16_hsplit_v32.cpp",
+            "csrc/mla/xe_3/flash_mla_bf16_splitk.cpp",
         ]
 
     if xpu_sparse_mla_prefill_enabled or xpu_sparse_mla_decode_enabled:
@@ -1218,6 +1334,7 @@ if IS_XPU:
         xpu_mha_page_sizes,
         xpu_mha_varlen_variants,
         xpu_mha_paged_variants,
+        xpu_mha_dtypes,
     )
     interface_sources += xe3_mha_interfaces
     instantiation_sources += xe3_mha_instantiations
@@ -1277,6 +1394,14 @@ if IS_XPU:
             "csrc/grouped_gemm/xe_3/grouped_gemm_xe3.cpp",
         ]
         instantiation_sources += get_xpu_moe_xe3_kernel_sources()
+        # mxfp4 down kernels.
+        instantiation_sources += [
+            "csrc/grouped_gemm/xe_3/kernels/moe_grouped_gemm/mxfp4_down/runner/greedy_mxfp4_w2.cpp",
+            "csrc/grouped_gemm/xe_3/kernels/moe_grouped_gemm/mxfp4_down/runner/greedy_mxfp4_aligned.cpp",
+            "csrc/grouped_gemm/xe_3/kernels/moe_grouped_gemm/mxfp4_down/runner/greedy_mxfp4_w2_prefill.cpp",
+            "csrc/grouped_gemm/xe_3/kernels/moe_grouped_gemm/mxfp4_down/runner/greedy_mxfp4_decode.cpp",
+            "csrc/grouped_gemm/xe_3/kernels/moe_grouped_gemm/mxfp4_down/mxfp4_down.cpp",
+        ]
 
     if xpu_gated_mla_gemm_enabled:
         interface_sources += [
@@ -1288,6 +1413,7 @@ if IS_XPU:
             "csrc/kda/kda_interface.cpp",
             "csrc/kda/kda_optimized.cpp",
             "csrc/kda/kda_mtp.cpp",
+            "csrc/kda/kda_short_prefill.cpp",
         ]
         interface_sources += [
             "csrc/kda/xe_3/flash_kda_xe3.cpp",
@@ -1321,6 +1447,12 @@ if IS_XPU:
             "csrc/causal_conv1d/instances/fwd_state_f32_aligned.cpp",
             "csrc/causal_conv1d/instances/fwd_state_f32_unaligned.cpp",
         ]
+        if xpu_gdn_enabled:
+            # Gate-copy variants, called only by the GDN conv route.
+            instantiation_sources += [
+                "csrc/causal_conv1d/instances/fwd_gates_bf16.cpp",
+                "csrc/causal_conv1d/instances/fwd_gates_f32.cpp",
+            ]
 
     if xpu_conv3d_enabled:
         # BF16 conv3d (implicit GEMM): channels-last (all configs in one instance file), channels-first.
@@ -1389,6 +1521,8 @@ if IS_XPU:
         if SAGEATTN_V3_PURE:
             interface_sources += [
                 "csrc/sageattn/v3_pure/sageattn_v3_pure_fwd.cpp",
+                "csrc/sageattn/v3_pure/sageattn_v3_tqk_fold.cpp",
+                "csrc/sageattn/v3_pure/sageattn_v3_tqk_fold_guard.cpp",
             ]
         if SAGEATTN_PHYBRID:
             interface_sources += [
@@ -1414,10 +1548,17 @@ if IS_XPU:
         interface_sources += [
             "csrc/gdn/xe_3/gdn_prefill_xe3.cpp",
             "csrc/gdn/xe_3/gdn_prefill_single_launch_xe3.cpp",
-            # Not merged into the plain unit: IGC compiles a TU's kernels as
-            # one module, and beside these the plain bf16 single-launch
-            # kernels compile to different code.
+            # Not merged into the plain unit (checkpoint, bf16-row checkpoint,
+            # kL1 instances): IGC compiles a TU's kernels as one module, and
+            # beside these the plain bf16 single-launch kernels compile to
+            # different code.
             "csrc/gdn/xe_3/gdn_prefill_single_launch_checkpoint_xe3.cpp",
+            "csrc/gdn/xe_3/gdn_prefill_single_launch_bf16_rows_xe3.cpp",
+            "csrc/gdn/xe_3/gdn_prefill_single_launch_l1_xe3.cpp",
+            # Its own unit for the same reason: the conv-in-single-launch
+            # instances.
+            "csrc/gdn/xe_3/gdn_prefill_single_launch_conv_xe3.cpp",
+            "csrc/gdn/xe_3/gdn_prefill_single_launch_flags_xe3.cpp",
             "csrc/gdn/xe_3/gdn_decode_xe3.cpp",
             "csrc/gdn/xe_3/gdn_verify_xe3.cpp",
             "csrc/gdn/xe_3/gdn_conv_xe3.cpp",
@@ -1470,7 +1611,7 @@ if IS_XPU:
         )
 
     if xpu_hc_enabled:
-        interface_sources += ["csrc/hc/hc_ops.cpp"]
+        interface_sources += ["csrc/hc/hc_ops.cpp", "csrc/hc/hc_up_gate_mix.cpp"]
     if xpu_ple_enabled:
         interface_sources += ["csrc/ple/ple_gate.cpp"]
 
@@ -1847,6 +1988,20 @@ class CMakeBuildExtension(build_ext):
             + ("ON" if os.environ.get("XPU_PRINT_GRF_USAGE", "0") == "1" else "OFF"),
             f"-DDEEPKLOX_IGC_VECTOR_ALIAS_BB_THRESHOLD={IGC_VECTOR_ALIAS_BB_THRESHOLD}",
         ]
+        build_jobs = max_jobs
+        if DEEPKLOX_MHA_COMPILE_TIERS:
+            # N light plus N / 2 heavy jobs (N = 1: one shared job); other families wait
+            # for the MHA kernels, so the pools never overlap them.
+            mha_jobs = get_mha_max_jobs(max_jobs)
+            heavy_jobs = mha_jobs // 2
+            cmake_args += [
+                f"-DDEEPKLOX_MHA_LIGHT_JOBS={mha_jobs}",
+                f"-DDEEPKLOX_MHA_HEAVY_JOBS={heavy_jobs}",
+            ]
+            build_jobs = max(
+                max_jobs,
+                mha_jobs + (heavy_jobs if "heavy" in DEEPKLOX_MHA_COMPILE_TIERS else 0),
+            )
         print(
             "CMake split build: "
             f"{parallel_links} parallel device links x {per_link_jobs} internal jobs "
@@ -1859,7 +2014,7 @@ class CMakeBuildExtension(build_ext):
                 "--build",
                 os.fspath(cmake_build_dir),
                 "--parallel",
-                str(max_jobs),
+                str(build_jobs),
                 "--target",
                 "deepklox_all",
             ],

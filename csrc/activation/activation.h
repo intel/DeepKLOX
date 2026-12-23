@@ -21,11 +21,17 @@ namespace FLASH_NAMESPACE {
 // With expert_ids, smooth_scale is [num_experts, hidden_size] and row r uses
 // vector expert_ids[r]; rows whose id falls outside [0, num_experts) are left
 // untouched, so the caller must pre-fill the outputs if it reads them back.
+// With expert_scale_desc too, per_token_scale is moe_gemm's padded A-scale surface
+// (moe_a_scale_desc with scale_k 1, fp32) and row r is grouped row r of expert_ids[r].
+// group_size 32 writes MXFP8: e4m3 values and one e8m0 scale per 32 columns, [num_rows,
+// hidden_size / 32] or the padded surface of scale_k hidden_size / 32, float8_e8m0fnu.
 void swiglu_dynamic_quant(
     const at::Tensor& tokens,                     // [num_rows, 2 * hidden_size] bf16/fp16
     const at::Tensor& smooth_scale,               // [hidden_size] or [num_experts, hidden_size] fp32
     const c10::optional<at::Tensor>& expert_ids,  // [num_rows] int32, optional
     at::Tensor& quant_tokens,                     // [num_rows, hidden_size] int8/fp8_e4m3fn
-    at::Tensor& per_token_scale);                 // [num_rows] fp32
+    at::Tensor& per_token_scale,                  // [num_rows] fp32, or the padded surface
+    const c10::optional<at::Tensor>& expert_scale_desc,  // [2, num_experts + 1] int32, optional
+    int64_t group_size);                          // 0 per-token, 32 MXFP8
 
 } // namespace FLASH_NAMESPACE

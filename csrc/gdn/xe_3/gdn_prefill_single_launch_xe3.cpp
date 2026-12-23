@@ -60,13 +60,21 @@ bool on_line(const void *p) {
 }
 
 /* instance_fits for G = 1, 2 and 3, each with an fp32 and a bf16 state, once
- * per device, and for the checkpoint instances only once a call has
- * checkpoints: the query loads their module onto the device. */
-bool device_fits(sycl::queue &queue, int64_t g, bool bf16_state, bool ckpt) {
+ * per device, and for the checkpoint (ckpt), the Bf16Rows (bf16_rows: G = 2,
+ * bf16 state), the kL1 (l1) and the has_initial_state (flags) instances only
+ * once a call takes them: the query loads their module onto the device. */
+bool device_fits(sycl::queue &queue, int64_t g, bool bf16_state, bool ckpt,
+                 bool bf16_rows, bool l1 = false, bool flags = false) {
   struct Fit {
     sycl::device dev;
     bool known[2];      // [checkpoints]
     bool fits[2][3][2]; // [checkpoints][G - 1][bf16 state]
+    bool bf16_rows_known;
+    bool bf16_rows_fits;
+    bool l1_known;
+    bool l1_fits[2]; // the kL1 instances, [bf16 state]
+    bool flags_known;
+    bool flags_fits[3][2]; // the has_initial_state instances
   };
   static std::mutex mutex;
   static std::vector<Fit> cache;
@@ -75,8 +83,31 @@ bool device_fits(sycl::queue &queue, int64_t g, bool bf16_state, bool ckpt) {
   auto it = std::find_if(cache.begin(), cache.end(),
                          [&](const Fit &f) { return f.dev == dev; });
   if (it == cache.end()) {
-    cache.push_back(Fit{dev, {}, {}});
+    cache.push_back(Fit{dev, {}, {}, false, false, false, {}, false, {}});
     it = cache.end() - 1;
+  }
+  if (bf16_rows) {
+    if (g != 2 || !bf16_state)
+      return false;
+    if (!it->bf16_rows_known) {
+      it->bf16_rows_fits = detail::bf16_rows_instance_fits(queue, dev);
+      it->bf16_rows_known = true;
+    }
+    return it->bf16_rows_fits;
+  }
+  if (l1) {
+    if (!it->l1_known) {
+      detail::l1_instances_fit(queue, dev, it->l1_fits);
+      it->l1_known = true;
+    }
+    return g == 3 && !ckpt && it->l1_fits[bf16_state];
+  }
+  if (flags) {
+    if (!it->flags_known) {
+      detail::flags_instances_fit(queue, dev, it->flags_fits);
+      it->flags_known = true;
+    }
+    return g >= 1 && g <= 3 && !ckpt && it->flags_fits[g - 1][bf16_state];
   }
   if (!it->known[ckpt]) {
     if (ckpt)
@@ -126,8 +157,13 @@ bool prefill_supported(sycl::queue &queue, const PrefillArguments &a) {
        a.checkpoint_every <= std::numeric_limits<int>::max() &&
        a.checkpoint_state != nullptr && a.checkpoint_cu_starts != nullptr &&
        a.checkpoint_rows >= 0 && on_line(a.checkpoint_state));
+  /* has_initial_state: its own instances, without checkpoints. bf16 rows:
+   * device_fits takes them at G = 2 with a bf16 state only. */
+  const bool flags = a.has_initial_state != nullptr;
+  const bool bf16_rows = ckpt && a.bf16_checkpoint;
   return heads_ok && prefill_sizes_fit(a) && inputs_ok && layout_ok &&
-         ckpt_ok && device_fits(queue, g, a.bf16_state, ckpt);
+         ckpt_ok && !(flags && ckpt) &&
+         device_fits(queue, g, a.bf16_state, ckpt, bf16_rows, false, flags);
 }
 
 void launch_prefill(sycl::queue &queue, const PrefillArguments &a) {
@@ -136,8 +172,15 @@ void launch_prefill(sycl::queue &queue, const PrefillArguments &a) {
                         "does not cover");
   /* At most one work-group per Xe-core; each walks every grid-th unit. */
   const int wgs = static_cast<int>(std::min(prefill_units(a), a.xe_cores));
-  if (a.checkpoint_every > 0)
+  if (a.checkpoint_every > 0 && a.bf16_checkpoint)
+    detail::submit_bf16_rows_instance(queue, a, wgs);
+  else if (a.checkpoint_every > 0)
     detail::submit_checkpoint_instance(queue, a, wgs);
+  else if (a.has_initial_state != nullptr)
+    detail::submit_flags_instance(queue, a, wgs);
+  else if (prefill_l1_reads(a) &&
+           device_fits(queue, 3, a.bf16_state, false, false, true))
+    detail::submit_l1_instance(queue, a, wgs);
   else
     detail::submit_instance<false>(queue, a, wgs);
 }
@@ -171,7 +214,7 @@ std::optional<sl::PrefillArguments> single_launch_plan(
     const std::optional<at::Tensor> &initial_state, bool carries_state,
     bool qk_prenormalized, float scale,
     const std::optional<FusedGating> &gating,
-    const std::optional<PrefillCheckpoints> &checkpoints,
+    const std::optional<PrefillCheckpoints> &checkpoints, bool require_pays_off,
     std::optional<sl::PrefillArguments> *balance_rejected) {
   const int64_t hv = v.size(1);
   const int64_t stride_0 = final_state.stride(0);
@@ -229,7 +272,8 @@ std::optional<sl::PrefillArguments> single_launch_plan(
   args.o = output.data_ptr();
   /* As launch_gdn_prefill: a request with no rows stores nothing. */
   if (checkpoints.has_value() && checkpoints->state.size(0) > 0) {
-    args.checkpoint_state = checkpoints->state.data_ptr<float>();
+    args.checkpoint_state = checkpoints->state.data_ptr();
+    args.bf16_checkpoint = checkpoints->state.scalar_type() == at::kBFloat16;
     args.checkpoint_cu_starts =
         checkpoints->cu_starts.const_data_ptr<int64_t>();
     args.checkpoint_rows = checkpoints->state.size(0);
@@ -238,7 +282,7 @@ std::optional<sl::PrefillArguments> single_launch_plan(
   args.xe_cores = query_sm_count(queue);
   if (!sl::prefill_supported(queue, args))
     return std::nullopt;
-  if (sl::prefill_pays_off(args))
+  if (!require_pays_off || sl::prefill_pays_off(args))
     return args;
   if (balance_rejected != nullptr && args.max_seqlen > 0) {
     args.max_seqlen = 0;

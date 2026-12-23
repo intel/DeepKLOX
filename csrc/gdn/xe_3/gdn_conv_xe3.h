@@ -10,6 +10,7 @@
 #include <sycl/sycl.hpp>
 
 #include "../../namespace_config.h"
+#include "../common/gdn_seq_offsets.h"
 
 /* Xe3p Conv1D updates with BF16 input/output and BF16/FP32 state.
  * Plain decode and split decode without normalization use the shared Conv1D
@@ -117,7 +118,7 @@ bool can_run_causal_conv1d_fn(
     const std::optional<at::Tensor>& bias,
     const std::optional<at::Tensor>& conv_states,
     const at::Tensor& query_start_loc,
-    const std::optional<at::Tensor>& query_start_loc_cpu,  // host copy, or nullopt
+    const HostSeqOffsets& host_offsets,  // read_host_seq_offsets of query_start_loc
     int64_t num_q_heads,
     int64_t num_k_heads,
     int64_t num_v_heads,
@@ -133,8 +134,11 @@ bool can_run_causal_conv1d_fn(
  * has_initial_state nullopt means every sequence continues its slot, both as in
  * the generic kernel. The kernels read the weight tap-major, [W, dim]:
  * weight_tap_major when the caller prepacked it once, else a per-call
- * transpose of weight. */
-void causal_conv1d_fn(
+ * transpose of weight. mixed_ba (bf16 [T, 2 * Hv], rows contiguous) with ba
+ * (float [2, T, Hv], contiguous) asks for ba[i][t][h] = mixed_ba[t][i * Hv + h]
+ * in the same launch; returns whether it was written (else the caller fills
+ * ba). */
+bool causal_conv1d_fn(
     sycl::queue& queue,
     at::Tensor& q,
     at::Tensor& k,
@@ -152,6 +156,8 @@ void causal_conv1d_fn(
     int64_t head_k_dim,
     int64_t head_v_dim,
     bool use_silu,
-    bool apply_l2norm);
+    bool apply_l2norm,
+    const std::optional<at::Tensor>& mixed_ba = std::nullopt,
+    const std::optional<at::Tensor>& ba = std::nullopt);
 
 } // namespace FLASH_NAMESPACE::gdn_xe3

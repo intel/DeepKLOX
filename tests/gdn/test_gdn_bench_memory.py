@@ -138,6 +138,21 @@ FULL_SCOPE_PARAMS = {
         "--conv-state-dtype",
         "float32",
     ],
+    # vLLM's prefill call: no host offsets, and a conv history read through a
+    # slot table (the conv check keeps a copy of the pool).
+    "prefill_vllm_call": [
+        "--sweep",
+        "--scenario",
+        "prefill",
+        "--no-host-offsets",
+        "--conv-history",
+        "--prefill-batch-sizes",
+        "2,8",
+        "--prefill-seq-lens",
+        "4,1024,4096",
+        "--num-v-heads",
+        "32,128",
+    ],
     # --state-dtype: a bf16 state halves the op's state tensors but not the
     # fp32 h0 the cases start from.
     "state_dtype": ["float32", "bfloat16"],
@@ -232,6 +247,21 @@ CI_SCOPE_PARAMS = {
         "32",
         "--conv-state-dtype",
         "float32",
+    ],
+    "prefill_vllm_call": [
+        "--sweep",
+        "--scenario",
+        "prefill",
+        "--no-host-offsets",
+        "--conv-history",
+        "--prefill-batch-sizes",
+        "2",
+        "--prefill-seq-lens",
+        "4,1024",
+        "--num-v-heads",
+        "32",
+        "--check-piece-mb",
+        "8",
     ],
     "state_dtype": ["float32"],
 }

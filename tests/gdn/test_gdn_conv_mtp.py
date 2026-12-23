@@ -168,11 +168,11 @@ def fixture(width, dtype, lengths, dq=128, dv=128, nv=4, bias=True, slots=None):
     ),
 )
 def test_rectangular_and_varlen_repro(
-    width, dtype, split, norm, packed, head=128, lengths=(4, 4, 4, 4)
+    width, dtype, split, norm, packed, head=128, lengths=(4, 4, 4, 4), with_bias=True
 ):
     lengths = list(lengths)
     geom, x, state, weight, bias, slots, accepted = fixture(
-        width, dtype, lengths, dq=head, dv=head
+        width, dtype, lengths, dq=head, dv=head, bias=with_bias
     )
     original = state.clone()
     expected, state_ref = reference(
@@ -215,6 +215,28 @@ def test_rectangular_and_varlen_repro(
     assert torch.equal(state.cpu(), state_ref)
 
 
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+@pytest.mark.parametrize(
+    "width,head,split,norm,with_bias",
+    [
+        (4, 128, False, False, False),
+        (8, 32, True, True, True),
+        (3, 256, False, True, True),
+    ],
+)
+def test_rectangular_two_row_pass(dtype, width, head, split, norm, with_bias):
+    test_rectangular_and_varlen_repro(
+        width,
+        dtype,
+        split=split,
+        norm=norm,
+        packed=False,
+        head=head,
+        lengths=(2,) * 4,
+        with_bias=with_bias,
+    )
+
+
 @pytest.mark.parametrize(
     "head,width,dtype,packed",
     itertools.product(
@@ -223,6 +245,175 @@ def test_rectangular_and_varlen_repro(
 )
 def test_extreme_speculative_head_widths(head, width, dtype, packed):
     test_rectangular_and_varlen_repro(width, dtype, True, True, packed, head=head)
+
+
+@pytest.mark.parametrize(
+    "dq,dv,nq,nv,norm",
+    [
+        (128, 128, 4, 4, False),
+        (64, 64, 1, 1, True),
+        (32, 64, 1, 3, True),
+        (32, 64, 1, 3, False),
+    ],
+)
+@pytest.mark.parametrize("length", [2, 4, 8])
+@pytest.mark.parametrize("split,packed", [(False, False), (True, True)])
+def test_large_batch_occupancy_route(dq, dv, nq, nv, norm, length, split, packed):
+    # Enough sequences for BF16 width-4 passes with 64-wide heads to take the
+    # two-sub-group launch; odd head counts leave the last sub-group idle.
+    torch.manual_seed(23)
+    geom = {
+        "num_q_heads": nq,
+        "num_k_heads": nq,
+        "num_v_heads": nv,
+        "head_q_dim": dq,
+        "head_k_dim": dq,
+        "head_v_dim": dv,
+    }
+    dim = 2 * nq * dq + nv * dv
+    # Without normalization, heads of at least 64 channels run as 64-wide
+    # slices; narrower heads keep one sub-group per head.
+    uniform = not norm and min(dq, dv) >= 64
+    heads = dim // 64 if uniform else 2 * nq + nv
+    batch = -(-1024 // heads) + 1
+    lengths = [length - i % 2 for i in range(batch)] if packed else [length] * batch
+    width, cols = 4, 3 + max(length - 1, 3)
+    state = torch.randn(
+        batch + 2, cols + 3, dim, device="xpu", dtype=torch.bfloat16
+    ).transpose(1, 2)
+    x = torch.randn(sum(lengths), dim, device="xpu", dtype=torch.bfloat16) * 0.3
+    weight = torch.randn(dim, width, device="xpu", dtype=torch.bfloat16) * 0.1
+    bias = torch.randn(dim, device="xpu", dtype=torch.bfloat16) * 0.1
+    slots = torch.randperm(batch + 2, dtype=torch.int32)[:batch]
+    slots[1] = -1
+    accepted = torch.tensor(
+        [1 + i % lengths[i] for i in range(batch)], dtype=torch.int32
+    )
+    expected, state_ref = reference(
+        x, state, weight, bias, lengths, slots, accepted, geom, norm, True, 1e-6
+    )
+    starts = torch.tensor(
+        [0] + list(itertools.accumulate(lengths)), device="xpu", dtype=torch.int32
+    )
+    actual = causal_conv1d_update(
+        x if packed else x.reshape(batch, length, -1),
+        state,
+        weight,
+        bias=bias,
+        conv_state_indices=slots.xpu(),
+        num_accepted_tokens=accepted.xpu(),
+        query_start_loc=starts if packed else None,
+        max_seq_len=length if packed else None,
+        apply_qkv_split=split,
+        apply_l2norm=norm,
+        weight_tap_major=prepack_causal_conv1d_weight(weight),
+        **geom,
+    )
+    if split:
+        actual = torch.cat([t.reshape(x.size(0), -1) for t in actual], -1)
+    valid = torch.ones(x.size(0), dtype=torch.bool)
+    valid[lengths[0] : sum(lengths[:2])] = False
+    torch.testing.assert_close(
+        actual.reshape_as(x).cpu()[valid], expected[valid], atol=2e-2, rtol=2e-2
+    )
+    assert torch.equal(state.cpu(), state_ref)
+
+
+# BF16 width-4 batches of 64-wide heads at the edges of the occupancy gate:
+# batch x (2 * nq + nv) sub-groups gives 1024, 1025 and 8192.
+@pytest.mark.parametrize("nq,nv,batch", [(1, 14, 64), (1, 23, 41), (4, 8, 512)])
+@pytest.mark.parametrize("length", [4, 5])
+def test_occupancy_gate_boundaries(nq, nv, batch, length):
+    torch.manual_seed(31)
+    geom = {
+        "num_q_heads": nq,
+        "num_k_heads": nq,
+        "num_v_heads": nv,
+        "head_q_dim": 64,
+        "head_k_dim": 64,
+        "head_v_dim": 64,
+    }
+    dim = (2 * nq + nv) * 64
+    state = torch.randn(
+        batch + 2, 3 + length + 2, dim, device="xpu", dtype=torch.bfloat16
+    ).transpose(1, 2)
+    x = torch.randn(batch * length, dim, device="xpu", dtype=torch.bfloat16) * 0.3
+    weight = torch.randn(dim, 4, device="xpu", dtype=torch.bfloat16) * 0.1
+    bias = torch.randn(dim, device="xpu", dtype=torch.bfloat16) * 0.1
+    slots = torch.randperm(batch + 2, dtype=torch.int32)[:batch]
+    accepted = torch.tensor([1 + i % length for i in range(batch)], dtype=torch.int32)
+    lengths = [length] * batch
+    expected, state_ref = reference(
+        x, state, weight, bias, lengths, slots, accepted, geom, False, True, 1e-6
+    )
+    actual = causal_conv1d_update(
+        x.reshape(batch, length, -1),
+        state,
+        weight,
+        bias=bias,
+        conv_state_indices=slots.xpu(),
+        num_accepted_tokens=accepted.xpu(),
+        weight_tap_major=prepack_causal_conv1d_weight(weight),
+        **geom,
+    )
+    torch.testing.assert_close(
+        actual.reshape_as(x).cpu(),
+        expected,
+        atol=OUTPUT_TOLERANCE,
+        rtol=OUTPUT_TOLERANCE,
+    )
+    assert torch.equal(state.cpu(), state_ref)
+
+
+@pytest.mark.parametrize("batch", [1, 2])
+@pytest.mark.parametrize("split,norm", [(False, False), (True, False)])
+def test_small_batch_two_row_pass(batch, split, norm):
+    """Rectangular 2-token BF16 width-4 64-wide heads below the 1024-subgroup
+    occupancy gate (hits the 1-sub-group 2-row 128-GRF pass)."""
+    torch.manual_seed(37)
+    geom = {
+        "num_q_heads": 8,
+        "num_k_heads": 8,
+        "num_v_heads": 8,
+        "head_q_dim": 128,
+        "head_k_dim": 128,
+        "head_v_dim": 128,
+    }
+    dim = 3 * 8 * 128
+    length = 2
+    state = torch.randn(
+        batch + 2, 3 + length + 1, dim, device="xpu", dtype=torch.bfloat16
+    ).transpose(1, 2)
+    x = torch.randn(batch * length, dim, device="xpu", dtype=torch.bfloat16) * 0.3
+    weight = torch.randn(dim, 4, device="xpu", dtype=torch.bfloat16) * 0.1
+    bias = torch.randn(dim, device="xpu", dtype=torch.bfloat16) * 0.1
+    slots = torch.randperm(batch + 2, dtype=torch.int32)[:batch]
+    accepted = torch.tensor([1 + i % length for i in range(batch)], dtype=torch.int32)
+    lengths = [length] * batch
+    expected, state_ref = reference(
+        x, state, weight, bias, lengths, slots, accepted, geom, norm, True, 1e-6
+    )
+    actual = causal_conv1d_update(
+        x.reshape(batch, length, -1),
+        state,
+        weight,
+        bias=bias,
+        conv_state_indices=slots.xpu(),
+        num_accepted_tokens=accepted.xpu(),
+        apply_qkv_split=split,
+        apply_l2norm=norm,
+        weight_tap_major=prepack_causal_conv1d_weight(weight),
+        **geom,
+    )
+    if split:
+        actual = torch.cat([t.reshape(x.size(0), -1) for t in actual], -1)
+    torch.testing.assert_close(
+        actual.reshape_as(x).cpu(),
+        expected,
+        atol=OUTPUT_TOLERANCE,
+        rtol=OUTPUT_TOLERANCE,
+    )
+    assert torch.equal(state.cpu(), state_ref)
 
 
 @pytest.mark.parametrize(
@@ -419,6 +610,110 @@ def test_graph_replay_reads_updated_metadata(dtype, packed, split, norm):
         torch.testing.assert_close(
             output.cpu().reshape_as(expected),
             expected,
+            atol=OUTPUT_TOLERANCE,
+            rtol=OUTPUT_TOLERANCE,
+        )
+        assert torch.equal(state.cpu(), state_ref)
+
+
+@pytest.mark.parametrize(
+    "dq,dv,nq,nv,norm", [(128, 128, 4, 4, False), (64, 64, 1, 1, True)]
+)
+@pytest.mark.parametrize("packed", [False, True])
+def test_graph_replay_large_batch_occupancy_route(dq, dv, nq, nv, norm, packed):
+    # A captured BF16 width-4 batch large enough for the two-sub-group launch;
+    # each replay must read the slots, counts and starts written in place.
+    torch.manual_seed(29)
+    geom = {
+        "num_q_heads": nq,
+        "num_k_heads": nq,
+        "num_v_heads": nv,
+        "head_q_dim": dq,
+        "head_k_dim": dq,
+        "head_v_dim": dv,
+    }
+    dim = 2 * nq * dq + nv * dv
+    # Without normalization, heads of at least 64 channels run as 64-wide
+    # slices; narrower heads keep one sub-group per head.
+    uniform = not norm and min(dq, dv) >= 64
+    heads = dim // 64 if uniform else 2 * nq + nv
+    batch = -(-1024 // heads) + 1
+    length, most = 4, 7 if packed else 4
+    state = torch.randn(
+        batch + 2, 3 + most + 2, dim, device="xpu", dtype=torch.bfloat16
+    ).transpose(1, 2)
+    original = state.clone()
+    x = torch.randn(batch * length, dim, device="xpu", dtype=torch.bfloat16)
+    weight = torch.randn(dim, 4, device="xpu", dtype=torch.bfloat16) * 0.1
+    bias = torch.randn(dim, device="xpu", dtype=torch.bfloat16) * 0.1
+    slots = torch.arange(batch, device="xpu", dtype=torch.int32)
+    accepted = torch.ones(batch, device="xpu", dtype=torch.int32)
+    starts = torch.arange(
+        0, batch * length + 1, length, device="xpu", dtype=torch.int32
+    )
+    prepared = prepack_causal_conv1d_weight(weight)
+
+    def update():
+        return causal_conv1d_update(
+            x if packed else x.reshape(batch, length, -1),
+            state,
+            weight,
+            bias=bias,
+            conv_state_indices=slots,
+            num_accepted_tokens=accepted,
+            query_start_loc=starts if packed else None,
+            max_seq_len=most if packed else None,
+            apply_qkv_split=packed,
+            apply_l2norm=norm,
+            weight_tap_major=prepared,
+            **geom,
+        )
+
+    for _ in range(3):
+        update()
+    torch.xpu.synchronize()
+    stream = torch.xpu.Stream()
+    stream.wait_stream(torch.xpu.current_stream())
+    graph = torch.xpu.XPUGraph()
+    with torch.xpu.stream(stream), torch.xpu.graph(graph, stream=stream):
+        actual = update()
+    torch.xpu.current_stream().wait_stream(stream)
+
+    for step in range(2):
+        if packed and step == 0:
+            # Pairs of 1 and 7 tokens keep the packed total fixed.
+            lengths = [1 + 6 * (i % 2) for i in range(batch)]
+            if batch % 2:
+                lengths[-1] = length
+        else:
+            lengths = [length] * batch
+        slot_ids = torch.randperm(batch + 2, dtype=torch.int32)[:batch]
+        slot_ids[step + 1] = -1
+        counts = torch.tensor(
+            [1 + (i + step) % length for i in range(batch)], dtype=torch.int32
+        )
+        state.copy_(original)
+        x.copy_(torch.randn_like(x) * 0.3)
+        slots.copy_(slot_ids)
+        accepted.copy_(counts)
+        starts.copy_(
+            torch.tensor([0] + list(itertools.accumulate(lengths)), dtype=torch.int32)
+        )
+        expected, state_ref = reference(
+            x, original, weight, bias, lengths, slot_ids, counts, geom, norm, True, 1e-6
+        )
+        graph.replay()
+        output = (
+            torch.cat([part.reshape(x.size(0), -1) for part in actual], -1)
+            if packed
+            else actual.reshape_as(x)
+        )
+        valid = torch.ones(x.size(0), dtype=torch.bool)
+        pad = sum(lengths[: step + 1])
+        valid[pad : pad + lengths[step + 1]] = False
+        torch.testing.assert_close(
+            output.cpu()[valid],
+            expected[valid],
             atol=OUTPUT_TOLERANCE,
             rtol=OUTPUT_TOLERANCE,
         )

@@ -25,6 +25,22 @@ struct FlashKdaCheckpoints {
   int64_t every;         // tokens, a positive multiple of 16
 };
 
+// Fused 4-tap SiLU short conv of q/k inside K1 (q/k are then the raw
+// projections). The conv state is only read; kda_prefill_with_conv
+// commits it.
+struct FlashKdaConvParams {
+  const void* weight = nullptr;  // [4, w_stride] bf16 tap-major
+  int64_t w_stride = 0;
+  int64_t q_off = 0;  // q channel 0 in weight / state
+  int64_t k_off = 0;
+  const void* state = nullptr;  // [slots, 3, *] bf16
+  int64_t slot_stride = 0;
+  int64_t tap_stride = 0;
+  int64_t x_stride = 0;  // q/k row stride in elements
+  const bool* has_init = nullptr;
+  int64_t num_slots = 0;  // conv_state.size(0); bounds the valid slots too
+};
+
 // Runs the FlashKDA-style C=16 prefill on Xe3P. kFused runs one fused
 // kernel, kDecomp the two-stage K1' + K2' kernels, kAuto picks per shape.
 // With `strict`, an ineligible call raises "flashkda unavailable:" for
@@ -32,9 +48,18 @@ struct FlashKdaCheckpoints {
 // "flashkda declined:" for per-batch reasons; otherwise it returns false
 // without touching any tensor. Returns true when the kernels ran.
 //
+// With `conv_params`, K1 convolves q/k inline over the raw projections and
+// reads the conv state (the caller commits it afterwards). kAuto runs the
+// persistent fused kernel, or the two-stage kernels for batches with fewer
+// (sequence, head) items than Xe-cores or at most 128 tokens per sequence on
+// average.
+//
 // The kernels always apply Q/K L2 normalization, the default D**-0.5 scale,
 // an in-kernel sigmoid on `raw_beta`, and the bounded sigmoid gate; the
 // caller must only dispatch here when those match the request.
+//
+// `decline_reason_out` receives the decline reason even when `strict` is
+// false, where the call would otherwise be silent about it.
 bool flash_kda_xe3(
     sycl::queue& queue,
     at::Tensor& output,               // [T, H, D] bf16
@@ -55,6 +80,32 @@ bool flash_kda_xe3(
     int64_t head_dim,
     FlashKdaMode mode,
     bool strict = true,
-    const FlashKdaCheckpoints* checkpoints = nullptr);
+    const FlashKdaCheckpoints* checkpoints = nullptr,
+    const FlashKdaConvParams* conv_params = nullptr,
+    std::string* decline_reason_out = nullptr);
+
+// Checks these arguments against FlashKDA without launching a kernel or
+// writing any tensor, and returns the decline reason (empty when eligible).
+// With `conv_params` the fused q/k conv is checked, so the caller can pick a
+// route before the v conv writes conv_state.
+std::string flash_kda_decline_reason(
+    sycl::queue& queue,
+    const at::Tensor& output,
+    const at::Tensor& q,
+    const at::Tensor& k,
+    const at::Tensor& v,
+    const at::Tensor& raw_gate,
+    const at::Tensor& raw_beta,
+    const at::Tensor& recurrent_state,
+    const at::Tensor& dt_bias,
+    float lower_bound,
+    const at::Tensor& cu_seqlens,
+    const at::Tensor& state_indices,
+    int64_t batch_size,
+    int64_t num_tokens,
+    int64_t num_heads,
+    int64_t head_dim,
+    FlashKdaMode mode,
+    const FlashKdaConvParams* conv_params = nullptr);
 
 }  // namespace FLASH_NAMESPACE

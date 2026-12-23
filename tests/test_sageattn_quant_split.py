@@ -544,7 +544,7 @@ def test_v2_quantize_is_per_tensor():
     v = torch.randn((2, h, skv, dim), dtype=torch.bfloat16, device="xpu")
 
     ops = _or_skip(sageattn_quantize, q, k, v, fmt="mxfp8",
-                   tensor_layout="HND")
+                   tensor_layout="HND", bf16_scores=True)
     # Match the auto default: rh128 rotates Q/K on CRI at head_dim 128, and
     # passing the same signs is what makes this a like-for-like comparison.
     from deepklox.sageattn_interface import _v2_rotation_tensors
@@ -563,6 +563,16 @@ def test_v2_quantize_is_per_tensor():
     assert torch.equal(v_data, ops.v_data)
     assert torch.equal(v_scale, ops.v_scale)
     assert torch.equal(v_mean, ops.v_mean)
+    # Default split is FP32-score V (plain order); the interleaved order above
+    # is only for the opt-in BF16-score kernel.
+    ops_plain = _or_skip(sageattn_quantize, q, k, v, fmt="mxfp8",
+                         tensor_layout="HND")
+    v_plain, v_scale_plain, v_mean_plain = _C.sageattn_mxfp8_quantize(
+        v, 2, False, 2, h, skv, dim, False, rot_signs, rot_mask, True,
+        interleave_keys=False)
+    assert torch.equal(v_plain, ops_plain.v_data)
+    assert torch.equal(v_scale_plain, ops_plain.v_scale)
+    assert torch.equal(v_mean_plain, ops_plain.v_mean)
     # Only V smooths, so Q reports an empty mean and a fixed three-tensor arity.
     assert per_q_mean.numel() == 0
 

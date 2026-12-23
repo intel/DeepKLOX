@@ -9,6 +9,7 @@ from deepklox import flash_attn_varlen_func
 
 from .mha_test_utils import (
     D256_VARLEN_GQA_CASE,
+    MIXED_CAUSAL_LARGE_Q_VARLEN_CASE,
     QuantizedMha,
     hnd_copy,
     is_xe3,
@@ -123,6 +124,92 @@ def _check_varlen_nhd(kind, head_size, causal, case, page_size):
 
     tol = data.tolerance
     torch.testing.assert_close(out.float().cpu(), expected, atol=tol, rtol=tol)
+    torch.xpu.empty_cache()
+
+
+@torch.inference_mode()
+def test_flash_mha_prefill_varlen_fp16q_fp8kv_dequant_prefix():
+    # max query length > 1024 selects the KV dequant pre-pass; ragged K lengths exercise its prefix.
+    skip_if_head_dim_unsupported("fp16q_fp8kv", 128, varlen=True)
+    torch.set_default_device("xpu")
+    torch.xpu.set_device("xpu:0")
+    torch.manual_seed(0)
+    num_query_heads, num_kv_heads, head_size = 8, 2, 128
+    lens_q = [1100, 64, 1030]
+    lens_k = [1129, 193, 1065]
+    cu_q, cu_k = cumulative(lens_q), cumulative(lens_k)
+
+    q = torch.randn(int(cu_q[-1]), num_query_heads, head_size) / 5
+    k = torch.randn(int(cu_k[-1]), num_kv_heads, head_size) / 5
+    v = torch.randn(int(cu_k[-1]), num_kv_heads, head_size) / 5
+    data = QuantizedMha("fp16q_fp8kv", q, k, v)
+    out = torch.empty(int(cu_q[-1]), num_query_heads, head_size, dtype=torch.bfloat16)
+    expected = mha_varlen_ref(
+        data.ref_q.float().cpu(), data.ref_k.float().cpu(), data.ref_v.float().cpu(),
+        cu_q.tolist(), cu_k.tolist(), False, data.intermediate_dtype)
+
+    flash_attn_varlen_func(
+        data.q,
+        data.k,
+        data.v,
+        cu_q.to("xpu"),
+        cu_k.to("xpu"),
+        max(lens_q),
+        max(lens_k),
+        softmax_scale=head_size**-0.5,
+        out=out,
+        **data.kwargs,
+    )
+
+    torch.testing.assert_close(out.float().cpu(), expected, atol=data.atol, rtol=data.rtol)
+    torch.xpu.empty_cache()
+
+
+@pytest.mark.parametrize("kv_layout", ["dense", "paged"])
+@torch.inference_mode()
+def test_flash_mha_prefill_varlen_fp16q_fp8kv_causal_large_q(kv_layout):
+    skip_if_head_dim_unsupported("fp16q_fp8kv", 128, varlen=True)
+    with skip_if_page_size_unsupported():
+        _check_varlen_nhd(
+            "fp16q_fp8kv",
+            128,
+            True,
+            MIXED_CAUSAL_LARGE_Q_VARLEN_CASE,
+            page_size=128 if kv_layout == "paged" else None,
+        )
+
+
+@torch.inference_mode()
+def test_flash_mha_prefill_varlen_rejects_block_scales():
+    skip_if_head_dim_unsupported("fp8_e4m3", 128, varlen=True)
+    torch.set_default_device("xpu")
+    torch.xpu.set_device("xpu:0")
+    num_query_heads, num_kv_heads, head_size = 2, 2, 128
+    groups = head_size // 32
+    lens_q = [128, 128]
+    lens_k = [129, 193]
+    cu_q, cu_k = cumulative(lens_q), cumulative(lens_k)
+    total_q, total_k = int(cu_q[-1]), int(cu_k[-1])
+    q = torch.randn(total_q, num_query_heads, head_size).to(torch.float8_e4m3fn)
+    k = torch.randn(total_k, num_kv_heads, head_size).to(torch.float8_e4m3fn)
+    v = torch.randn(total_k, num_kv_heads, head_size).to(torch.float8_e4m3fn)
+
+    def e8m0(*shape):
+        return torch.full(shape, 127, dtype=torch.uint8).view(torch.float8_e8m0fnu)
+
+    # Compact scales: the varlen kernels would read them page-padded, past their end.
+    out = torch.empty(total_q, num_query_heads, head_size, dtype=torch.bfloat16)
+    with pytest.raises(RuntimeError, match="does not support block scales with varlen"):
+        flash_attn_varlen_func(
+            q, k, v,
+            cu_q.to("xpu"), cu_k.to("xpu"),
+            max(lens_q), max(lens_k),
+            softmax_scale=head_size**-0.5,
+            out=out,
+            q_descale=e8m0(num_query_heads, groups, total_q),
+            k_descale=e8m0(num_kv_heads, groups, total_k),
+            v_descale=e8m0(num_kv_heads, (total_k + 31) // 32, head_size),
+        )
     torch.xpu.empty_cache()
 
 

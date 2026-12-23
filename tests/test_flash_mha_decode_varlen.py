@@ -5,7 +5,7 @@
 import pytest
 import torch
 
-from deepklox import flash_attn_varlen_func
+from deepklox import flash_attn_varlen_func, flash_attn_with_kvcache
 from deepklox.flash_attn_interface import _flash_attn_forward
 
 from .mha_test_utils import (
@@ -83,12 +83,14 @@ FLAT_DECODE_KV_LENS = [[512 + 61 * i for i in range(16)], [2048] * 16, [700 + 37
 @pytest.mark.parametrize("heads", FLAT_DECODE_HEADS, ids=lambda h: f"h{h[0]}x{h[1]}")
 @pytest.mark.parametrize("kv_lens", FLAT_DECODE_KV_LENS, ids=lambda lens: f"b{len(lens)}k{max(lens)}")
 @pytest.mark.parametrize("page_size", [64, 256])
+@pytest.mark.parametrize("use_seqused_k", [False, True], ids=["cu_seqlens_k", "seqused_k"])
 @torch.inference_mode()
-def test_flash_mha_decode_varlen_blhd_flat_fp8(heads, kv_lens, page_size) -> None:
-    run_decode_varlen("fp8_e4m3", 128, heads, kv_lens, page_size, "nhd")
+def test_flash_mha_decode_varlen_blhd_flat_fp8(heads, kv_lens, page_size, use_seqused_k) -> None:
+    run_decode_varlen("fp8_e4m3", 128, heads, kv_lens, page_size, "nhd", use_seqused_k)
 
 
-def run_decode_varlen(kind, head_size, heads, kv_lens, page_size, kv_layout) -> None:
+def run_decode_varlen(kind, head_size, heads, kv_lens, page_size, kv_layout,
+                      use_seqused_k=False) -> None:
     skip_if_head_dim_unsupported(kind, head_size, varlen=True)
     torch.set_default_device("xpu")
     torch.xpu.set_device("xpu:0")
@@ -106,9 +108,15 @@ def run_decode_varlen(kind, head_size, heads, kv_lens, page_size, kv_layout) -> 
         cu_q.tolist(), cu_k.tolist(), False, data.intermediate_dtype)
 
     with skip_if_page_size_unsupported():
-        flash_attn_varlen_func(
-            data.q, k_cache, v_cache, cu_q.to("xpu"), cu_k.to("xpu"), 1, max(kv_lens),
-            softmax_scale=head_size**-0.5, out=out, block_table=table, **data.kwargs)
+        if use_seqused_k:
+            flash_attn_with_kvcache(
+                data.q, k_cache, v_cache, out=out, cache_seqlens=torch.tensor(kv_lens, dtype=torch.int32),
+                page_table=table, cu_seqlens_q=cu_q.to("xpu"), max_seqlen_q=1, max_seqlen_k=max(kv_lens),
+                softmax_scale=head_size**-0.5, **data.kwargs)
+        else:
+            flash_attn_varlen_func(
+                data.q, k_cache, v_cache, cu_q.to("xpu"), cu_k.to("xpu"), 1, max(kv_lens),
+                softmax_scale=head_size**-0.5, out=out, block_table=table, **data.kwargs)
 
     tol = data.tolerance
     torch.testing.assert_close(out.float().cpu(), expected, atol=tol, rtol=tol)
@@ -149,3 +157,23 @@ def test_flash_mha_decode_seqused_k(kind, kv_layout, q_rank) -> None:
     tol = data.tolerance
     torch.testing.assert_close(out.float().cpu().view(expected.shape), expected, atol=tol, rtol=tol)
     torch.xpu.empty_cache()
+
+
+@pytest.mark.parametrize("bad_seqused_k", [
+    lambda: torch.tensor([512, 300], dtype=torch.int64),
+    lambda: torch.tensor([512, 300, 100], dtype=torch.int32),
+], ids=["int64", "wrong_batch"])
+@torch.inference_mode()
+def test_flash_mha_decode_seqused_k_rejected(bad_seqused_k) -> None:
+    head_size, heads, kv_lens, page_size = 128, (32, 8), [512, 300], 128
+    skip_if_head_dim_unsupported("bf16", head_size, varlen=True)
+    torch.set_default_device("xpu")
+    torch.xpu.set_device("xpu:0")
+    data = _make_inputs("bf16", head_size, heads, kv_lens)
+    k_cache, v_cache, table = pack_paged_kv(data.k, data.v, kv_lens, page_size)
+    out = torch.empty(len(kv_lens), heads[0], head_size, dtype=torch.bfloat16)
+    with skip_if_page_size_unsupported(), pytest.raises(RuntimeError, match="seqused_k must be int32"):
+        flash_attn_with_kvcache(
+            data.q, k_cache, v_cache, out=out, cache_seqlens=bad_seqused_k(), page_table=table,
+            cu_seqlens_q=cumulative([1, 1]).to("xpu"), max_seqlen_q=1, max_seqlen_k=max(kv_lens),
+            softmax_scale=head_size**-0.5, **data.kwargs)

@@ -280,20 +280,49 @@ offsets (SO-1..SO-6), the sycl-tla submodule policy, file headers, comment
 style, and `pre-commit run --files <changed files>`. CI and reviewers block
 violations.
 
-File headers: every new `.h`, `.hpp`, `.cpp`, `.py`, `.sh`, `.cmake`,
-`CMakeLists.txt` and `Dockerfile` starts with
-`Copyright (C) <year> Intel Corporation, All rights reserved.` and
-`SPDX-License-Identifier: BSD-3-Clause`, with `<year>` the year the file was
-created. Code adapted from another project keeps its original copyright and
-license lines, adds the Intel line, and is listed in
+### License header
+
+Every newly added source file (C/C++, Python, Shell, CMake, `Dockerfile`;
+`third-party/` excluded) must begin with the Intel copyright notice and the
+BSD-3-Clause SPDX identifier (shebang line may precede it in scripts):
+
+- **C/C++** (`.c`, `.h`, `.cc`, `.cpp`, `.cxx`, `.hpp`, `.hxx`, `.inl`, `.ipp`, `.cu`, `.cuh`):
+
+  ```cpp
+  /***************************************************************************************************
+   * Copyright (C) 2026 Intel Corporation, All rights reserved.
+   * SPDX-License-Identifier: BSD-3-Clause
+   **************************************************************************************************/
+  ```
+
+- **Python / Shell / CMake** (`.py`, `.pyi`, `.sh`, `.cmake`, `CMakeLists.txt`):
+
+  ```python
+  # Copyright (C) 2026 Intel Corporation, All rights reserved.
+  # SPDX-License-Identifier: BSD-3-Clause
+  ```
+
+Code adapted from another project keeps its original copyright and license
+lines, adds the Intel line, and is listed in
 [`third-party-programs.txt`](third-party-programs.txt). Markdown, `.in`
 configs, workflow `.yml`, `.json` and `third-party/` get no header.
+
+Preserve existing headers on modified files, and do not alter third-party
+license headers. Check locally before opening a PR:
+
+```bash
+python3 .github/scripts/license_check.py
+```
+
+The `License Check` workflow (`.github/workflows/license_check.yml`) enforces
+this on every PR.
 
 ## Pull request title and description
 
 - Title: specific and in the imperative, with area tags as used in history,
   e.g. `[CRI] [MHA] Support seqused_k in paged decode`,
   `[CRI/Xe3p] GDN conv: size the grid by real tiles`, `[CI] ...`.
+  Avoid `fix bug`, `update`, `WIP`, `misc`.
 - Description: fill in [the PR template](.github/pull_request_template.md).
   Call out new build flags, environment variables and requirements.
 - Labels: kernel labels (`MHA`, `SparseAttn`, `GDN`, `Moe`, ...),
@@ -351,8 +380,11 @@ evidence, or the explanation does not match the code, pause the review and
 add the `need-author-clarification` label. Review resumes after the author
 updates the PR.
 
-AI review helps reviewers find issues; a human
-reviewer makes the decision.
+AI review (e.g. GitHub Copilot review) helps reviewers find issues; a human
+reviewer makes the decision. When Copilot review detects any newly added
+source file (outside `third-party/`) missing the Intel copyright notice or
+`SPDX-License-Identifier: BSD-3-Clause` header, it must post an explicit
+review comment flagging the file so the author adds the header before merge.
 
 ### Merge readiness
 
@@ -360,8 +392,10 @@ reviewer makes the decision.
   disclosed.
 - Focused scope; within the size guideline, or the description explains why
   it cannot reasonably be split.
-- CI green; known failures listed in `ci/known_issue_ut_skiplist.txt` with
-  an issue.
+- Newly added source files (outside `third-party/`) include the Intel
+  copyright and `SPDX-License-Identifier: BSD-3-Clause` header.
+- CI green (including Leak Scan and License Check); known failures listed in
+  `ci/known_issue_ut_skiplist.txt` with an issue.
 - Tests cover boundaries and rejected inputs against an independent
   reference, with tolerances derived as in "Tolerances for new tests".
 - Performance report for performance-relevant changes; regressions

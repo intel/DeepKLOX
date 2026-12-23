@@ -352,6 +352,10 @@ def megamoe_decode(
     router_scoring: Optional[str] = None,
     clamp_shared: bool = True,
     pair_out: Optional[torch.Tensor] = None,
+    is_padding: Optional[torch.Tensor] = None,
+    bias13: Optional[torch.Tensor] = None,
+    bias2: Optional[torch.Tensor] = None,
+    is_per_expert: bool = False,
 ) -> torch.Tensor:
     """MoE block for x [M, H] bf16, M <= 16. Returns [M, H] bf16.
 
@@ -415,6 +419,13 @@ def megamoe_decode(
     token and below E. Use ``megamoe_workspace(..., pair_topk=topk)``. No router, shared expert,
     out, swiglu_limit or x_scale is accepted. Expert TP callers must all-reduce the rows before
     post-expert normalization; finalize, normalization and communication belong to the caller.
+
+    Per-expert GEMM bias: contiguous fp32 bias13 [E, 2I] (gate then up) and bias2 [E, H],
+    added before the activation and mixture weighting, respectively. Supply both with MXFP4
+    routed experts, bf16 x, caller-given top-k, and no shared expert or pair_out.
+    With is_per_expert=True, both biases are required and the GPT-OSS activation uses
+    gate * sigmoid(1.702 * gate) * (up + 1) with the gate/up clamp above.
+    The default swiglu_limit in this mode is 7.0.
     """
     m = x.shape[0]
     if pair_out is not None:
@@ -442,9 +453,14 @@ def megamoe_decode(
             or expert_start != 0
             or swiglu_limit is not None
             or x_scale is not None
+            or is_padding is not None
+            or bias13 is not None
+            or bias2 is not None
+            or is_per_expert
         ):
             raise ValueError(
-                "pair_out takes given top-k and no router, shared expert, out, swiglu_limit or x_scale"
+                "pair_out takes given top-k and no router, shared expert, out, swiglu_limit, x_scale, "
+                "is_padding or expert bias"
             )
         out = pair_out
     elif out is not None and out.dim() != 2:
@@ -505,6 +521,10 @@ def megamoe_decode(
         shared_expert,
         scoring_id,
         clamp_shared,
+        is_padding,
+        bias13,
+        bias2,
+        is_per_expert,
     )
     return out
 

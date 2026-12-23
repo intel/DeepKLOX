@@ -96,8 +96,18 @@ struct MoeTilePolicy {
 };
 using MoeDefaultTilePolicy = MoeTilePolicy<false, false, false>;
 
+// The tile's K loop split over Groups subgroup groups of the workgroup, each a full TiledMMA on
+// an equal share of the K tiles (the K-tile count must divide by Groups); the groups' sums meet in
+// `partials` (SLM, (Groups - 1) x the tile's accumulator floats) and group 0 stores D.
+template <int Groups>
+struct MoeKSplit {
+  static constexpr int kGroups = Groups;
+  float *partials = nullptr;
+};
+using MoeNoKSplit = MoeKSplit<1>;
+
 // A TiledMMA wrapped in MoeNoKloopBarrier runs the K loop without the per-K-tile
-// workgroup barrier (selected host-side, want_mxfp4_kloop_barrier); plain TiledMMAs keep it.
+// workgroup barrier (selected host-side, mxfp4_kloop_barrier, fp8_block_kloop_barrier); plain TiledMMAs keep it.
 template <class TiledMMA> struct MoeNoKloopBarrier : TiledMMA {};
 template <class T> inline constexpr bool kMoeNoKloopBarrier = false;
 template <class T> inline constexpr bool kMoeNoKloopBarrier<MoeNoKloopBarrier<T>> = true;
@@ -193,20 +203,24 @@ CUTE_DEVICE auto moe_mma_operand(LoadFrag &load, MmaFrag &mma_frag) {
 // MoeNoActivation, or the gate/up GEMM's: B is the gate/up image (prepack_b<..., GateUp>),
 // N wide, D N/2 wide, D = activation(gate, up).
 template <class GmemTiledCopyA, class GmemTiledCopyB, class GmemTiledCopyD, class Mainloop, class TilePolicy,
-          class Activation = MoeNoActivation, class ATensor, class BTensor, class Scales, class DTensor,
-          class TiledMMA, class Store, class Bias>
+          class Activation = MoeNoActivation, class KSplit = MoeNoKSplit, class ATensor, class BTensor,
+          class Scales, class DTensor, class TiledMMA, class Store, class Bias>
 CUTE_DEVICE void moe_mainloop(ATensor const &A,   // (M,K)
                               BTensor const &B,   // (N,K)
                               Scales const &scale_operands, DTensor &D,   // (M,N)
                               cute::Coord<int, int, cute::Underscore, int> blk_coord,
                               TiledMMA const &mma, Store &store, Bias const &bias,
-                              int32_t store_spins = 0) {
+                              int32_t store_spins = 0, KSplit ksplit = {}) {
   using Tile = MoeTileShape<TiledMMA>;
   using ElementA = std::remove_cv_t<typename ATensor::value_type>;
-  auto local_id = sycl::ext::oneapi::this_work_item::get_nd_item<3>().get_local_linear_id();
+  constexpr int kKGroups = KSplit::kGroups;
+  constexpr int kGroupThreads = Tile::SG_NUMS_M * Tile::SG_NUMS_N * Tile::SG_NUMS_K * cute::intel::_SGSize::value;
+  const int wg_local_id = int(sycl::ext::oneapi::this_work_item::get_nd_item<3>().get_local_linear_id());
+  const int k_group = kKGroups > 1 ? wg_local_id / kGroupThreads : 0;
+  const int local_id = kKGroups > 1 ? wg_local_id - k_group * kGroupThreads : wg_local_id;
   const int m_off = get<0>(blk_coord);
   const int wg_n = get<1>(blk_coord);
-  const int sg_id = cutlass::get_sub_group_id();
+  const int sg_id = kKGroups > 1 ? local_id / cute::intel::_SGSize::value : int(cutlass::get_sub_group_id());
   const int subgroup_m = sg_id / Tile::SG_NUMS_N;
   const int m_coord = m_off + subgroup_m * Tile::SG_M;   // A-scale row: absolute M row
   const int n_coord = wg_n * Tile::BLK_N + (sg_id % Tile::SG_NUMS_N) * Tile::SG_N;   // B column
@@ -265,7 +279,10 @@ CUTE_DEVICE void moe_mainloop(ATensor const &A,   // (M,K)
       std::is_same_v<typename TiledMMA::Atom::MMA_Op, XE_BDPAS_TT<8, float, ElementA>> &&
       std::is_same_v<typename DTensor::element_type, bfloat16_t> &&
       moe_same_order<decltype(tCrD), decltype(tCrD_final)>();
-  constexpr bool kKLoopBarrier = !kMoeNoKloopBarrier<TiledMMA>;
+  // fp8 block tiles of 192+ rows (128+ in the MoeNoKloopBarrier kernel) run the K loop without
+  // the workgroup barrier; other MoeNoKloopBarrier tiles run without it at any BLK_M.
+  constexpr bool kKLoopBarrier =
+      kFp8Block ? Tile::BLK_M < (kMoeNoKloopBarrier<TiledMMA> ? 128 : 192) : !kMoeNoKloopBarrier<TiledMMA>;
   constexpr int kPrefetchDistance = Mainloop::prefetch_distance(Tile::BLK_K);
   static_assert(!kPeel || kMx, "the K-tile-0 peel replaces the zero-fill only on the MX block-scale path");
   static_assert(!kSharedAccumulator || !kInteger, "INT4 x INT8 has no shared accumulator");
@@ -278,6 +295,11 @@ CUTE_DEVICE void moe_mainloop(ATensor const &A,   // (M,K)
                              !TilePolicy::kInPlace),
                 "gate/up: every scale kind but fp8_block (128x128 software block scales) and "
                 "fp32 tensor scales, without bias at store policy 0 (MoeDeferStoreOff)");
+  static_assert(kKGroups == 1 || (kMx && !TilePolicy::kInPlace && !kDefer && !kGateUp && !kBias),
+                "K split: MX tiles at store policy 0, without bias or gate/up");
+  // This K group's share of the K tiles.
+  const int k_begin = k_group * (k_tile_count / kKGroups);
+  const int k_end = kKGroups > 1 ? k_begin + k_tile_count / kKGroups : k_tile_count;
 
   // A parked tile of this kind is stored before the accumulator is reused; its own basic
   // block (runtime `valid`) keeps the stores out of this tile's DPAS chain.
@@ -295,9 +317,9 @@ CUTE_DEVICE void moe_mainloop(ATensor const &A,   // (M,K)
   auto dtype_mma = make_moe_dtype_mma<Mainloop, TilePolicy, TiledMMA, ElementA>(
       scale_operands, thr_mma, gD, tCrA, b.fragment(), size<0>(A), m_coord, n_coord, k_tile_count);
 
-  int prefetch_k = 0;
+  int prefetch_k = k_begin;
   CUTE_UNROLL
-  for (; prefetch_k < kPrefetchDistance; ++prefetch_k) {
+  for (; prefetch_k < k_begin + kPrefetchDistance; ++prefetch_k) {
     prefetch(prefetch_a, pAgA(_, _, _, prefetch_k));
     b.prefetch(prefetch_k);
     dtype_mma.prologue_prefetch(prefetch_k);
@@ -313,11 +335,11 @@ CUTE_DEVICE void moe_mainloop(ATensor const &A,   // (M,K)
     b.load(k_tile);
     dtype_mma.load(k_tile);
     if constexpr (!decltype(last_in_place)::value) {
-      if (kPrefetchDistance > 0 && prefetch_k < k_tile_count) {
+      if (kPrefetchDistance > 0 && prefetch_k < k_end) {
         prefetch(prefetch_a, pAgA(_, _, _, prefetch_k));
         b.prefetch(prefetch_k);
       }
-      dtype_mma.prefetch(prefetch_k, k_tile_count);
+      dtype_mma.prefetch(prefetch_k, k_end);
     }
     if constexpr (moe_needs_reorder_v<decltype(tArA), decltype(tCrA)>) {
       reorder(tArA, tCrA);
@@ -333,7 +355,7 @@ CUTE_DEVICE void moe_mainloop(ATensor const &A,   // (M,K)
       }
     }
     if constexpr (!(kInPlace && decltype(last_in_place)::value)) {
-      dtype_mma.mma(mma, a, b.fragment(), tCrD, k_tile, k_tile_count, no_acc);
+      dtype_mma.mma(mma, a, b.fragment(), tCrD, k_tile, k_end, no_acc);
     }
     if constexpr (kKLoopBarrier) {
       barrier_wait(ScopeWorkgroup);
@@ -351,7 +373,35 @@ CUTE_DEVICE void moe_mainloop(ATensor const &A,   // (M,K)
       clear(tCrD);
     }
   } else {
-    for (int k_tile = 0; k_tile < loop_end; ++k_tile, ++prefetch_k) k_step(k_tile, false_type{}, false_type{});
+    for (int k_tile = k_begin; k_tile < (kKGroups > 1 ? k_end : loop_end); ++k_tile, ++prefetch_k) {
+      k_step(k_tile, false_type{}, false_type{});
+    }
+  }
+
+  // K split: groups 1.. hand their sums to group 0 through SLM, then leave the store to it.
+  if constexpr (kKGroups > 1) {
+    constexpr int kAcc = decltype(cute::size(tCrD.layout()))::value;
+    auto wg = sycl::ext::oneapi::this_work_item::get_nd_item<3>().get_group();
+    if (k_group > 0) {
+      CUTE_UNROLL
+      for (int i = 0; i < kAcc; ++i) {
+        ksplit.partials[((k_group - 1) * kAcc + i) * kGroupThreads + local_id] = tCrD(i);
+      }
+    }
+    sycl::group_barrier(wg);
+    if (k_group == 0) {
+      CUTE_UNROLL
+      for (int g = 1; g < kKGroups; ++g) {
+        CUTE_UNROLL
+        for (int i = 0; i < kAcc; ++i) {
+          tCrD(i) += ksplit.partials[((g - 1) * kAcc + i) * kGroupThreads + local_id];
+        }
+      }
+    }
+    sycl::group_barrier(wg);   // partials free for the next tile
+    if (k_group > 0) {
+      return;
+    }
   }
 
   if constexpr (kDefer) {
@@ -387,7 +437,7 @@ CUTE_DEVICE void moe_mainloop(ATensor const &A,   // (M,K)
       moe_add_bias(tCrF, thr_mma.partition_C(gD), bias, int(size<1>(D)));
     }
     moe_store_tile(tiled_copy_d, tCrF, tCrD_final, tCgD);
-  } else if constexpr (kBias && kScaled && !BOperand::kNarrow &&
+  } else if constexpr (kBias && kScaled && !kFp8Block && !BOperand::kNarrow &&
                        std::is_same_v<typename DTensor::element_type, bfloat16_t> &&
                        moe_same_order<decltype(tCrD), decltype(tCrD_final)>()) {
     // The bias (and the fp32 tensor scale) are applied as the store converts, not in a pass of their own.
@@ -401,9 +451,10 @@ CUTE_DEVICE void moe_mainloop(ATensor const &A,   // (M,K)
     moe_store_acc_ring<kMoeDeferRing, true, kTensorFp32>(tiled_copy_d, tCrD, tCrD_final, tCgD,
                                                           bias_cols, d_scale);
   } else {
-    // Every other bias or scale kernel (plain bf16, W4A8, a non-bf16 D or a reordered store
-    // fragment) applies them in a pass of its own; with a narrow B (W4A8) the pass folds in the
-    // accumulator scale.
+    // Every other bias or scale kernel (plain bf16, W4A8, fp8_block, a non-bf16 D or a reordered
+    // store fragment) applies them in a pass of its own; with a narrow B (W4A8) the pass folds in
+    // the accumulator scale. fp8_block: the store-time bias stops IGC folding its K groups into the
+    // accumulator in place (a full accumulator copy per fold).
     float acc_scale = BOperand::kAccumulatorScale;
     if constexpr (kTensorFp32) {
       acc_scale = dtype_mma.scale;

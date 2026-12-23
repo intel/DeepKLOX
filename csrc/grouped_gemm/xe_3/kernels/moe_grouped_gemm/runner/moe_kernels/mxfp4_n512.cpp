@@ -7,4 +7,4 @@
 #include "grouped_gemm/xe_3/kernels/moe_grouped_gemm/runner/moe_kernel_instantiate.hpp"
 #include "grouped_gemm/xe_3/kernels/moe_grouped_gemm/runner/moe_launch.hpp"
 CUTLASS_MOE_REGISTER_FLAVOR(mxfp4_moe, GreedyMoE_MxFp4_256_512_128, deepklox::moe::MxFp4Greedy_N512)
-CUTLASS_MOE_REGISTER_GATE_UP_FLAVOR(mxfp4_moe, GreedyMoE_MxFp4_256_512_128, deepklox::moe::MxFp4Greedy_N512)
+CUTLASS_MOE_REGISTER_GATE_UP_FLAVOR(mxfp4_moe, GreedyMoE_MxFp4_256_512_128, deepklox::moe::MxFp4GreedyGateUp_N512)

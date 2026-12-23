@@ -393,6 +393,36 @@ inline void route_token(const Args &a, const Sync &q, Slm<T> &slm,
   const int tid = int(it.get_local_linear_id());
   const int sg_id = int(it.get_sub_group().get_group_linear_id());
   const int lane = int(it.get_sub_group().get_local_linear_id());
+  if (is_pad_token<T>(a, t)) {
+    // Padded token: skip MXFP4 quant and routed selection; zero its output row
+    // and pre-credit its routed completion count so shared2_task finishes it
+    // cleanly when a shared expert is present.
+    if (a.sh13) {
+      for (int n = tid; n < output_cols<T>(a); n += T::kThreads)
+        a.y[int64_t(t) * output_cols<T>(a) + n] = 0.0f;
+      if (tid == 0) {
+        q.sh_gate[t] = 0.0f;
+        dev_atomic(q.done[t]).fetch_add(pairs_of<T>(a) * (a.I / T::kSlice));
+      }
+      sycl::atomic_fence(sycl::memory_order::release,
+                         sycl::memory_scope::device);
+      sycl::group_barrier(it.get_group());
+      if (tid == 0) {
+        dev_atomic(q.ready[t]).store(1);
+        if (a.M > 1)
+          dev_atomic(*q.rt_done).fetch_add(1);
+      }
+    } else {
+      for (int n = tid; n < output_cols<T>(a); n += T::kThreads)
+        store_out<T>(a, int64_t(t) * output_cols<T>(a) + n, 0.0f);
+      sycl::atomic_fence(sycl::memory_order::release,
+                         sycl::memory_scope::device);
+      sycl::group_barrier(it.get_group());
+      if (tid == 0 && a.M > 1)
+        dev_atomic(*q.rt_done).fetch_add(1);
+    }
+    return;
+  }
   prepare_token(a, q, slm, it, t);
   if (a.router_w) {
     if (tid == 0)

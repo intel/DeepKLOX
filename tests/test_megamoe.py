@@ -110,6 +110,14 @@ def weights(e, h, i, gen):
     )
 
 
+def vllm_prepack(moe):
+    """Prepack XpuFusedMoe's weights in place, as vLLM does before MegaMOE reads
+    them. Newer vllm_xpu_kernels prepack only on prepack_weights(); older ones
+    already did in __init__."""
+    if hasattr(moe, "prepack_weights"):
+        moe.prepack_weights()
+
+
 def rel(a, b):
     return ((a.float() - b.float()).norm() / b.float().norm()).item()
 
@@ -1501,14 +1509,15 @@ def reference_mxfp8(
     shared=None,
     shared_rows=None,
     cache=None,
-    dtype=torch.float64,
 ):
-    """W8A8 MoE on the CPU: MXFP8 x and activations, dequantized e4m3 weights, GEMMs in dtype, the kernel's bf16
-    output rounding. shared (gate_up, down dequantized) on every token or on shared_rows only; cache keeps the
-    dequantized experts across calls."""
+    """W8A8 MoE on the CPU with the kernel's BF16 output rounding.
+
+    FP64 GEMMs keep FP32 accumulation error from moving gate/up values across BF16
+    rounding boundaries before MXFP8 quantization. The cache keeps dequantized experts.
+    """
     cache = {} if cache is None else cache
-    xq = mxfp8_qdq(x).to(dtype).cpu()
-    y = torch.zeros(x.shape, dtype=dtype)
+    xq = mxfp8_qdq(x).double().cpu()
+    y = torch.zeros(x.shape, dtype=torch.float64)
     i = w13.shape[1] // 2
     for t in range(x.shape[0]):
         for e, wk in zip(ids[t].tolist(), wts[t].tolist()):
@@ -1516,20 +1525,20 @@ def reference_mxfp8(
                 continue
             if e not in cache:
                 cache[e] = (
-                    mxfp8_dequant(w13[e], s13[e]).to(dtype),
-                    mxfp8_dequant(w2[e], s2[e]).to(dtype),
+                    mxfp8_dequant(w13[e], s13[e]),
+                    mxfp8_dequant(w2[e], s2[e]),
                 )
             gu = cache[e][0] @ xq[t]
-            act = mxfp8_qdq(silu_mul(gu[:i], gu[i:], limit)).to(dtype)
+            act = mxfp8_qdq(silu_mul(gu[:i], gu[i:], limit)).double()
             y[t] += wk * (cache[e][1] @ act)
     if shared is not None:
-        gu_w, dn_w = (w.to(dtype).cpu() for w in shared)
+        gu_w, dn_w = (w.double().cpu() for w in shared)
         gu = xq @ gu_w.t()
         isz = gu_w.shape[0] // 2
         act = silu_mul(gu[:, :isz], gu[:, isz:], limit).to(torch.bfloat16)
-        ys = mxfp8_qdq(act).to(dtype) @ dn_w.t()
+        ys = mxfp8_qdq(act).double() @ dn_w.t()
         if shared_rows is not None:
-            keep = torch.zeros(x.shape[0], 1, dtype=dtype)
+            keep = torch.zeros(x.shape[0], 1, dtype=torch.float64)
             keep[shared_rows] = 1.0
             ys = ys * keep
         y += ys
@@ -1841,7 +1850,7 @@ def mx8_layer(request):
 
 
 def mx8_sweep_reference(L, x, ids, wts, limit, shared, shared_rows=None):
-    """reference_mxfp8 of the layer in float32, the dequantized experts cached in the layer."""
+    """Reference for the layer, with dequantized experts cached across cases."""
     return reference_mxfp8(
         x,
         ids,
@@ -1851,7 +1860,6 @@ def mx8_sweep_reference(L, x, ids, wts, limit, shared, shared_rows=None):
         L["shared_ref"] if shared else None,
         shared_rows,
         L["cache"],
-        torch.float32,
     )
 
 
@@ -2242,6 +2250,7 @@ def test_megamoe_dsv41_matches_vllm(m):
         num_experts=e,
         gemm1_clamp_limit=limit,
     )
+    vllm_prepack(moe)
 
     # 1. Router: vLLM topk_softplus_sqrt vs independent PyTorch reference.
     logits = torch.mm(x, rw.t(), out_dtype=torch.float32)
@@ -2522,6 +2531,7 @@ def test_megamoe_dsv4_matches_vllm(m):
         num_experts=e,
         gemm1_clamp_limit=limit,
     )
+    vllm_prepack(moe)
     xq = torch.empty(m, h // 2, dtype=torch.uint8, device=DEV)
     xs = torch.empty(m, h // 32, dtype=torch.float8_e8m0fnu, device=DEV)
     torch.ops._C.per_token_group_quant_mxfp4(x, xq, xs, 32, 1e-10)
@@ -2594,6 +2604,48 @@ def test_megamoe_dsv4_matches_vllm(m):
     assert rel(out, vllm_out) < TOL
 
 
+@pytest.mark.parametrize("h, i", [(4096, 512), (5120, 576)])
+def test_megamoe_prepack_matches_vllm(h, i):
+    """vLLM feeds MegaMOE the weights XpuFusedMoe.prepack_weights() wrote, not
+    prepack_moe_weights_xe3's. The two prepacks live in separate repos and
+    MegaMOE cannot tell a wrong layout from a right one (same shape and bytes
+    count), so they must stay byte-identical. CI skips this without
+    vllm_xpu_kernels; run it locally when bumping either side."""
+    try:
+        from vllm_xpu_kernels.fused_moe_interface import XpuFusedMoe
+    except ImportError:
+        pytest.skip("vllm_xpu_kernels not installed")
+
+    e = 8
+    gen = torch.Generator(device=DEV).manual_seed(6900 + h)
+    w13, s13, w2, s2 = weights(e, h, i, gen)
+    p = lambda t, d: torch.nn.Parameter(t.clone().view(d), requires_grad=False)  # noqa: E731
+    moe = XpuFusedMoe(
+        w13=p(w13, torch.float4_e2m1fn_x2),
+        w13_scales=p(s13, torch.float8_e8m0fnu),
+        w13_bias=None,
+        w2=p(w2, torch.float4_e2m1fn_x2),
+        w2_scales=p(s2, torch.float8_e8m0fnu),
+        w2_bias=None,
+        n_experts_per_token=6,
+        activation="silu",
+        num_experts=e,
+        gemm1_clamp_limit=10.0,
+    )
+    vllm_prepack(moe)
+    assert moe.b_prepacked
+    assert torch.equal(
+        moe.w13.data.view(torch.uint8), deepklox.prepack_moe_weights_xe3(w13)
+    )
+    assert torch.equal(
+        moe.w2.data.view(torch.uint8), deepklox.prepack_moe_weights_xe3(w2)
+    )
+    # Scales keep their values; vLLM only switches them to a K-major view,
+    # which MegaMOE also accepts.
+    assert torch.equal(moe.gemm1_wei_scales.view(torch.uint8), s13)
+    assert torch.equal(moe.gemm2_wei_scales.view(torch.uint8), s2)
+
+
 @pytest.fixture(scope="module")
 def vllm_mx8_layer():
     """A GLM-5.3-Flash TP8 MXFP8 layer (E 288, H 4096, I = Is = 256) whose routed weights XpuFusedMoe has
@@ -2626,6 +2678,7 @@ def vllm_mx8_layer():
         num_experts=e,
         gemm1_clamp_limit=10.0,
     )
+    vllm_prepack(moe)
     yield dict(
         h=h,
         e=e,
@@ -2732,7 +2785,6 @@ def test_megamoe_mxfp8_on_vllm_weights(vllm_mx8_layer, m, routing, shared):
         L["shared_ref"],
         None,
         L["cache"],
-        torch.float32,
     )
     assert rel(out, ref) < MX8_TOL
     assert sync_clean(ws)
@@ -3030,3 +3082,173 @@ def test_megamoe_supported_hy4():
         shared_intermediate=256,
     )
     assert not ok
+
+
+@pytest.mark.parametrize(
+    "m,pad_mask,shared,use_router",
+    [
+        (16, [False] * 12 + [True] * 4, True, True),
+        (8, [False, True, False, True, False, True, False, True], True, True),
+        (16, [True] * 16, True, True),
+        (16, [True] * 16, False, True),
+        (1, [True], True, True),
+        (1, [True], False, True),
+        (8, [False] * 5 + [True] * 3, False, False),
+        (1, [True], False, False),
+    ],
+)
+def test_megamoe_is_padding(m, pad_mask, shared, use_router):
+    """is_padding skips routed experts for padded rows, zeroes padded outputs,
+    matches unpadded execution on active rows, and resets sync counters."""
+    h, i, e, k, isz = 4096, 512, 256, 6, 512
+    scale, limit = 1.5, 10.0
+    gen = torch.Generator(device=DEV).manual_seed(9100 + m + (10 if shared else 0))
+    w13, s13, w2, s2 = weights(e, h, i, gen)
+    p13 = deepklox.prepack_moe_weights_xe3(w13)
+    p2 = deepklox.prepack_moe_weights_xe3(w2)
+    x = (torch.randn(m, h, device=DEV, generator=gen) * 0.5).to(torch.bfloat16)
+    is_pad = torch.tensor(pad_mask, dtype=torch.bool, device=DEV)
+    pad_idx = [idx for idx, flag in enumerate(pad_mask) if flag]
+    if pad_idx:
+        # Inject non-finite values in padded rows to ensure they never leak into output.
+        x[pad_idx[0], :16] = float("nan")
+        if len(pad_idx) > 1:
+            x[pad_idx[-1], :16] = float("inf")
+
+    kw = dict(routed_scaling_factor=scale, swiglu_limit=limit)
+    if use_router:
+        rw = (torch.randn(e, h, device=DEV, generator=gen) * 0.04).to(torch.bfloat16)
+        bias = (torch.randn(e, device=DEV, generator=gen) * 0.1).to(torch.float32)
+        kw.update(router_weight=rw, router_bias=bias, router_scoring="sqrtsoftplus")
+    else:
+        ids = torch.stack(
+            [torch.randperm(e, device=DEV, generator=gen)[:k] for _ in range(m)]
+        ).int()
+        wts = torch.rand(m, k, device=DEV, generator=gen)
+        kw.update(topk_ids=ids, topk_weights=wts)
+    if shared:
+        gu_q, gu_s, gu_w = mxfp8_weight(2 * isz, h, gen)
+        dn_q, dn_s, dn_w = mxfp8_weight(h, isz, gen)
+        kw.update(
+            shared_gate_up=gu_q.view(torch.float8_e4m3fn),
+            shared_down=dn_q.view(torch.float8_e4m3fn),
+            shared_gate_up_scale=gu_s.t().contiguous().t().view(torch.float8_e8m0fnu),
+            shared_down_scale=dn_s.t().contiguous().t().view(torch.float8_e8m0fnu),
+        )
+
+    ws = deepklox.megamoe_workspace(DEV, h, isz if shared else 0)
+    out = deepklox.megamoe_decode(x, p13, s13, p2, s2, ws, is_padding=is_pad, **kw)
+    assert sync_clean(ws)
+
+    # Padded rows must be exact zero (even with NaN/Inf inputs).
+    if pad_idx:
+        assert torch.equal(out[pad_idx], torch.zeros_like(out[pad_idx]))
+
+    # Active rows must match both independent PyTorch reference and unpadded MegaMOE.
+    act_idx = [idx for idx, flag in enumerate(pad_mask) if not flag]
+    if act_idx:
+        x_act = x[act_idx].contiguous()
+        kw_act = dict(kw)
+        if use_router:
+            logits = (x_act.float() @ rw.float().t()).float()
+            scores = torch.sqrt(torch.nn.functional.softplus(logits))
+            ref_ids = torch.topk(scores + bias.unsqueeze(0), k, dim=-1).indices.int()
+            ref_wts = scores.gather(1, ref_ids.long())
+            ref_wts = ref_wts / ref_wts.sum(dim=-1, keepdim=True) * scale
+        else:
+            ref_ids = kw["topk_ids"][act_idx].contiguous()
+            ref_wts = kw["topk_weights"][act_idx].contiguous() * scale
+            kw_act["topk_ids"] = ref_ids
+            kw_act["topk_weights"] = kw["topk_weights"][act_idx].contiguous()
+        ref_pt = (
+            reference(x_act, ref_ids, ref_wts, w13, s13, w2, s2, limit=limit)
+            .double()
+            .cpu()
+        )
+        if shared:
+            gu = mxfp8_qdq(x_act).double().cpu() @ gu_w.double().cpu().t()
+            act = silu_mul(gu[:, :isz], gu[:, isz:], limit).to(torch.bfloat16)
+            ref_pt += mxfp8_qdq(act).double() @ dn_w.double().cpu().t()
+        assert rel(out[act_idx], ref_pt.float().to(DEV).to(torch.bfloat16)) < TOL
+
+        ref_mega = deepklox.megamoe_decode(x_act, p13, s13, p2, s2, ws, **kw_act)
+        assert sync_clean(ws)
+        assert rel(out[act_idx], ref_mega) < 1e-3
+
+
+def test_megamoe_is_padding_xpugraph_and_rejects():
+    """is_padding works across XPUGraph replays with mutated mask and rejects invalid inputs."""
+    h, i, e, isz, m = 4096, 512, 256, 512, 16
+    gen = torch.Generator(device=DEV).manual_seed(9200)
+    w13, s13, w2, s2 = weights(e, h, i, gen)
+    p13 = deepklox.prepack_moe_weights_xe3(w13)
+    p2 = deepklox.prepack_moe_weights_xe3(w2)
+    x = (torch.randn(m, h, device=DEV, generator=gen) * 0.5).to(torch.bfloat16)
+    rw = (torch.randn(e, h, device=DEV, generator=gen) * 0.04).to(torch.bfloat16)
+    bias = (torch.randn(e, device=DEV, generator=gen) * 0.1).to(torch.float32)
+    gu_q, gu_s, gu_w = mxfp8_weight(2 * isz, h, gen)
+    dn_q, dn_s, dn_w = mxfp8_weight(h, isz, gen)
+    ws = deepklox.megamoe_workspace(DEV, h, isz)
+
+    kw = dict(
+        router_weight=rw,
+        router_bias=bias,
+        router_scoring="sqrtsoftplus",
+        routed_scaling_factor=1.5,
+        swiglu_limit=10.0,
+        shared_gate_up=gu_q.view(torch.float8_e4m3fn),
+        shared_down=dn_q.view(torch.float8_e4m3fn),
+        shared_gate_up_scale=gu_s.t().contiguous().t().view(torch.float8_e8m0fnu),
+        shared_down_scale=dn_s.t().contiguous().t().view(torch.float8_e8m0fnu),
+    )
+
+    # Capture graph with 12 active + 4 padded, then mutate mask to 6 active + 10 padded and replay.
+    is_pad = torch.tensor([False] * 12 + [True] * 4, dtype=torch.bool, device=DEV)
+    out = torch.empty_like(x)
+    s = torch.xpu.Stream()
+    s.wait_stream(torch.xpu.current_stream())
+    with torch.xpu.stream(s):
+        deepklox.megamoe_decode(
+            x, p13, s13, p2, s2, ws, out=out, is_padding=is_pad, **kw
+        )
+        torch.xpu.synchronize()
+        g = torch.xpu.XPUGraph()
+        with torch.xpu.graph(g):
+            deepklox.megamoe_decode(
+                x, p13, s13, p2, s2, ws, out=out, is_padding=is_pad, **kw
+            )
+    torch.xpu.current_stream().wait_stream(s)
+
+    is_pad[:6] = False
+    is_pad[6:] = True
+    g.replay()
+    torch.xpu.synchronize()
+    assert sync_clean(ws)
+    assert torch.equal(out[6:], torch.zeros_like(out[6:]))
+    x6 = x[:6].contiguous()
+    logits6 = (x6.float() @ rw.float().t()).float()
+    scores6 = torch.sqrt(torch.nn.functional.softplus(logits6))
+    ids6 = torch.topk(scores6 + bias.unsqueeze(0), 6, dim=-1).indices.int()
+    wts6 = scores6.gather(1, ids6.long())
+    wts6 = wts6 / wts6.sum(dim=-1, keepdim=True) * 1.5
+    ref6_pt = reference(x6, ids6, wts6, w13, s13, w2, s2, limit=10.0).double().cpu()
+    gu6 = mxfp8_qdq(x6).double().cpu() @ gu_w.double().cpu().t()
+    act6 = silu_mul(gu6[:, :isz], gu6[:, isz:], 10.0).to(torch.bfloat16)
+    ref6_pt += mxfp8_qdq(act6).double() @ dn_w.double().cpu().t()
+    assert rel(out[:6], ref6_pt.float().to(DEV).to(torch.bfloat16)) < TOL
+    ref6 = deepklox.megamoe_decode(x6, p13, s13, p2, s2, ws, **kw)
+    assert rel(out[:6], ref6) < 1e-3
+
+    # Rejections: wrong dtype, wrong length, 2D tensor.
+    with pytest.raises(RuntimeError):
+        deepklox.megamoe_decode(
+            x, p13, s13, p2, s2, ws, is_padding=is_pad.to(torch.int32), **kw
+        )
+    with pytest.raises(RuntimeError):
+        deepklox.megamoe_decode(
+            x, p13, s13, p2, s2, ws, is_padding=is_pad[:8].contiguous(), **kw
+        )
+    with pytest.raises(RuntimeError):
+        deepklox.megamoe_decode(
+            x, p13, s13, p2, s2, ws, is_padding=is_pad.view(1, m), **kw
+        )

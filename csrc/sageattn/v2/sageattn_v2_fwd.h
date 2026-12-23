@@ -39,6 +39,6 @@ void sageattn_v2_mxfp8_attend_fwd(
     const at::Tensor& v_data, const at::Tensor& v_scale,
     const at::Tensor& v_mean, at::Tensor& o, int64_t layout_code,
     int64_t heads_kv, int64_t kv_seq_len, bool is_causal,
-    float softmax_scale, bool smooth_v, at::Tensor lse);
+    float softmax_scale, bool smooth_v, bool bf16_scores, at::Tensor lse);
 
 } // namespace FLASH_NAMESPACE

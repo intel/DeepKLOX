@@ -22,7 +22,7 @@ from deepklox.gdn_interface import (
 
 from ..utils import get_scope_params
 from .reference_delta_rule import causal_conv1d_ref, verify_delta_rule_varlen
-from .test_gdn_prefill import _assert_launch1_k_norm_path
+from .test_gdn_prefill import _assert_launch1_k_norm_path, _known_max_seqlen
 
 pytestmark = pytest.mark.skipif(
     not hasattr(_C, "chunk_gated_delta_rule_with_conv"),
@@ -93,7 +93,9 @@ def _run_conv(p):
 
 
 def _run_two_ops(p):
-    """causal_conv1d_fn then chunk_gated_delta_rule: what the fused op replaces."""
+    """causal_conv1d_fn then chunk_gated_delta_rule in its two chunk launches:
+    what the fused op replaces, and never the single launch or the recurrent
+    kernel the fused op's auto route may run."""
     q, k, v, states = _run_conv(p)
     initial = p["initial_state"].clone()
     initial[~p["has_initial_state"]] = 0
@@ -101,7 +103,7 @@ def _run_two_ops(p):
         q, k, v, g=p["a"].float(), beta=p["b"].float(), initial_state=initial,
         output_final_state=True, cu_seqlens=p["query_start_loc"].long(),
         use_qk_l2norm_in_kernel=True, use_fused_gdn_gating=True,
-        A_log=p["A_log"], dt_bias=p["dt_bias"],
+        A_log=p["A_log"], dt_bias=p["dt_bias"], launch_mode="two",
     )
     return out, state, states
 
@@ -120,11 +122,34 @@ def _run_fused(p, host_offsets=True, **kwargs):
     return out, state, states
 
 
-# The separate conv's kernel; the in-kernel conv runs inside launch 1 and 2,
-# whose kernel names then carry the conv sources as template arguments.
-_SEPARATE_CONV_KERNEL = "ChunkConvQKVTiledKernel"
+# The separate conv's kernels: the chunk kernels' own, or causal_conv1d_fn's
+# where launch_mode="auto" runs the conv then the single launch or the
+# recurrent kernel. The in-kernel conv runs inside launch 1 and 2, whose kernel
+# names then carry the conv sources as template arguments.
+_SEPARATE_CONV_KERNELS = ("ChunkConvQKVTiledKernel", "CausalConv1dFwdKernel")
 # Qualified, since every non-conv launch 2 is named with NoConvVSource.
 _IN_KERNEL_V_CONV = "detail::ConvVSource<"
+# The recurrent part of each route.
+_ROUTE_KERNELS = {
+    "chunk": "ChunkFwdOKernel",
+    "single": "SingleLaunchPrefillKernel",
+    "fused": "SingleLaunchConvPrefillKernel",  # the conv inside the single launch
+    "recurrent": (
+        "RecurrentGdnKernel", "RecurrentGdnMtpChunkKernel", "MtpRowMajorKernel",
+    ),
+}
+
+
+def _routes(names):
+    """The routes whose recurrent kernel is among ``names``."""
+    def ran(kernels):
+        kernels = (kernels,) if isinstance(kernels, str) else kernels
+        return any(k in n for n in names for k in kernels)
+    return {route for route, kernels in _ROUTE_KERNELS.items() if ran(kernels)}
+
+
+def _separate_conv_ran(names):
+    return any(k in n for n in names for k in _SEPARATE_CONV_KERNELS)
 
 
 def _device_kernel_names(fn):
@@ -135,7 +160,7 @@ def _device_kernel_names(fn):
         fn()
         torch.xpu.synchronize()
     names = {e.name for e in prof.events()}
-    if not any("ChunkFwdOKernel" in n for n in names):
+    if not _routes(names):
         pytest.skip("the profiler records no XPU kernel names in this build")
     return names
 
@@ -175,6 +200,10 @@ _CASES = {
     # the inputs back exactly, so the pools still match bit for bit.
     "f32_conv_state": dict(_BATCH, conv_state_dtype=torch.float32),
     "ragged_batch_33": _RAGGED_33,
+    # Up to 3 tokens: with host offsets launch_mode="auto" takes the recurrent
+    # kernel, which must start the cold sequence from zeros.
+    "tiny_recurrent": dict(lengths=[3, 1, 2], nk=16, nv=32, pool=4, slots=[1, 3, 0],
+                           has_state=[False, True, True]),
     # Few sequence x k_head pairs, but enough v_head chains to stay in-kernel.
     "few_pairs_many_chains": dict(lengths=[2048] * 3, nk=8, nv=32, pool=4, slots=[3, 1, 2],
                                   has_state=[True, False, True]),
@@ -197,6 +226,15 @@ _CASES = {
                    slots=list(range(16, -1, -1)), has_state=[b % 2 == 0 for b in range(17)]),
     "skewed_many_chains": dict(lengths=[4096] + [64] * 4, nk=8, nv=64, pool=6,
                                slots=[5, 3, 1, 2, 4], has_state=[True, False, True, True, False]),
+    # Short sequences in whole chunks over 16 K heads (fp32 state: the conv kernel
+    # then the single launch), and short ones over 8: with host offsets "auto"
+    # runs the conv inside the single launch at 8.
+    "whole_chunk_batch": dict(lengths=[64] * 32, nk=16, nv=32, pool=33,
+                              slots=[(5 * b + 1) % 33 for b in range(32)],
+                              has_state=[b % 3 != 1 for b in range(32)]),
+    "k8_short_batch": dict(lengths=[100, 37, 128, 64, 90, 1, 128, 77] * 2, nk=8, nv=16,
+                           pool=17, slots=[(3 * b + 2) % 17 for b in range(16)],
+                           has_state=[b % 4 != 3 for b in range(16)]),
     # Unsupported by the in-kernel conv: width above 4, head_k_dim above 128, and
     # an x row pitch that is not a multiple of 64 B (8200 bf16 = 16400 B).
     "width_6": dict(_BATCH, width=6),
@@ -209,10 +247,11 @@ _FALLS_BACK = ("few_chunk_items", "few_head_pairs", "one_tile_sequences")
 _IN_KERNEL = ("kv_ratio_4", "ragged_batch_33", "few_pairs_many_chains", "skewed_many_chains",
               "quarter_chunk_batch")
 _HOST_CUTS = ("skewed", "half_chunk_batch")
+_FUSED = ("k8_short_batch",)  # with host offsets
 
 
-def _case(name, seed=0):
-    c = dict(_CASES[name])
+def _case(name, seed=0, **overrides):
+    c = dict(_CASES[name], **overrides)
     return _make_problem(
         c.pop("lengths"), c.pop("nk"), c.pop("nv"), c.pop("dk", 128), c.pop("dv", 128),
         c.pop("pool"), c.pop("slots"), c.pop("has_state"), seed=seed, **c,
@@ -224,33 +263,318 @@ def _case(name, seed=0):
 @pytest.mark.parametrize("conv_placement", ["chunk_kernels", "separate_kernel"])
 def test_with_conv_runs_the_conv_where_expected(case, conv_placement, host_offsets):
     """The conv runs exactly once, in the kernels or as its own kernel, and
-    falls back wherever the in-kernel conv cannot run or would be slower."""
+    falls back wherever the in-kernel conv cannot run or would be slower.
+    "separate_kernel" always keeps the chunk kernels."""
     _skip_unless_xe3p()
     p = _case(case)
     names = _device_kernel_names(
         lambda: _run_fused(p, host_offsets=host_offsets, conv_placement=conv_placement)
     )
-    separate = any(_SEPARATE_CONV_KERNEL in n for n in names)
-    in_kernel = any(_IN_KERNEL_V_CONV in n for n in names)
-    assert separate != in_kernel, sorted(names)
-    if (conv_placement == "separate_kernel" or case in _UNSUPPORTED + _FALLS_BACK
-            or (case in _HOST_CUTS and host_offsets)):
+    separate = _separate_conv_ran(names)
+    routes = _routes(names)
+    in_kernel = any(_IN_KERNEL_V_CONV in n for n in names) or routes == {"fused"}
+    assert separate != in_kernel and len(routes) == 1, sorted(names)
+    if conv_placement == "separate_kernel":
+        assert routes == {"chunk"}, sorted(names)
+    if case in _FUSED and host_offsets and conv_placement == "chunk_kernels":
+        assert routes == {"fused"}, sorted(names)
+    elif (conv_placement == "separate_kernel" or case in _UNSUPPORTED + _FALLS_BACK
+            or (case in _HOST_CUTS and host_offsets) or routes not in ({"chunk"}, {"fused"})):
         assert separate, sorted(names)
     elif case in _IN_KERNEL + _HOST_CUTS:
         assert in_kernel, sorted(names)
 
 
+# Each route of launch_mode="auto" with conv_placement="chunk_kernels", and a
+# problem it takes on CRI. One sequence of 2048 tokens at 16 K heads has too
+# few units for the single launch, and batch's 700-token sequence is too long
+# for its mean. Without host offsets a batch's longest sequence is unknown, and
+# such a batch keeps the chunk kernels; ragged_batch_33's empty sequences also
+# leave the longest unknown.
+_AUTO_ROUTES = [
+    ("tiny_recurrent", True, "recurrent"),
+    ("one_tiny_cold", True, "recurrent"),
+    ("tiny_recurrent", False, "chunk"),
+    ("batch", True, "chunk"),
+    ("batch", False, "chunk"),
+    ("ragged_batch_33", True, "chunk"),
+    ("long_sequence", True, "chunk"),
+    ("kv_ratio_4", True, "chunk"),
+    ("ratio_4_short", True, "single"),
+    ("ratio_8_tiny", True, "single"),
+    ("ratio_8_many_units", True, "single"),
+    ("ratio_8_many_units", False, "chunk"),
+    ("ratio_8_many_units_shorter", True, "chunk"),
+    ("ratio_8_many_units_longer", True, "chunk"),
+    ("ratio_8_many_units_short", True, "chunk"),
+    ("ratio_8_many_units_one_longer", True, "chunk"),
+    ("ratio_4_many_units", True, "chunk"),
+    ("ratio_4_many_units_short", True, "chunk"),
+    ("ratio_4_many_units_slow_chunks", True, "single"),
+    ("ratio_3_tiny", True, "recurrent"),
+    ("ratio_3_short", True, "single"),
+    ("ratio_3_many_units_long_bf16_state", True, "chunk"),
+    ("ratio_3_many_units_long", True, "chunk"),
+    ("ratio_3_many_units_one_chunk_bf16_state", True, "chunk"),
+    ("ratio_3_k8_mid_units_short_bf16_state", True, "chunk"),
+    ("ratio_3_k8_mid_units_one_chunk_bf16_state", True, "single"),
+    ("ratio_3_few_long", True, "chunk"),
+    ("ratio_3_mid_band", True, "chunk"),
+    ("ratio_3_mid_band_bf16_state", True, "chunk"),
+    ("ratio_3_mid_band_below", True, "single"),
+    ("ratio_3_mid_band_few_units", True, "single"),
+    ("ratio_3_mid_band_long", True, "single"),
+    ("ratio_8_mid_band_short_mean", True, "single"),
+    ("ratio_8_mid_band_corner", True, "chunk"),
+    ("ratio_4_b64_s64", True, "chunk"),
+    ("ratio_8_b64_s64", True, "chunk"),
+    ("ratio_3_whole_chunks", True, "chunk"),
+    ("ratio_2_few_long", True, "single"),
+    ("ratio_2_few_long_bf16_state", True, "chunk"),
+    # The fused kernel's edges; where it is not taken, Hk16 takes the single
+    # launch and Hk8 / Hk4 the chunk kernels.
+    ("fused_k16_two_chunks", True, "single"),
+    ("fused_k16_two_chunks_bf16_state", True, "single"),
+    ("fused_k16_two_chunks_fill_out", True, "single"),
+    ("fused_k16_three_chunks", True, "single"),
+    ("fused_k16_one_chunk", True, "single"),
+    ("fused_k16_one_chunk_bf16_state", True, "fused"),
+    ("fused_k16_one_chunk_fill_out", True, "single"),
+    ("fused_k16_one_chunk_fill_out_bf16_state", True, "single"),
+    ("fused_k16_few_units", True, "single"),
+    ("fused_k16_few_units_bf16_state", True, "single"),
+    ("fused_k8_fill", True, "fused"),
+    ("fused_k8_fill_bf16_state", True, "fused"),
+    ("fused_k8_fill_out", True, "chunk"),
+    ("fused_k8_fill_out_bf16_state", True, "chunk"),
+    ("fused_k8_few_units_low_fill", True, "fused"),
+    ("fused_k8_few_units_low_fill_bf16_state", True, "fused"),
+    ("fused_k8_three_chunks", True, "chunk"),
+    ("fused_k8_three_chunks_bf16_state", True, "chunk"),
+    ("fused_k4_fill", True, "fused"),
+    ("fused_k4_fill_bf16_state", True, "fused"),
+    ("fused_k4_fill_out", True, "chunk"),
+    ("fused_k4_fill_out_bf16_state", True, "chunk"),
+    ("fused_k4_few_units_low_fill", True, "fused"),
+    ("fused_k4_few_units_low_fill_bf16_state", True, "fused"),
+    ("fused_k4_three_chunks", True, "chunk"),
+    ("fused_k4_three_chunks_bf16_state", True, "chunk"),
+]
+
+# Problems only the route test uses: (lengths, nk, nv, pool, slots, has_state),
+# with a float32 state unless the name ends in _bf16_state.
+# At V/K ratios 4 and 8 short sequences take the single launch, tiny ones
+# included: the recurrent route stays at ratios 2 and 3. Few units (N x Hk <=
+# 16) of long sequences keep the chunk kernels, and a bf16 state at ratio 2
+# keeps them for up to 32 units of 4096 tokens or more. At ratios 4 and 8, 256
+# units or more keep them from a mean of 384 tokens on. Above ratio 2, units x
+# mean of 16384 or more keep them for means below 2048 tokens and from 64
+# tokens (ratio 3, 64 units or more) or 40 tokens (ratios 4 and 8). Neither
+# bound applies to sequences of 577 to 640 tokens (by the mean, and by the
+# longest where the host offsets show it). With a bf16 state at ratio 3, means
+# of at most one chunk keep them from 256 units on, of two chunks from 512,
+# and so on, and means of at most 32 tokens keep them from 33 to 127 units.
+_ROUTE_PROBLEMS = {
+    "long_sequence": ([2048], 16, 32, 2, [1], [False]),
+    # One sequence: the recurrent kernel runs without sequence starts.
+    "one_tiny_cold": ([3], 16, 32, 2, [1], [False]),
+    "ratio_4_short": ([100, 60], 16, 64, 3, [2, 0], [True, False]),
+    "ratio_8_tiny": ([3], 16, 128, 2, [1], [True]),
+    "ratio_8_many_units": ([640] * 16, 16, 128, 16, list(range(16)), [True] * 16),
+    "ratio_8_many_units_shorter": ([576] * 16, 16, 128, 16, list(range(16)), [True] * 16),
+    "ratio_8_many_units_longer": ([704] * 16, 16, 128, 16, list(range(16)), [True] * 16),
+    "ratio_8_many_units_short": ([320] * 16, 16, 128, 16, list(range(16)), [True] * 16),
+    # Mean 616 tokens (10 chunks), but the longest is 11 chunks.
+    "ratio_8_many_units_one_longer": (
+        [704] + [610] * 15,
+        16,
+        128,
+        16,
+        list(range(16)),
+        [True] * 16,
+    ),
+    "ratio_4_many_units": ([384] * 16, 16, 64, 16, list(range(16)), [True] * 16),
+    "ratio_4_many_units_short": ([320] * 16, 16, 64, 16, list(range(16)), [True] * 16),
+    "ratio_4_many_units_slow_chunks": ([640] * 16, 16, 64, 16, list(range(16)), [True] * 16),
+    "ratio_3_many_units_long": ([1024] * 16, 16, 48, 16, list(range(16)), [True] * 16),
+    "ratio_3_many_units_one_chunk": ([64] * 16, 16, 48, 16, list(range(16)), [True] * 16),
+    "ratio_3_tiny": ([3, 1, 2], 16, 48, 3, [2, 0, 1], [True, False, True]),
+    "ratio_3_short": ([100, 60], 16, 48, 3, [2, 0], [True, False]),
+    "ratio_3_k8_mid_units_short": ([16] * 8, 8, 24, 8, list(range(8)), [True] * 8),
+    "ratio_3_k8_mid_units_one_chunk": ([64] * 8, 8, 24, 8, list(range(8)), [True] * 8),
+    "ratio_3_few_long": ([512], 16, 48, 2, [1], [True]),
+    # 64 units x 256 tokens: the mid band's corner; 255 tokens fall short of it.
+    "ratio_3_mid_band": ([256] * 4, 16, 48, 4, list(range(4)), [True] * 4),
+    "ratio_3_mid_band_below": ([255] * 4, 16, 48, 4, list(range(4)), [True] * 4),
+    "ratio_3_mid_band_few_units": ([512] * 2, 16, 48, 2, [0, 1], [True] * 2),
+    "ratio_3_mid_band_long": ([2048] * 4, 16, 48, 4, list(range(4)), [True] * 4),
+    # The mid band starts at a mean of 40 tokens: 432 units x 39 stay in the
+    # single launch, 416 units x 40 (its corner) and B64 x S64 leave it.
+    "ratio_8_mid_band_short_mean": ([39] * 27, 16, 128, 27, list(range(27)), [True] * 27),
+    "ratio_8_mid_band_corner": ([40] * 26, 16, 128, 26, list(range(26)), [True] * 26),
+    "ratio_4_b64_s64": ([64] * 64, 16, 64, 64, list(range(64)), [True] * 64),
+    "ratio_8_b64_s64": ([64] * 64, 16, 128, 64, list(range(64)), [True] * 64),
+    "ratio_3_whole_chunks": ([128] * 32, 16, 48, 32, list(range(32)), [True] * 32),
+    "ratio_2_few_long": ([4096, 4096], 16, 32, 2, [1, 0], [True, True]),
+}
+
+
+def _fused_edge(lengths, nk):
+    batch = len(lengths)
+    return (lengths, nk, 2 * nk, batch, [(5 * b + 1) % batch for b in range(batch)],
+            [b % 3 != 1 for b in range(batch)])
+
+
+# Each side of every kFusedConvCells bound (fp32 / bf16 state): at 16 K heads
+# 64 units, 2 chunks (fp32) or 1 (bf16) and a 90% fill; at 8 and 4 K heads 2
+# chunks, and a 50% fill from 256 units on. Lengths fill 461 of 512 rows (90.04%)
+# or 4097 of 8192 (50.01%) just inside, one row fewer outside.
+_FUSED_EDGES = {
+    "fused_k16_two_chunks": _fused_edge([128, 128, 128, 77], 16),
+    "fused_k16_two_chunks_fill_out": _fused_edge([128, 128, 128, 76], 16),
+    "fused_k16_three_chunks": _fused_edge([129, 128, 128, 128], 16),
+    "fused_k16_one_chunk": _fused_edge([64, 64, 64, 39], 16),
+    "fused_k16_one_chunk_fill_out": _fused_edge([64, 64, 64, 38], 16),
+    "fused_k16_few_units": _fused_edge([64] * 3, 16),
+    "fused_k8_fill": _fused_edge([65] + [64] * 31, 8),
+    "fused_k8_fill_out": _fused_edge([65] + [63] * 31, 8),
+    "fused_k8_few_units_low_fill": _fused_edge([65] + [63] * 30, 8),
+    "fused_k8_three_chunks": _fused_edge([129] + [64] * 31, 8),
+    "fused_k4_fill": _fused_edge([65] + [64] * 63, 4),
+    "fused_k4_fill_out": _fused_edge([65] + [63] * 63, 4),
+    "fused_k4_few_units_low_fill": _fused_edge([65] + [63] * 62, 4),
+    "fused_k4_three_chunks": _fused_edge([129] + [64] * 63, 4),
+}
+_ROUTE_PROBLEMS.update(_FUSED_EDGES)
+_BF16_STATE_SUFFIX = "_bf16_state"
+# Route problems too small for the in-kernel conv: their chunk route runs the
+# conv as its own kernel.
+_CHUNK_ROUTE_SEPARATE_CONV = ("ratio_3_k8_mid_units_short", "tiny_recurrent")
+# Too few work-groups once the host offsets give the exact padded total.
+_CHUNK_ROUTE_SEPARATE_CONV_HOST = ("long_sequence", "ratio_3_few_long")
+
+
+def _route_problem(case):
+    name = case.removesuffix(_BF16_STATE_SUFFIX)
+    if name in _ROUTE_PROBLEMS:
+        lengths, nk, nv, pool, slots, has_state = _ROUTE_PROBLEMS[name]
+        p = _make_problem(lengths, nk, nv, 128, 128, pool, slots, has_state)
+    else:
+        p = _case(name)
+    if case != name:
+        p["initial_state"] = p["initial_state"].bfloat16()
+    return p
+
+
+@pytest.mark.parametrize("case,host_offsets,route", _AUTO_ROUTES)
+def test_with_conv_auto_picks_the_route(case, host_offsets, route):
+    """launch_mode="auto" picks the recurrent kernel, the single launch or the
+    chunk kernels by shape and state dtype, before the conv runs, and every
+    route matches the separate conv then the two-launch prefill."""
+    _skip_unless_xe3p()
+    name = case.removesuffix(_BF16_STATE_SUFFIX)
+    p = _route_problem(case)
+    names = _device_kernel_names(lambda: _run_fused(p, host_offsets=host_offsets))
+    assert _routes(names) == {route}, sorted(names)
+    if route == "single":
+        # has_initial_state is passed: the single launch's InitFlags instance
+        # (its last template argument) runs.
+        single = [n for n in names if _ROUTE_KERNELS["single"] in n]
+        assert all(n.rstrip().endswith(", true>") for n in single), single
+    separate_conv = (route not in ("chunk", "fused") or name in _CHUNK_ROUTE_SEPARATE_CONV
+                     or (host_offsets and name in _CHUNK_ROUTE_SEPARATE_CONV_HOST))
+    assert _separate_conv_ran(names) == separate_conv, sorted(names)
+
+    ref_out, ref_state, ref_conv = _run_two_ops(p)
+    out, state, conv = _run_fused(p, host_offsets=host_offsets)
+    torch.xpu.synchronize()
+    assert torch.equal(conv, ref_conv)
+    torch.testing.assert_close(out, ref_out, atol=2e-2, rtol=2e-2)
+    torch.testing.assert_close(state, ref_state, atol=1e-2, rtol=1e-2)
+
+
+@pytest.mark.parametrize("launch_mode", ["auto", "two"])
+def test_with_conv_single_sequence_ignores_a_short_host_copy(launch_mode):
+    """One sequence spans all tokens whatever its host copy holds, so the
+    chunk-padded workspace is sized from the token count."""
+    _skip_unless_xe3p()
+    p = _make_problem([4096], 16, 48, 128, 128, 1, [0], [False])
+    nk, nv, dk, dv = p["heads"]
+
+    def run(host_copy):
+        states = p["conv_states"].clone()
+        out, state = chunk_gated_delta_rule_with_conv(
+            p["x"], p["weight"], p["mixed_ba"], p["A_log"], p["dt_bias"], states,
+            p["query_start_loc"], nk, nv, dk, dv, bias=p["bias"],
+            cache_indices=p["cache_indices"],
+            has_initial_state=p["has_initial_state"],
+            initial_state=p["initial_state"],
+            query_start_loc_cpu=torch.tensor(host_copy, dtype=torch.int64),
+            launch_mode=launch_mode,
+        )
+        torch.xpu.synchronize()
+        return out, state
+
+    ref_out, ref_state = run([0, 4096])
+    out, state = run([0, 5])
+    assert torch.equal(out, ref_out)
+    assert torch.equal(state, ref_state)
+
+
+@pytest.mark.parametrize("lengths, host_offsets", [
+    ([3], False),
+    ([3, 1, 2], True),
+    ([3, 1, 2], False),
+    ([3, 0, 2], True),
+])
+def test_with_conv_tiny_route_needs_a_known_longest_sequence(lengths, host_offsets):
+    """The recurrent route runs only where the longest sequence is known
+    (_known_max_seqlen), and every route matches the separate conv then the
+    two-launch prefill."""
+    _skip_unless_xe3p()
+    n = len(lengths)
+    p = _make_problem(lengths, 16, 48, 128, 128, n, list(range(n)),
+                      [b % 2 == 0 for b in range(n)])
+    names = _device_kernel_names(lambda: _run_fused(p, host_offsets=host_offsets))
+    known = _known_max_seqlen(lengths, host_offsets) is not None
+    assert ("recurrent" in _routes(names)) == known, sorted(names)
+    ref_out, ref_state, ref_conv = _run_two_ops(p)
+    out, state, conv = _run_fused(p, host_offsets=host_offsets)
+    torch.xpu.synchronize()
+    assert torch.equal(conv, ref_conv)
+    torch.testing.assert_close(out, ref_out, atol=2e-2, rtol=2e-2)
+    torch.testing.assert_close(state, ref_state, atol=1e-2, rtol=1e-2)
+
+
+def _run_fused_or_skip(p, launch_mode, conv_placement, case, **kwargs):
+    """_run_fused, skipping launch_mode="two" where it cannot run: the
+    separate placement, _UNSUPPORTED cases, and the device-dependent
+    fall-back rules of the in-kernel conv."""
+    if launch_mode == "two":
+        if conv_placement != "chunk_kernels" or case in _UNSUPPORTED:
+            pytest.skip("launch_mode='two' needs the in-kernel conv")
+        try:
+            return _run_fused(p, conv_placement=conv_placement, launch_mode="two", **kwargs)
+        except RuntimeError as e:
+            if "cannot run this problem in two launches" not in str(e):
+                raise
+            pytest.skip("the in-kernel conv falls back on this device")
+    return _run_fused(p, conv_placement=conv_placement, **kwargs)
+
+
+@pytest.mark.parametrize("launch_mode", ["auto", "two"])
 @pytest.mark.parametrize("host_offsets", [True, False])
 @pytest.mark.parametrize("case", list(_CASES))
 @pytest.mark.parametrize("conv_placement", ["chunk_kernels", "separate_kernel"])
-def test_with_conv_matches_conv_then_prefill(case, conv_placement, host_offsets):
-    """Without host offsets the grid is a bound, with empty trailing chunks."""
+def test_with_conv_matches_conv_then_prefill(case, conv_placement, host_offsets, launch_mode):
+    """Without host offsets the grid is a bound, with empty trailing chunks.
+    launch_mode="two" keeps the in-kernel conv where "auto" routes around it."""
     _skip_unless_xe3p()
     p = _case(case)
 
     ref_out, ref_state, ref_conv = _run_two_ops(p)
-    out, state, conv = _run_fused(
-        p, host_offsets=host_offsets, conv_placement=conv_placement
+    out, state, conv = _run_fused_or_skip(
+        p, launch_mode, conv_placement, case, host_offsets=host_offsets
     )
     torch.xpu.synchronize()
 
@@ -265,11 +589,22 @@ def test_with_conv_matches_conv_then_prefill(case, conv_placement, host_offsets)
     not hasattr(torch.xpu, "XPUGraph"), reason="torch.xpu graph capture unavailable"
 )
 @pytest.mark.parametrize("host_offsets", [True, False])
-@pytest.mark.parametrize("case", ["kv_ratio_4", "skewed"])
-def test_with_conv_graph_replay_matches_eager(case, host_offsets, monkeypatch):
-    """The op captures in an XPU graph in both placements (skewed runs the
-    separate conv only with host offsets). After x, mixed_ba and the initial
-    state are rewritten in place, a replay matches an eager run bit for bit."""
+@pytest.mark.parametrize("case,conv_placement,launch_mode", [
+    ("kv_ratio_4", "chunk_kernels", "auto"),
+    ("kv_ratio_4", "chunk_kernels", "two"),
+    ("kv_ratio_4", "chunk_kernels", "single"),
+    ("skewed", "chunk_kernels", "auto"),
+    ("whole_chunk_batch", "chunk_kernels", "auto"),
+    ("k8_short_batch", "chunk_kernels", "auto"),
+    ("batch", "separate_kernel", "auto"),
+])
+def test_with_conv_graph_replay_matches_eager(case, conv_placement, launch_mode, host_offsets,
+                                              monkeypatch):
+    """The op captures in an XPU graph in both placements and both forced
+    launch modes (skewed runs the separate conv only with host offsets,
+    k8_short_batch the conv inside the single launch). After x, mixed_ba and
+    the initial state are rewritten in place, a replay matches an eager run bit
+    for bit."""
     _skip_unless_xe3p()
     # The validate switch reads the offsets back, which capture rejects.
     monkeypatch.delenv("DEEPKLOX_GDN_VALIDATE", raising=False)
@@ -283,6 +618,7 @@ def test_with_conv_graph_replay_matches_eager(case, host_offsets, monkeypatch):
             p["query_start_loc"], nk, nv, dk, dv, bias=p["bias"],
             cache_indices=p["cache_indices"], has_initial_state=p["has_initial_state"],
             initial_state=p["initial_state"], query_start_loc_cpu=offsets_cpu,
+            conv_placement=conv_placement, launch_mode=launch_mode,
         )
 
     side = torch.xpu.Stream()
@@ -313,30 +649,46 @@ def test_with_conv_graph_replay_matches_eager(case, host_offsets, monkeypatch):
     replay_matches_eager()
 
 
+# The problems whose launch_mode="auto" route runs another kernel for a bf16
+# state than for an fp32 one: the recurrent route's chunk form, 2 to 8 tokens.
+_BF16_STATE_OWN_KERNEL = ("tiny_recurrent", "one_tile_sequences")
+
+
 # A bf16 state takes head_k_dim up to 128.
+@pytest.mark.parametrize("launch_mode", ["auto", "two"])
 @pytest.mark.parametrize("case", [name for name in _CASES if name != "head_k_dim_192"])
 @pytest.mark.parametrize("conv_placement", ["chunk_kernels", "separate_kernel"])
-def test_with_conv_bf16_state_matches_fp32_state(case, conv_placement):
+def test_with_conv_bf16_state_matches_fp32_state(case, conv_placement, launch_mode):
     """A bf16 recurrent state through the fused op equals the same values held as
     fp32: the kernels keep the state in fp32 registers and round it once, at the
     final store. The output and the conv state are the fp32 run's, and the
     allocated final state is bf16 and is the fp32 run's rounded to bf16. The fp32
     run shares no code with the bf16 state loads and stores, so a fault in them
-    cannot cancel out of the comparison."""
+    cannot cancel out of the comparison. In _BF16_STATE_OWN_KERNEL the two runs
+    take different kernels, and the state may differ by one bf16 ulp."""
     _skip_unless_xe3p()
     p = _case(case)
     initial = p["initial_state"].bfloat16()
     p["initial_state"] = initial.float()
-    ref_out, ref_state, ref_conv = _run_fused(p, conv_placement=conv_placement)
+    ref_out, ref_state, ref_conv = _run_fused_or_skip(p, launch_mode, conv_placement, case)
     p["initial_state"] = initial
-    out, state, conv = _run_fused(p, conv_placement=conv_placement)
+    out, state, conv = _run_fused_or_skip(p, launch_mode, conv_placement, case)
     torch.xpu.synchronize()
 
     assert ref_state.dtype is torch.float32 and state.dtype is torch.bfloat16
     assert torch.equal(conv, ref_conv)
     half_ulp = dict(rtol=2 ** -8, atol=1e-6)
-    torch.testing.assert_close(out.float(), ref_out.float(), **half_ulp)
-    torch.testing.assert_close(state.float(), ref_state.to(torch.bfloat16).float(), **half_ulp)
+    own_kernel = (launch_mode == "auto" and conv_placement == "chunk_kernels"
+                  and case in _BF16_STATE_OWN_KERNEL)
+    out_tol = half_ulp
+    if own_kernel:
+        # Two kernels: one bf16 ulp of the output's scale.
+        out_tol = dict(rtol=2 ** -7, atol=2 ** -7 * ref_out.float().abs().max().item())
+    torch.testing.assert_close(out.float(), ref_out.float(), **out_tol)
+    state_tol = half_ulp
+    if own_kernel:
+        state_tol = dict(rtol=2 ** -7, atol=2 ** -7 * ref_state.float().abs().max().item())
+    torch.testing.assert_close(state.float(), ref_state.to(torch.bfloat16).float(), **state_tol)
 
 
 # launch1_k_norms_from_gemm takes K's row norms from the K.K^T diagonal once the
@@ -433,7 +785,9 @@ def _k_norm_problem(case):
     return p, conv, ref_out, ref_state
 
 
-@pytest.mark.parametrize("case", list(_K_NORM_CASES))
+# CI keeps the GEMM side; the gather side has a slow host reference.
+@pytest.mark.parametrize(
+    "case", get_scope_params({"default": list(_K_NORM_CASES)}, {"default": ["full_grid"]}))
 @pytest.mark.parametrize("conv_placement", ["chunk_kernels", "separate_kernel"])
 def test_with_conv_k_norms_either_side_of_gemm_rule(case, conv_placement):
     """Each way of taking K's norms matches a host-side recurrence within
@@ -668,6 +1022,31 @@ def test_with_conv_without_initial_state_still_carries_conv_history(conv_placeme
     torch.testing.assert_close(state, ref_state, atol=1e-2, rtol=1e-2)
 
 
+@pytest.mark.parametrize("state_dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("num_v_heads", [32, 48])
+def test_with_conv_single_launch_ignores_cold_slots(num_v_heads, state_dtype):
+    """The single launch reads no initial state for a sequence whose
+    has_initial_state is false: its slot is NaN, and the output and final
+    state still match the reference that starts it from zeros."""
+    _skip_unless_xe3p()
+    has_state = [True, False, True, False]
+    p = _make_problem([100, 60, 130, 64], 16, num_v_heads, 128, 128, 4,
+                      [2, 0, 3, 1], has_state, seed=5)
+    p["initial_state"] = p["initial_state"].to(state_dtype).float()
+    ref_out, ref_state, ref_conv = _run_two_ops(p)
+    cold = ~p["has_initial_state"]
+    initial = p["initial_state"].to(state_dtype)
+    initial[cold] = float("nan")
+    out, state, conv = _run_fused(dict(p, initial_state=initial),
+                                  conv_placement="chunk_kernels", launch_mode="single")
+    torch.xpu.synchronize()
+
+    assert torch.equal(conv, ref_conv)
+    assert state.dtype is state_dtype
+    torch.testing.assert_close(out, ref_out, atol=2e-2, rtol=2e-2)
+    torch.testing.assert_close(state.float(), ref_state, atol=1e-2, rtol=1e-2)
+
+
 def test_with_conv_rejects_int64_query_start_loc():
     _skip_unless_xe3p()
     p = _make_problem([64], 16, 32, 128, 128, 1, [0], [True])
@@ -718,8 +1097,6 @@ def test_with_conv_rejects_unaligned_conv_state_base():
 
 
 # tiny_batch's lengths [3, 1, 64] with offsets that do not span x (68 tokens).
-# Each keeps the host chunk-padded total valid, so the shape check passes and
-# only the offsets check can reject the call.
 _BAD_BOUNDS = {
     "start": [2, 3, 4, 68],
     "end": [0, 3, 4, 60],
@@ -763,24 +1140,417 @@ def test_with_conv_rejects_offsets_that_do_not_span_x(bounds, route, monkeypatch
     assert torch.equal(out_state, torch.full_like(out_state, 7.0))
 
 
-@pytest.mark.parametrize("total_virtual", [-1, 192])
-@pytest.mark.parametrize("hint", [69, 2**31, 2**32 + 64])
-def test_with_conv_rejects_max_seqlen_hint_above_total_tokens(hint, total_virtual):
-    """A longest length above x's 68 tokens is rejected before anything is
-    written, also where an int32 cast would wrap it into range (192 is the
-    exact padded total, the case that casts the hint)."""
+# None of _IN_KERNEL is in CI's _HOST_REF_CASES; CI checks the short ragged
+# batch (cold starts, empty sequences) against the host reference here.
+_TWO_HOST_REF_CASES = get_scope_params(
+    {"default": list(_IN_KERNEL)}, {"default": ["ragged_batch_33"]})
+
+
+@pytest.mark.parametrize("case", list(_IN_KERNEL))
+def test_with_conv_launch_mode_two_runs_the_conv_in_the_kernels(case):
+    """launch_mode="two" runs the conv inside the two chunk kernels and matches
+    the separate conv then the prefill, as conv_placement="chunk_kernels"."""
     _skip_unless_xe3p()
-    p = _case("tiny_batch")
+    host = _host_problem(case) if case in _TWO_HOST_REF_CASES else None
+    p = host[0] if host else _case(case)
+    names = _device_kernel_names(lambda: _run_fused(p, launch_mode="two"))
+    assert any(_IN_KERNEL_V_CONV in n for n in names), sorted(names)
+    assert not _separate_conv_ran(names), sorted(names)
+    ref_out, ref_state, ref_conv = _run_two_ops(p)
+    out, state, conv = _run_fused(p, launch_mode="two")
+    torch.xpu.synchronize()
+    assert torch.equal(conv, ref_conv)
+    torch.testing.assert_close(out, ref_out, atol=2e-2, rtol=2e-2)
+    torch.testing.assert_close(state, ref_state, atol=1e-2, rtol=1e-2)
+    if host:  # the host conv and recurrence share no DeepKLOX code
+        _, host_conv, host_out, host_state = host
+        assert torch.equal(conv, host_conv)
+        torch.testing.assert_close(out.float(), host_out, **_host_ref_tol(host_out))
+        torch.testing.assert_close(state.float(), host_state, **_host_ref_tol(host_state))
+
+
+def test_with_conv_empty_sequence_keeps_the_skew_rule():
+    """An empty sequence in the batch does not hide the longest length from the
+    in-kernel conv's fallback rule: the skewed batch runs the separate conv."""
+    _skip_unless_xe3p()
+    p = _case("skewed", lengths=[15360, 0] + [256] * 16, pool=18,
+              slots=list(range(17, -1, -1)),
+              has_state=[b % 2 == 0 for b in range(18)])
+    names = _device_kernel_names(lambda: _run_fused(p, host_offsets=True))
+    assert _separate_conv_ran(names), sorted(names)
+    with pytest.raises(RuntimeError, match="cannot run this problem in two launches"):
+        _run_fused(p, host_offsets=True, launch_mode="two")
+
+
+@pytest.mark.parametrize("case", list(_UNSUPPORTED))
+def test_with_conv_launch_mode_two_rejects_a_conv_it_cannot_fuse(case):
+    """launch_mode="two" raises, naming the reason, where the in-kernel conv
+    cannot run and auto would run the conv as its own kernel."""
+    _skip_unless_xe3p()
+    p = _case(case)
+    with pytest.raises(RuntimeError, match="cannot run this problem in two launches"):
+        _run_fused(p, launch_mode="two")
+
+
+# The single launch covers head_k_dim = head_v_dim = 128 only.
+_SINGLE_UNCOVERED = ("head_k_dim_192",)
+
+
+@pytest.mark.parametrize("host_offsets", [True, False])
+@pytest.mark.parametrize("case", [c for c in _CASES if c not in _SINGLE_UNCOVERED])
+def test_with_conv_launch_mode_single_runs_the_conv_then_one_launch(case, host_offsets):
+    """launch_mode="single" runs the conv as its own kernel then the single
+    launch, also where "auto" keeps the chunk kernels or takes the recurrent
+    kernel, and matches the separate conv then the two-launch prefill."""
+    _skip_unless_xe3p()
+    host = _host_problem(case) if case in _HOST_REF_CASES else None
+    p = host[0] if host else _case(case)
+    names = _device_kernel_names(
+        lambda: _run_fused(p, host_offsets=host_offsets, launch_mode="single"))
+    assert _routes(names) == {"single"}, sorted(names)
+    assert _separate_conv_ran(names), sorted(names)
+    ref_out, ref_state, ref_conv = _run_two_ops(p)
+    out, state, conv = _run_fused(p, host_offsets=host_offsets, launch_mode="single")
+    torch.xpu.synchronize()
+    assert torch.equal(conv, ref_conv)
+    torch.testing.assert_close(out, ref_out, atol=2e-2, rtol=2e-2)
+    torch.testing.assert_close(state, ref_state, atol=1e-2, rtol=1e-2)
+    if host:  # the host conv and recurrence share no DeepKLOX code
+        _, host_conv, host_out, host_state = host
+        assert torch.equal(conv, host_conv)
+        torch.testing.assert_close(out.float(), host_out, **_host_ref_tol(host_out))
+        torch.testing.assert_close(state.float(), host_state, **_host_ref_tol(host_state))
+
+
+# Problems where the conv inside the single launch runs only when forced: ragged
+# and long sequences, so its four-slot chunk ring wraps, at V/K ratio 2 over 16,
+# 8 and 4 K heads. Each keeps the reference single launch at two V heads per
+# work-group, as the fused kernel is.
+_FORCED_FUSED = {
+    "ragged_16": dict(lengths=[1, 2, 3, 5, 63, 64, 65, 127, 200, 31], nk=16, nv=32, pool=11,
+                      slots=[(7 * b + 3) % 11 for b in range(10)],
+                      has_state=[b % 3 != 0 for b in range(10)]),
+    "long_16": dict(lengths=[2048] * 8, nk=16, nv=32, pool=9, slots=[8, 1, 3, 0, 5, 7, 2, 6],
+                    has_state=[True, False, True, True, False, True, True, True]),
+    "many_units_8": dict(lengths=[37] * 50, nk=8, nv=16, pool=51,
+                         slots=list(range(50, 0, -1)), has_state=[b % 2 == 0 for b in range(50)]),
+    "one_long_4": dict(lengths=[4096], nk=4, nv=8, pool=2, slots=[1], has_state=[True]),
+    # Pad slots: -1, and one past the pool (11 slots): no state is read or written for them.
+    "pad_slots_16": dict(lengths=[70, 64, 200, 31, 5], nk=16, nv=32, pool=11,
+                         slots=[3, -1, 40, 7, 1], has_state=[True, True, True, False, True]),
+    "pad_slots_8": dict(lengths=[37] * 50, nk=8, nv=16, pool=51,
+                        slots=[-1 if b == 3 else 77 if b == 10 else 50 - b for b in range(50)],
+                        has_state=[b % 2 == 0 for b in range(50)]),
+}
+
+
+# CI drops the two problems with a slow host reference; every K-head count,
+# the ring wrap and the pad slots stay.
+@pytest.mark.parametrize("state_dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("case", get_scope_params(
+    {"default": list(_FORCED_FUSED)},
+    {"default": ["ragged_16", "one_long_4", "pad_slots_16", "pad_slots_8"]}))
+def test_with_conv_conv_in_single_launch_matches_conv_then_single_launch(
+        case, state_dtype, monkeypatch):
+    """Forced by DEEPKLOX_GDN_CONV_IN_SINGLE_LAUNCH=1, the conv inside the single
+    launch matches causal_conv1d_fn then the single launch bit for bit: output,
+    final state and conv states."""
+    _skip_unless_xe3p()
+    c = dict(_FORCED_FUSED[case])
+    p = _make_problem(c.pop("lengths"), c.pop("nk"), c.pop("nv"), 128, 128, c.pop("pool"),
+                      c.pop("slots"), c.pop("has_state"))
+    p["initial_state"] = p["initial_state"].to(state_dtype)
+    # The host conv and recurrence, where the host reads every slot; the state
+    # starts from what the bf16 pool holds.
+    host = None
+    if min(p["cache_indices"].tolist()) >= 0 and max(
+            p["cache_indices"].tolist()) < p["conv_states"].size(0):
+        host_p = dict(p, initial_state=p["initial_state"].float())
+        q, k, v, host_conv = _host_conv(host_p)
+        host = (host_conv, *_reference_recurrence(host_p, q, k, v))
+    runs = {}
+    for env in ("0", "1"):
+        monkeypatch.setenv("DEEPKLOX_GDN_CONV_IN_SINGLE_LAUNCH", env)
+        names = _device_kernel_names(
+            lambda: runs.__setitem__(env, _run_fused(p, launch_mode="single")))
+        runs[env + "_names"] = names
+    assert _routes(runs["0_names"]) == {"single"}, sorted(runs["0_names"])
+    assert any("SingleLaunchPrefillKernel<2," in n for n in runs["0_names"]), sorted(runs["0_names"])
+    assert _routes(runs["1_names"]) == {"fused"}, sorted(runs["1_names"])
+    assert not _separate_conv_ran(runs["1_names"]), sorted(runs["1_names"])
+    torch.xpu.synchronize()
+    # A pad sequence's rows (slot -1 or past the pool) are zero in the fused kernel
+    # and unwritten in the conv kernel's workspace: only the pool and the sequences
+    # with an in-pool slot are compared.
+    (out, state, conv), (ref_out, ref_state, ref_conv) = runs["1"], runs["0"]
+    starts = p["query_start_loc"].tolist()
+    for b, (lo, hi) in enumerate(zip(starts, starts[1:])):
+        if 0 <= p["cache_indices"][b].item() < p["conv_states"].size(0):
+            assert torch.equal(out[lo:hi], ref_out[lo:hi]), b
+            assert torch.equal(state[b], ref_state[b]), b
+    assert torch.equal(conv, ref_conv)
+    if host is not None:
+        out, state, conv = runs["1"]
+        assert torch.equal(conv, host[0])
+        torch.testing.assert_close(out.float(), host[1], **_host_ref_tol(host[1]))
+        torch.testing.assert_close(state.float(), host[2], **_host_ref_tol(host[2]))
+
+
+@pytest.mark.parametrize("state_dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("case", ["tiny_recurrent", "one_tiny_cold"])
+def test_with_conv_auto_env_override_takes_the_fused_kernel(case, state_dtype, monkeypatch):
+    """In auto, DEEPKLOX_GDN_CONV_IN_SINGLE_LAUNCH=1 tries the fused kernel before
+    the recurrent route that tiny inputs take; =0 keeps the recurrent route. Both
+    match the separate conv then the two-launch prefill."""
+    _skip_unless_xe3p()
+    p = _route_problem(case)
+    p["initial_state"] = p["initial_state"].to(state_dtype)
+    ref_out, ref_state, ref_conv = _run_two_ops(dict(p, initial_state=p["initial_state"].float()))
+    for env, route in (("0", "recurrent"), ("1", "fused")):
+        monkeypatch.setenv("DEEPKLOX_GDN_CONV_IN_SINGLE_LAUNCH", env)
+        got = {}
+        names = _device_kernel_names(lambda: got.update(r=_run_fused(p)))
+        assert _routes(names) == {route}, (env, sorted(names))
+        out, state, conv = got["r"]
+        torch.xpu.synchronize()
+        assert torch.equal(conv, ref_conv)
+        torch.testing.assert_close(out, ref_out, atol=2e-2, rtol=2e-2)
+        torch.testing.assert_close(state.float(), ref_state, atol=1e-2, rtol=1e-2)
+
+
+@pytest.mark.parametrize("state_dtype", [torch.float32, torch.bfloat16])
+def test_with_conv_fused_without_initial_state(state_dtype):
+    """The fused route at 8 K heads with initial_state=None: every recurrent
+    state starts from zeros (the passed-in output_state is NaN and must not be
+    read), the conv history still comes from the slot table."""
+    _skip_unless_xe3p()
+    p = _case("k8_short_batch", seed=5)
+    p["initial_state"].zero_()
+    ref_out, ref_state, ref_conv = _run_two_ops(p)
+    output_state = torch.full_like(p["initial_state"], float("nan")).to(state_dtype)
+    got = {}
+    names = _device_kernel_names(lambda: got.update(r=_run_fused(
+        dict(p, initial_state=None), output_state=output_state)))
+    assert _routes(names) == {"fused"}, sorted(names)
+    out, state, conv = got["r"]
+    torch.xpu.synchronize()
+    assert torch.equal(conv, ref_conv)
+    torch.testing.assert_close(out, ref_out, atol=2e-2, rtol=2e-2)
+    torch.testing.assert_close(state.float(), ref_state, atol=1e-2, rtol=1e-2)
+
+
+@pytest.mark.parametrize("case,kwargs", [
+    ("head_k_dim_192", {}),
+    ("short", {"round_v": False}),
+])
+def test_with_conv_launch_mode_single_rejects_uncovered(case, kwargs):
+    """launch_mode="single" raises where the single launch cannot run: a head
+    dim it does not cover, or round_v=False."""
+    _skip_unless_xe3p()
+    p = _case(case)
+    with pytest.raises(RuntimeError, match="cannot run this problem in one launch"):
+        _run_fused(p, launch_mode="single", **kwargs)
+
+
+@pytest.mark.parametrize("launch_mode", ["single", "two"])
+def test_with_conv_forced_launch_mode_needs_chunk_kernels(launch_mode):
+    """A forced launch mode with conv_placement="separate_kernel" raises
+    ValueError; so does an unknown launch_mode."""
+    _skip_unless_xe3p()
+    p = _case("short")
+    with pytest.raises(ValueError, match="conv_placement='chunk_kernels'"):
+        _run_fused(p, conv_placement="separate_kernel", launch_mode=launch_mode)
+    with pytest.raises(ValueError, match="launch_mode"):
+        _run_fused(p, launch_mode="one")
+
+
+def test_with_conv_negative_scale_skips_the_recurrent_route():
+    """A tiny prefill with a negative scale, which the recurrent kernel does not
+    take, runs another route instead (the chunk kernels for these uneven
+    lengths). The scale multiplies the output only, so the output is the
+    positive scale's negated and the state the same."""
+    _skip_unless_xe3p()
+    p = _case("tiny_recurrent")
+    scale = 128**-0.5
+    assert _routes(_device_kernel_names(lambda: _run_fused(p, scale=scale))) == {"recurrent"}
+    names = _device_kernel_names(lambda: _run_fused(p, scale=-scale))
+    assert _routes(names) == {"chunk"}, sorted(names)
+    pos_out, pos_state, pos_conv = _run_fused(p, scale=scale)
+    out, state, conv = _run_fused(p, scale=-scale)
+    torch.xpu.synchronize()
+    assert torch.equal(conv, pos_conv)
+    torch.testing.assert_close(out, -pos_out, atol=2e-2, rtol=2e-2)
+    torch.testing.assert_close(state, pos_state, atol=1e-2, rtol=1e-2)
+
+
+# A forced mode each that cannot run its problem: "single" an initial_state
+# whose stride(0) differs from output_state's, "two" a conv width the chunk
+# kernels do not take.
+_FORCED_REJECTS = {
+    "single": (dict(), "cannot run this problem in one launch"),
+    "two": (dict(width=6), "cannot run this problem in two launches"),
+}
+
+
+@pytest.mark.parametrize("launch_mode", list(_FORCED_REJECTS))
+def test_with_conv_forced_launch_mode_rejects_before_writing(launch_mode):
+    """A forced launch mode that cannot run the problem raises before writing
+    anything: output_state and conv_states keep what the caller passed, also
+    where an initial_state with a padded stride(0) would first be copied into
+    output_state."""
+    _skip_unless_xe3p()
+    extra, match = _FORCED_REJECTS[launch_mode]
+    p = _make_problem([100], 16, 32, 128, 128, 2, [1], [True], **extra)
     nk, nv, dk, dv = p["heads"]
+    slot_pad = 64
+    slot = nv * dv * dk
+    base = torch.zeros(slot + slot_pad, device="xpu")
+    initial = base.as_strided(p["initial_state"].shape, (slot + slot_pad, dv * dk, dk, 1))
+    initial.copy_(p["initial_state"])
+    output_state = torch.full_like(p["initial_state"], 7.0)
     states = p["conv_states"].clone()
-    out_state = torch.full_like(p["initial_state"], 7.0)
-    with pytest.raises(RuntimeError, match="max_seqlen_hint must not exceed"):
-        _C.chunk_gated_delta_rule_with_conv(
-            p["x"], p["weight"], p["bias"], "silu", states, p["cache_indices"],
-            p["has_initial_state"], p["query_start_loc"], p["mixed_ba"], p["A_log"],
-            p["dt_bias"], p["initial_state"], None, out_state, nk, nv, dk, dv,
-            0.0, 1.0, 20.0, True, True, total_virtual, hint, None, None,
+    with pytest.raises(RuntimeError, match=match):
+        chunk_gated_delta_rule_with_conv(
+            p["x"], p["weight"], p["mixed_ba"], p["A_log"], p["dt_bias"], states,
+            p["query_start_loc"], nk, nv, dk, dv, bias=p["bias"],
+            cache_indices=p["cache_indices"], has_initial_state=p["has_initial_state"],
+            initial_state=initial, output_state=output_state,
+            query_start_loc_cpu=p["query_start_loc"].cpu(), launch_mode=launch_mode,
         )
     torch.xpu.synchronize()
+    assert torch.all(output_state == 7.0)
     assert torch.equal(states, p["conv_states"])
-    assert torch.equal(out_state, torch.full_like(out_state, 7.0))
+
+
+@pytest.mark.skipif(
+    not hasattr(torch.xpu, "XPUGraph"), reason="torch.xpu graph capture unavailable"
+)
+@pytest.mark.parametrize("case,host_offsets,route", [
+    ("tiny_recurrent", True, "recurrent"),
+    ("ratio_8_many_units", True, "single"),
+])
+def test_with_conv_auto_route_graph_replay(case, host_offsets, route, monkeypatch):
+    """The auto route depends on host data only, so the conv then the
+    recurrent kernel or the single launch captures in an XPU graph. After x,
+    the gates, the initial state and has_initial_state are rewritten in place,
+    a replay matches a fresh eager run."""
+    _skip_unless_xe3p()
+    # The validate switch reads the offsets back, which capture rejects.
+    monkeypatch.delenv("DEEPKLOX_GDN_VALIDATE", raising=False)
+    p = _route_problem(case)
+    names = _device_kernel_names(lambda: _run_fused(p, host_offsets=host_offsets))
+    assert _routes(names) == {route}, sorted(names)
+    nk, nv, dk, dv = p["heads"]
+    host = p["query_start_loc"].cpu() if host_offsets else None
+    conv0 = p["conv_states"].clone()
+
+    def run(states):
+        return chunk_gated_delta_rule_with_conv(
+            p["x"], p["weight"], p["mixed_ba"], p["A_log"], p["dt_bias"], states,
+            p["query_start_loc"], nk, nv, dk, dv, bias=p["bias"],
+            cache_indices=p["cache_indices"], has_initial_state=p["has_initial_state"],
+            initial_state=p["initial_state"], query_start_loc_cpu=host,
+        )
+
+    side = torch.xpu.Stream()
+    side.wait_stream(torch.xpu.current_stream())
+    with torch.xpu.stream(side):
+        run(conv0.clone())
+    torch.xpu.current_stream().wait_stream(side)
+    # Capture records the kernels without running them, so graph_conv still
+    # holds the initial conv states at the first replay.
+    graph_conv = conv0.clone()
+    graph = torch.xpu.XPUGraph()
+    with torch.xpu.graph(graph, stream=side):
+        out, state = run(graph_conv)
+
+    def replay_matches_eager():
+        # Replay is not ordered after the current stream's writes to its inputs.
+        torch.xpu.synchronize()
+        graph.replay()
+        torch.xpu.synchronize()
+        eager_conv = conv0.clone()
+        ref_out, ref_state = run(eager_conv)
+        torch.xpu.synchronize()
+        assert torch.equal(graph_conv, eager_conv)
+        assert torch.equal(out, ref_out)
+        assert torch.equal(state, ref_state)
+
+    replay_matches_eager()
+
+    gen = torch.Generator(device="xpu").manual_seed(3)
+    p["x"].copy_(torch.randn(p["x"].shape, generator=gen, device="xpu"))
+    p["mixed_ba"].copy_(p["mixed_ba"].flip(0))
+    p["initial_state"].mul_(-1.0)
+    p["has_initial_state"].logical_not_()
+    graph_conv.copy_(conv0)
+    replay_matches_eager()
+
+
+# Conv-route problems, one per conv kernel that also writes the gates: the
+# short-tile kernel (banded grid), the default kernel (unbanded grid) and the
+# single-token kernel (every sequence one token, bf16 conv state). An _f32_conv
+# case keeps a float32 conv-state pool, which the default kernel takes.
+_GATE_COPY_PROBLEMS = {
+    "tiny_recurrent": ("recurrent", "CausalConv1dFwdKernel"),
+    "tiny_recurrent_f32_conv": ("recurrent", "CausalConv1dFwdKernel"),
+    "ratio_3_short": ("single", "CausalConv1dFwdKernel"),
+    "single_token_16": ("recurrent", "CausalConv1dFwdSingleTokenGatesKernel"),
+    "single_token_16_f32_conv": ("recurrent", "CausalConv1dFwdKernel"),
+    "single_token_64": ("recurrent", "CausalConv1dFwdSingleTokenGatesKernel"),
+}
+
+
+def _gate_copy_problem(case, seed):
+    f32 = case.endswith("_f32_conv")
+    case = case.removesuffix("_f32_conv")
+    state = {"conv_state_dtype": torch.float32} if f32 else {}
+    if case.startswith("single_token_"):
+        n = int(case.removeprefix("single_token_"))
+        return _make_problem([1] * n, 16, 32, 128, 128, n, list(range(n)),
+                             [b % 3 != 1 for b in range(n)], seed=seed, **state)
+    if case in _ROUTE_PROBLEMS:
+        lengths, nk, nv, pool, slots, has_state = _ROUTE_PROBLEMS[case]
+        return _make_problem(lengths, nk, nv, 128, 128, pool, slots, has_state, seed=seed, **state)
+    return _case(case, seed=seed, **state)
+
+
+@pytest.mark.parametrize("case", list(_GATE_COPY_PROBLEMS))
+def test_with_conv_conv_launch_writes_the_gates(case):
+    """On the conv route the conv launch copies b/a out of mixed_ba. Two
+    problems of one shape run back to back, so the second may get the first's
+    workspace: each must match the separate conv then the two-launch prefill."""
+    _skip_unless_xe3p()
+    route, conv_kernel = _GATE_COPY_PROBLEMS[case]
+    problems = [_gate_copy_problem(case, seed) for seed in (0, 1)]
+    names = _device_kernel_names(lambda: _run_fused(problems[0]))
+    assert _routes(names) == {route}, sorted(names)
+    assert any(conv_kernel + "<" in n for n in names), sorted(names)
+
+    results = [_run_fused(p) for p in problems]
+    for p, (out, state, conv) in zip(problems, results):
+        ref_out, ref_state, ref_conv = _run_two_ops(p)
+        torch.xpu.synchronize()
+        assert torch.equal(conv, ref_conv)
+        torch.testing.assert_close(out, ref_out, atol=2e-2, rtol=2e-2)
+        torch.testing.assert_close(state, ref_state, atol=1e-2, rtol=1e-2)
+
+
+def test_with_conv_conv_route_unaligned_bias_matches_conv_then_prefill():
+    """A bias that is not 64 B-aligned takes the GDN conv kernel, which leaves
+    the gates to a separate copy."""
+    _skip_unless_xe3p()
+    p = _gate_copy_problem("ratio_3_short", 0)
+    shifted = torch.empty(p["bias"].numel() + 1, dtype=p["bias"].dtype, device="xpu")
+    shifted[1:].copy_(p["bias"])
+    p["bias"] = shifted[1:]
+    names = _device_kernel_names(lambda: _run_fused(p))
+    assert _routes(names) == {"single"}, sorted(names)
+    assert not any("CausalConv1dFwd" in n for n in names), sorted(names)
+
+    ref_out, ref_state, ref_conv = _run_two_ops(p)
+    out, state, conv = _run_fused(p)
+    torch.xpu.synchronize()
+    assert torch.equal(conv, ref_conv)
+    torch.testing.assert_close(out, ref_out, atol=2e-2, rtol=2e-2)
+    torch.testing.assert_close(state, ref_state, atol=1e-2, rtol=1e-2)

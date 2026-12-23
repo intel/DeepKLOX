@@ -237,7 +237,9 @@ def _padded_scale_ref(scale, perm, m_counts, topk, scale_k):
         rows = scale.view(torch.uint8).reshape(scale.shape[0], -1)[idx].view(scale.dtype)
     else:
         rows = scale.reshape(scale.shape[0], -1)[idx]
-    g = 128  # one 128-wide K group per scale column, so scale_k_store == scale_k
+    # one K group per scale column, so scale_k_store == scale_k; not fp8_block's
+    # 128 x 128, which pack_moe_scales_xe3 leaves unpadded
+    g = 64
     b = torch.ones(e if tensor else (e, 1, scale_k), device=DEV).to(scale.dtype)
     ref_a, _ = pack_moe_scales_xe3(
         rows, b, m_counts, n=g, k=g * scale_k, num_experts=e, is_tensor=tensor,
@@ -920,6 +922,20 @@ def _ref_a_scale(ref_a, scale):
     return ref_a if _is_tensor_scale(scale) else ref_a.view(1, -1)
 
 
+def _pads(recipe):
+    """moe_gemm reads fp8_block's A scales unpadded, every other recipe's padded."""
+    return recipe != "fp8_block"
+
+
+def _a_scale_ref(recipe, scale, perm, m_counts, topk, scale_k):
+    """moe_gemm's a_scale for the first sum(m_counts) permuted rows, built on the
+    host: the gathered rows (fp8_block) or pack_moe_scales_xe3's surface."""
+    if not _pads(recipe):
+        return scale[perm[: int(m_counts.sum())].long() // topk]
+    ref_a, _ = _padded_scale_ref(scale, perm, m_counts, topk, max(scale_k, 1))
+    return _ref_a_scale(ref_a, scale)
+
+
 @_needs_moe_gemm
 @pytest.mark.parametrize("recipe", ["fp8_block", "int4_int8", "int4_int8_fp16", "mxfp8",
                                     "fp8_tensor"])
@@ -933,11 +949,11 @@ def test_pad_a_scale_feeds_moe_gemm(recipe, monkeypatch):
     x, scale = _quant_x(t, k, a_dtype, scale_k, sdt)
     ids = _random_topk(t, e, topk)
     permuted, p_scale, m_counts, _, perm = moe_permute(
-        x, ids, num_experts=e, a_scale=scale, pad_a_scale=True)
-    ref_a, _ = _padded_scale_ref(scale, perm, m_counts, topk, max(scale_k, 1))
+        x, ids, num_experts=e, a_scale=scale, pad_a_scale=_pads(recipe))
     out = moe_gemm(permuted, w_p, a_scale=p_scale, b_scale=b_scale, m_counts=m_counts)
-    ref = moe_gemm(permuted, w_p, a_scale=_ref_a_scale(ref_a, scale), b_scale=b_scale,
-                   m_counts=m_counts)
+    ref = moe_gemm(permuted, w_p,
+                   a_scale=_a_scale_ref(recipe, scale, perm, m_counts, topk, scale_k),
+                   b_scale=b_scale, m_counts=m_counts)
     assert torch.equal(out, ref)
 
 
@@ -954,7 +970,7 @@ def _off_rank_topk(tokens, experts, topk):
 
 
 @_needs_moe_gemm
-@pytest.mark.parametrize("recipe", ["fp8_block", "mxfp8"])
+@pytest.mark.parametrize("recipe", ["mxfp8"])
 def test_pad_a_scale_dropped_routes_feed_moe_gemm(recipe, monkeypatch):
     """With dropped routes, permuted[:M] and the first scale_a_max_elems(M, E, ...)
     elements of the padded surface give moe_gemm the packed surface's result."""
@@ -987,7 +1003,7 @@ def test_pad_a_scale_for_another_k_is_rejected(monkeypatch):
     monkeypatch.setenv("DEEPKLOX_MOE_VALIDATE", "1")
     from deepklox import moe_gemm
     n, k, e, t, topk = 128, 512, 64, 2, 4
-    a_dtype, w_p, b_scale, scale_k, sdt = _quant_gemm1("fp8_block", n, k, e)
+    a_dtype, w_p, b_scale, scale_k, sdt = _quant_gemm1("mxfp8", n, k, e)
     x, scale = _quant_x(t, k, a_dtype, scale_k // 2, sdt)
     permuted, p_scale, m_counts, _, _ = moe_permute(
         x, _random_topk(t, e, topk), num_experts=e, a_scale=scale, pad_a_scale=True)
@@ -1000,7 +1016,7 @@ def test_pad_a_scale_feeds_uniform_m():
     """With uniform_m, moe_gemm takes moe_permute's worst-case surface too."""
     from deepklox import moe_gemm
     n, k, e = 128, 256, 16
-    a_dtype, w_p, b_scale, scale_k, sdt = _quant_gemm1("fp8_block", n, k, e)
+    a_dtype, w_p, b_scale, scale_k, sdt = _quant_gemm1("mxfp8", n, k, e)
     x, scale = _quant_x(2 * e, k, a_dtype, scale_k, sdt)
     ids = (torch.arange(2 * e, device=DEV, dtype=torch.int32) % e).view(-1, 1)
     permuted, p_scale, m_counts, _, perm = moe_permute(
@@ -1022,10 +1038,11 @@ def test_pad_a_scale_moe_gemm_in_xpu_graph(dropped):
     from deepklox import moe_gemm
     t, topk, n, k, e = 64, 4, 128, 256, 16
     local, emap = (e // 2, _half_expert_map(e)) if dropped else (e, None)
-    a_dtype, w_p, b_scale, scale_k, _ = _quant_gemm1("fp8_block", n, k, local)
+    a_dtype, w_p, b_scale, scale_k, sdt = _quant_gemm1("mxfp8", n, k, local)
     ws = MoEPermuteWorkspace(max_tokens=t, topk=topk, num_local_experts=local, hidden_size=k,
-                             dtype=a_dtype, device=DEV, scale_k=scale_k, pad_a_scale=True)
-    x, scale = _quant_x(t, k, a_dtype, scale_k)
+                             dtype=a_dtype, device=DEV, scale_k=scale_k, scale_dtype=sdt,
+                             pad_a_scale=True)
+    x, scale = _quant_x(t, k, a_dtype, scale_k, sdt)
     ids = _random_topk(t, e, topk)
     out = torch.empty(t * topk, n, device=DEV, dtype=torch.bfloat16)
 
@@ -1049,7 +1066,7 @@ def test_pad_a_scale_moe_gemm_in_xpu_graph(dropped):
     # With dropped routes, replay 3 sends every token off this rank: out stays untouched.
     for seed in (1, 2, 3):
         torch.manual_seed(seed)
-        new_x, new_scale = _quant_x(t, k, a_dtype, scale_k)
+        new_x, new_scale = _quant_x(t, k, a_dtype, scale_k, sdt)
         x.copy_(new_x)
         scale.copy_(new_scale)
         all_dropped = dropped and seed == 3
@@ -1086,15 +1103,15 @@ def test_dropped_routes_full_buffer_moe_gemm(recipe, monkeypatch):
     ids = _random_topk(t, e, topk)
     permuted, p_scale, m_counts, _, perm = moe_permute(
         x, ids, num_experts=e, num_local_experts=local, expert_map=emap, a_scale=scale,
-        pad_a_scale=True)
+        pad_a_scale=_pads(recipe))
     m = int(m_counts.sum())
     assert 0 < m < t * topk
     out = torch.full((t * topk, n), 7.0, device=DEV, dtype=torch.bfloat16)
     moe_gemm(permuted, w_p, a_scale=p_scale, b_scale=b_scale, m_counts=m_counts, out=out,
              num_tokens=t)
-    ref_a, _ = _padded_scale_ref(scale, perm, m_counts, topk, max(scale_k, 1))
-    ref = moe_gemm(permuted[:m], w_p, a_scale=_ref_a_scale(ref_a, scale), b_scale=b_scale,
-                   m_counts=m_counts)
+    ref = moe_gemm(permuted[:m], w_p,
+                   a_scale=_a_scale_ref(recipe, scale, perm, m_counts, topk, scale_k),
+                   b_scale=b_scale, m_counts=m_counts)
     assert torch.equal(out[:m], ref)
     assert torch.all(out[m:] == 7.0), "rows past sum(m_counts) were written"
 
@@ -1113,7 +1130,7 @@ def test_all_routes_dropped_moe_gemm(recipe, t):
     x, scale = _quant_x(t, k, a_dtype, scale_k, sdt)
     permuted, p_scale, m_counts, _, _ = moe_permute(
         x, _off_rank_topk(t, e, topk), num_experts=e, num_local_experts=local,
-        expert_map=emap, a_scale=scale, pad_a_scale=True)
+        expert_map=emap, a_scale=scale, pad_a_scale=_pads(recipe))
     assert int(m_counts.sum()) == 0
     out = torch.full((t * topk, n), 7.0, device=DEV, dtype=torch.bfloat16)
     for hints in (dict(), dict(num_tokens=t, decode=True)):
@@ -1171,7 +1188,7 @@ def test_moe_gemm_schedule_hints_keep_results(t, k, dropped, skewed):
 def test_moe_gemm_schedule_hints_keep_results_scaled(recipe, t):
     """The hint check on scaled recipes: 64 local of 128 experts (the decode
     plan applies), one expert in every token's top-k, moe_permute's full
-    buffer and padded A-scale surface."""
+    buffer and its A scales."""
     from deepklox import moe_gemm
     n, k, e, topk = 128, 256, 128, 8
     local, emap = e // 2, _half_expert_map(e)
@@ -1180,7 +1197,7 @@ def test_moe_gemm_schedule_hints_keep_results_scaled(recipe, t):
     x, scale = _quant_x(t, k, a_dtype, scale_k, sdt)
     permuted, p_scale, m_counts, _, _ = moe_permute(
         x, _hint_routing(t, e, topk, skewed=True), num_experts=e, num_local_experts=local,
-        expert_map=emap, a_scale=scale, pad_a_scale=True)
+        expert_map=emap, a_scale=scale, pad_a_scale=_pads(recipe))
     m = int(m_counts.sum())
     assert int(m_counts.max()) == t
     ref = moe_gemm(permuted, w_p, a_scale=p_scale, b_scale=b_scale, m_counts=m_counts)

@@ -1,0 +1,160 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 980 540" width="980" height="540" role="img" aria-label="GDN Xe3P Kernel Dispatch Routing">
+  <defs>
+    <style>
+      .bg { fill: #ffffff; }
+      .title { font: 700 17px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; fill: #0f172a; }
+      .subtitle { font: 600 13px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; fill: #334155; }
+      .label { font: 600 12px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; fill: #0f172a; }
+      .small { font: 400 11px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; fill: #334155; }
+      .mono { font: 600 11px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: #1e293b; }
+      .axis { font: 600 11px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; fill: #475569; }
+      .panel { fill: #f8fafc; stroke: #cbd5e1; stroke-width: 1.2; rx: 8; }
+      .fc-g3 { fill: #dbeafe; stroke: #2563eb; stroke-width: 1.5; rx: 6; }
+      .mb-vs1 { fill: #e0f2fe; stroke: #0284c7; stroke-width: 1.5; rx: 6; }
+      .mb-vs2 { fill: #cffafe; stroke: #0891b2; stroke-width: 1.5; rx: 6; }
+      .sb { fill: #ede9fe; stroke: #7c3aed; stroke-width: 1.5; rx: 6; }
+      .fc-g2 { fill: #dcfce7; stroke: #16a34a; stroke-width: 1.5; rx: 6; }
+      .fc-g2b { fill: #fef9c3; stroke: #ca8a04; stroke-width: 1.5; rx: 6; }
+      .fb { fill: #f1f5f9; stroke: #94a3b8; stroke-width: 1.2; stroke-dasharray: 4 3; rx: 6; }
+      .dec { fill: #ffedd5; stroke: #ea580c; stroke-width: 1.5; rx: 6; }
+      .mtp { fill: #fce7f3; stroke: #db2777; stroke-width: 1.5; rx: 6; }
+      .badge { fill: #1e293b; rx: 4; }
+      .badge-t { font: 600 10px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: #ffffff; }
+    </style>
+  </defs>
+
+  <rect class="bg" width="980" height="540" rx="10"/>
+
+  <!-- Header -->
+  <text class="title" x="24" y="32">GDN Xe3P (CRI) Runtime Dispatch Map</text>
+  <text class="small" x="24" y="47">Preconditions: is_xe3p_arch(), K = V = 128, BF16 Q/K/V/O, BF16/FP32 state (64 B aligned); prefill: 64 B aligned Q/K/V, 16 B aligned O, no checkpoints</text>
+  <text class="small" x="24" y="61">X = the device's Xe-core count, queried at run time</text>
+
+  <!-- Left Panel: Prefill G = 3 -->
+  <rect class="panel" x="20" y="66" width="460" height="318"/>
+  <text class="subtitle" x="36" y="90">Prefill: G = 3 (HV = 3 * HK)</text>
+  <text class="small" x="240" y="90">Qwen3.5-27B / 122B, Qwen3.8-Flash-Next</text>
+
+  <!-- Axes G=3 -->
+  <text class="axis" x="36" y="114">B * HK</text>
+  <text class="axis" x="260" y="374" text-anchor="middle">eff_max_len (L)</text>
+
+  <!-- L tick labels G=3 -->
+  <text class="mono" x="108" y="356" text-anchor="middle">0</text>
+  <text class="mono" x="155" y="356" text-anchor="middle">64</text>
+  <text class="mono" x="225" y="356" text-anchor="middle">256</text>
+  <text class="mono" x="330" y="356" text-anchor="middle">1024</text>
+  <text class="mono" x="456" y="356" text-anchor="middle">4096+</text>
+
+  <!-- Row tick labels G=3 -->
+  <text class="mono" x="96" y="158" text-anchor="end">&gt;= 3X/4</text>
+  <text class="mono" x="96" y="232" text-anchor="end">X/2..3X/4</text>
+  <text class="mono" x="96" y="304" text-anchor="end">&lt; X/2</text>
+
+  <!-- Grid cells G=3 -->
+  <!-- B*HK >= 3X/4 -->
+  <rect class="fb" x="108" y="124" width="47" height="66"/>
+  <text class="small" x="131" y="160" text-anchor="middle">FB</text>
+
+  <rect class="mb-vs1" x="159" y="124" width="168" height="66"/>
+  <text class="label" x="243" y="148" text-anchor="middle">MidBatch (VS = 1)</text>
+  <text class="small" x="243" y="164" text-anchor="middle">64 &lt;= L &lt; 1024 (L &lt; 256: B*HK &lt;= X)</text>
+  <text class="mono" x="243" y="180" text-anchor="middle">grid = min(B*HK, X)</text>
+
+  <rect class="fc-g3" x="331" y="124" width="134" height="66"/>
+  <text class="label" x="398" y="148" text-anchor="middle">FullChip (G = 3)</text>
+  <text class="small" x="398" y="164" text-anchor="middle">16C+16P, 214.5 KiB</text>
+  <text class="mono" x="398" y="180" text-anchor="middle">grid = min(B*HK, X)</text>
+
+  <!-- 16 <= B*HK < 24 -->
+  <rect class="fb" x="108" y="196" width="114" height="66"/>
+  <text class="small" x="165" y="233" text-anchor="middle">Fallback (L &lt; 256)</text>
+
+  <rect class="mb-vs2" x="226" y="196" width="239" height="66"/>
+  <text class="label" x="345" y="220" text-anchor="middle">MidBatch Bridge (VS = 2)</text>
+  <text class="small" x="345" y="236" text-anchor="middle">L &gt;= 256, 2 WGs split V=128 (64 rows each)</text>
+  <text class="mono" x="345" y="252" text-anchor="middle">grid = min(B*HK*2, X)</text>
+
+  <!-- B*HK <= X/2 -->
+  <rect class="fb" x="108" y="268" width="114" height="66"/>
+  <text class="small" x="165" y="305" text-anchor="middle">Fallback (L &lt; 256)</text>
+
+  <rect class="sb" x="226" y="268" width="239" height="66"/>
+  <text class="label" x="345" y="292" text-anchor="middle">SmallBatch (P1 + P2)</text>
+  <text class="small" x="345" y="308" text-anchor="middle">L &gt;= 256, L2-resident WY workspace</text>
+  <text class="mono" x="345" y="324" text-anchor="middle">P1: 32 SG (96 KiB) -&gt; P2: 16 SG (0 B)</text>
+
+  <!-- Right Panel: Prefill Even G = 2, 4, 8 -->
+  <rect class="panel" x="500" y="66" width="460" height="318"/>
+  <text class="subtitle" x="516" y="90">Prefill: Even G = 2, 4, 8, ... (n_vgroups = G / 2)</text>
+  <text class="small" x="516" y="106">Qwen3.5-9B/35B/397B, Qwen3-Next-80B, Kimi-Linear  |  u = B * (HV / 2)</text>
+
+  <!-- Axes Even G -->
+  <text class="axis" x="516" y="128">u = B*(HV/2)</text>
+  <text class="axis" x="740" y="374" text-anchor="middle">eff_max_len (L)</text>
+
+  <!-- L tick labels Even G -->
+  <text class="mono" x="588" y="356" text-anchor="middle">0</text>
+  <text class="mono" x="655" y="356" text-anchor="middle">128</text>
+  <text class="mono" x="805" y="356" text-anchor="middle">1024</text>
+  <text class="mono" x="936" y="356" text-anchor="middle">4096+</text>
+
+  <!-- Row tick labels Even G -->
+  <text class="mono" x="580" y="165" text-anchor="end">u &gt; X/2</text>
+  <text class="mono" x="580" y="224" text-anchor="end">3X/8..X/2</text>
+  <text class="mono" x="580" y="276" text-anchor="end">X/4..3X/8</text>
+  <text class="mono" x="580" y="320" text-anchor="end">&lt; X/4</text>
+
+  <!-- Grid cells Even G -->
+  <!-- u > X/2 -->
+  <rect class="fb" x="588" y="136" width="64" height="54"/>
+  <text class="small" x="620" y="167" text-anchor="middle">FB</text>
+
+  <rect class="fc-g2" x="656" y="136" width="289" height="54"/>
+  <text class="label" x="800" y="157" text-anchor="middle">FullChip (G = 2, VS = 1)</text>
+  <text class="small" x="800" y="172" text-anchor="middle">16C+16P, 183.9 KiB SLM, kM=2 (16 V-rows/SG)</text>
+  <text class="mono" x="800" y="185" text-anchor="middle">grid = min(u, X)  |  +30..44% vs VS=2</text>
+
+  <!-- 3X/8 <= u <= X/2 -->
+  <rect class="fb" x="588" y="195" width="64" height="52"/>
+  <text class="small" x="620" y="225" text-anchor="middle">FB</text>
+
+  <rect class="fc-g2b" x="656" y="195" width="289" height="52"/>
+  <text class="label" x="800" y="215" text-anchor="middle">FullChip Bridge (G = 2, VS = 2)</text>
+  <text class="small" x="800" y="230" text-anchor="middle">16C+16P, kM=1 (8 V-rows/SG), fills X XeCores at u=X/2</text>
+  <text class="mono" x="800" y="242" text-anchor="middle">grid = min(u*2, X)  |  +5..11% vs VS=1</text>
+
+  <!-- 8 <= u < 12 -->
+  <rect class="fb" x="588" y="252" width="64" height="44"/>
+  <text class="small" x="620" y="278" text-anchor="middle">FB</text>
+
+  <rect class="fc-g2b" x="656" y="252" width="146" height="44"/>
+  <text class="label" x="729" y="270" text-anchor="middle">FullChip (G=2, VS=2)</text>
+  <text class="small" x="729" y="286" text-anchor="middle">128 &lt;= L &lt;= 1024</text>
+
+  <rect class="fb" x="806" y="252" width="139" height="44"/>
+  <text class="small" x="875" y="270" text-anchor="middle">Fallback (L &gt; 1024)</text>
+  <text class="small" x="875" y="286" text-anchor="middle">chunk-parallel ties VS=2</text>
+
+  <!-- u < 8 -->
+  <rect class="fb" x="588" y="301" width="357" height="33"/>
+  <text class="small" x="766" y="322" text-anchor="middle">Fallback: existing chunked / recurrent prefill (u &lt; X/4, odd G != 3, checkpoints)</text>
+
+  <!-- Bottom Panel: Decode & Verify / MTP -->
+  <rect class="panel" x="20" y="400" width="940" height="122"/>
+  <text class="subtitle" x="36" y="424">Decode &amp; Speculative Verify / MTP (All HV % HK == 0: G = 1, 2, 3, 4, 8, ...)</text>
+
+  <rect class="dec" x="36" y="438" width="438" height="70"/>
+  <rect class="badge" x="48" y="448" width="56" height="18"/>
+  <text class="badge-t" x="76" y="460" text-anchor="middle">T = 1</text>
+  <text class="label" x="114" y="461">GdnDecodeSlmRmwKernel (192 GRF, 1.6 KiB SLM)</text>
+  <text class="small" x="48" y="480">K = 128, V % 32 == 0, 8 or 16 SGs/WG (kBV = 32), from B*HV &gt;= 4X, L2 policy at half the L2</text>
+  <text class="mono" x="48" y="497">4-SG prolog + pre-barrier state load + SLM-RMW</text>
+
+  <rect class="mtp" x="498" y="438" width="446" height="70"/>
+  <rect class="badge" x="510" y="448" width="70" height="18"/>
+  <text class="badge-t" x="545" y="460" text-anchor="middle">T = 2,3,4,8</text>
+  <text class="label" x="590" y="461">GdnStepDpasKernel (192 GRF, 16 SGs, 9-28 KiB SLM)</text>
+  <text class="small" x="510" y="480">K = V = 128, MTP (T=2,3,4,8, IsVerify=false) &amp; Verify (width=4,8, IsVerify=true)</text>
+  <text class="mono" x="510" y="497">3 local barriers | BF16 DPAS / IEEE FP32 (opt-in Ozaki-2) | 512 B block commit</text>
+</svg>

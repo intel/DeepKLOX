@@ -59,3 +59,40 @@ def test_sageattn_v3_graph_replay(seq_kv, pair, return_lse, monkeypatch):
         for g, e in zip(got, expected):
             torch.testing.assert_close(g, e, atol=0.0, rtol=0.0)
     torch.xpu.empty_cache()
+
+
+@pytest.mark.parametrize("return_lse", [False, True])
+@torch.inference_mode()
+def test_sageattn_v3_graph_replay_folded(return_lse):
+    # Past 16384 keys the fused call runs the folded passes, whose recompute lists depend on the data: the
+    # replays widen and narrow the scores (factor 2.5 sends most rows to the second pass).
+    torch.manual_seed(17000)
+    q0 = torch.randn(1, 2, 300, 128, dtype=torch.bfloat16, device="xpu")
+    k0 = torch.randn(1, 2, 17000, 128, dtype=torch.bfloat16, device="xpu")
+    v0 = torch.randn(1, 2, 17000, 128, dtype=torch.bfloat16, device="xpu")
+    q, k, v = q0.clone(), k0.clone(), v0.clone()
+
+    def run():
+        result = sageattn_v3(q, k, v, return_lse=return_lse, bf16_scores=True)
+        return result if return_lse else (result,)
+
+    side = torch.xpu.Stream()
+    side.wait_stream(torch.xpu.current_stream())
+    with torch.xpu.stream(side):
+        run()
+    torch.xpu.current_stream().wait_stream(side)
+
+    graph = torch.xpu.XPUGraph()
+    with torch.xpu.graph(graph, stream=side):
+        static_out = run()
+
+    for factor in (2.5, 1.0, 0.5):
+        for x, x0 in ((q, q0), (k, k0)):
+            x.copy_((x0.float() * factor).to(x.dtype))
+        graph.replay()
+        torch.xpu.synchronize()
+        got = [t.clone() for t in static_out]
+        expected = run()
+        for g, e in zip(got, expected):
+            torch.testing.assert_close(g, e, atol=0.0, rtol=0.0)
+    torch.xpu.empty_cache()

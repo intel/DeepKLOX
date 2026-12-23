@@ -7,7 +7,11 @@ import torch as _torch
 
 from . import _C
 from .flash_attn_interface import flash_attn_varlen_func, flash_attn_with_kvcache
-from .flash_mla_interface import flash_mla_sparse_fwd, flash_mla_with_kvcache
+from .flash_mla_interface import (
+    flash_mla_sparse_fwd,
+    flash_mla_window_prefill,
+    flash_mla_with_kvcache,
+)
 from .gated_mla_gemm_interface import gated_mla_gemm
 from .ihc_interface import ihc_fused_post_pre, ihc_head, ihc_post, ihc_pre
 from .mhc_interface import (
@@ -19,7 +23,7 @@ from .mhc_interface import (
     mhc_prepare_fn,
     mhc_pre_delayed,
 )
-from .kda_interface import kda_decode, kda_mtp, kda_prefill
+from .kda_interface import kda_prefill_with_conv, kda_decode, kda_mtp, kda_prefill
 from .kpool_interface import (
     kpool_compress_and_write_cache,
     kpool_compress_prefill_and_write_cache,
@@ -30,8 +34,28 @@ from .kpool_interface import (
 )
 from .moe_gemm_interface import moe_gemm
 from .moe_weights import prepack_moe_weights_xe3
+from .moe_layout import (
+    LAYOUT_REGISTRY_VERSION,
+    LayoutPair,
+    LayoutTag,
+    TaggedTensor,
+    TileGeometry,
+    choose_layout,
+    convert_weight_scale_layout,
+    describe_layout,
+    layout_geometry,
+    layout_shape,
+    query_supported_layouts,
+    standard_layout,
+)
 from .moe_scatter_dynamic_quant_interface import moe_scatter_dynamic_quant
-from .moe_permute_interface import MoEPermuteWorkspace, moe_permute, moe_unpermute
+from .moe_permute_interface import (
+    MoEPermuteWorkspace,
+    moe_a_scale_desc,
+    moe_pack_a_scales,
+    moe_permute,
+    moe_unpermute,
+)
 from .moe_softmax_topk_interface import moe_softmax_topk
 from .megamoe_interface import MAX_TOKENS as MEGAMOE_MAX_TOKENS
 from .megamoe_interface import W16_MAX_TOKENS as MEGAMOE_W16_MAX_TOKENS
@@ -75,6 +99,7 @@ from .hc_interface import (
     hc_combine_norm,
     hc_gate_mix,
     hc_silu,
+    hc_up_gate_mix,
 )
 from .ple_interface import ple_gate
 
@@ -215,6 +240,7 @@ __all__ = [
     "flash_attn_varlen_func",
     "flash_attn_with_kvcache",
     "flash_mla_sparse_fwd",
+    "flash_mla_window_prefill",
     "flash_mla_with_kvcache",
     "fp8_fp4_mqa_logits",
     "fp8_fp4_paged_mqa_logits",
@@ -233,11 +259,26 @@ __all__ = [
     "hc_combine_norm",
     "hc_gate_mix",
     "hc_silu",
+    "hc_up_gate_mix",
     "ple_gate",
     "moe_gemm",
+    "LAYOUT_REGISTRY_VERSION",
+    "LayoutPair",
+    "LayoutTag",
+    "TaggedTensor",
+    "TileGeometry",
+    "choose_layout",
+    "convert_weight_scale_layout",
+    "describe_layout",
+    "layout_geometry",
+    "layout_shape",
+    "query_supported_layouts",
+    "standard_layout",
     "prepack_moe_weights_xe3",
     "moe_scatter_dynamic_quant",
     "MoEPermuteWorkspace",
+    "moe_a_scale_desc",
+    "moe_pack_a_scales",
     "moe_permute",
     "moe_unpermute",
     "moe_softmax_topk",
@@ -288,6 +329,7 @@ __all__ = [
     "ihc_post",
     "ihc_head",
     "ihc_fused_post_pre",
+    "kda_prefill_with_conv",
     "kda_prefill",
     "kda_decode",
     "kda_mtp",

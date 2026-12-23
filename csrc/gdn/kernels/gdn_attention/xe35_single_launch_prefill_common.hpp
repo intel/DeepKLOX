@@ -45,6 +45,7 @@
 
 #include "gdn/kernels/gdn_attention/xe35_chunk_gated_delta_rule_kernels.hpp"
 #include "gdn/kernels/gdn_attention/xe35_single_launch_prefill.hpp"
+#include <cute/atom/copy_traits_xe_load_store.hpp>
 
 namespace deepklox::gdn::single_launch::detail {
 
@@ -60,7 +61,7 @@ using T = cutlass::bfloat16_t;
 constexpr int kC = deepklox::gdn::detail::chunk_size;
 constexpr int kLanes = deepklox::gdn::detail::sub_group_size;
 constexpr float kEps = deepklox::gdn::detail::eps;
-static_assert(kC == 64 && kLanes == 16,
+static_assert(kC == kChunkTokens && kLanes == 16,
               "the work split assumes 64-token chunks and 16 lanes");
 constexpr int kDk = kHeadKDim;
 constexpr int kDv = kHeadVDim;
@@ -90,6 +91,34 @@ using MMA64 = SgMMA<16, 32, 64>; // U, O, state update
 using MMA16 = SgMMA<16, 16, 16>; // inverse, diagonal quadrants
 using MMAQ = SgMMA<32, 32, 32>;  // inverse, off-diagonal quadrant
 
+/* The conv front end of the Conv instances (see
+ * xe35_single_launch_prefill_conv.hpp): causal_conv1d_fn's arguments, plus
+ * the work-groups' chunk rings. */
+struct ConvIn {
+  const T *x;    // mixed_qkv, [x_rows, x_row]: q, k, v channels
+  int64_t x_row; // in elements
+  int x_rows;
+  const T *w;    // tap-major [width][dim]
+  const T *bias; // [dim], or null
+  T *state;      // conv history: slot s, tap j, channel c at
+                 // s * st_slot + j * st_tap + c
+  int64_t st_slot;
+  int64_t st_tap;
+  int num_slots;
+  const int *slots;     // [N] slot of sequence s, or null (slot s)
+  const bool *has_init; // [N] history read, or null (every sequence)
+  const T *ba;          // mixed_ba, [x_rows, ba_row]: b of each V head, then a
+  int64_t ba_row;
+  T *ring;
+  int dim;
+  int act; // kConvActNone or kConvActSilu
+  /* q/k tiles per producer, 4 bits each (producer i at bit 4 i): K-side
+   * 0 .. 11, then heads; a producer's tiles follow the ones before it. */
+  uint64_t split;
+  int n_kprod; // K-side producers with tiles (counts per ring slot)
+  int n_hprod; // head producers with tiles
+};
+
 /* The problem as the device code reads it. */
 struct Problem {
   const T *q;
@@ -100,6 +129,9 @@ struct Problem {
   /* The state pools, in the kernel instance's state type (fp32 or bf16; the
    * consumers read and write them). */
   const void *state_in; // null: zeros
+  /* [N]: false starts sequence s from zeros; null: every sequence reads
+   * state_in. */
+  const bool *has_initial_state;
   void *state_out;
   int64_t state_stride_0;
   T *o;
@@ -114,11 +146,13 @@ struct Problem {
   bool negate_o;
   /* State checkpoints (Ckpt instances only): the fp32 state of sequence s
    * after every ckpt_every of its tokens, the j-th at row ckpt_cu_starts[s] + j
-   * of ckpt_state, for rows in [0, ckpt_rows) below ckpt_cu_starts[s + 1]. */
+   * of ckpt_state, for rows in [0, ckpt_rows) below ckpt_cu_starts[s + 1].
+   * The Bf16Rows instance stores bf16 rows there. */
   float *ckpt_state;
   const int64_t *ckpt_cu_starts;
   int64_t ckpt_rows;
   int ckpt_every;
+  ConvIn conv; // Conv instances only
 };
 
 /* ---------------- sync ---------------- */
@@ -281,6 +315,13 @@ CUTE_DEVICE auto &pick4(F0 &f0, F1 &f1, F2 &f2, F3 &f3) {
 CUTE_DEVICE RawBVec ld_run(const T *p) {
   return *reinterpret_cast<const RawBVec *>(p);
 }
+/* The same run cached in L1 only: no L2 allocation for data read once. */
+CUTE_DEVICE RawBVec ld_run_l1(const T *p) {
+  RawBVec r;
+  XE_LOAD<RawBVec, RawBVec, XeLoadCachePolicy::kCA_UC_UC>::copy(
+      *reinterpret_cast<const RawBVec *>(p), r);
+  return r;
+}
 /* The low and the high bf16 of a word, widened to fp32. */
 CUTE_DEVICE float bf_lo(uint32_t w) { return sycl::bit_cast<float>(w << 16); }
 CUTE_DEVICE float bf_hi(uint32_t w) {
@@ -299,7 +340,7 @@ CUTE_DEVICE auto chunk_rows_view(const T *p, int rows, int64_t row_stride) {
  * a of the log decays and, when asked, beta. Padding rows (>= rows) add 0 to
  * the cumsum, so a[3] on lane 15 is g_last of the chunk's last real token, and
  * get beta 0. */
-template <class SubGroup>
+template <bool Conv = false, class SubGroup>
 CUTE_DEVICE void chunk_gates(SubGroup const &sg, int lane, Problem const &p,
                              int hv, float coeff, float bias, int64_t tok0,
                              int rows, float (&a)[4], float *beta) {
@@ -309,9 +350,17 @@ CUTE_DEVICE void chunk_gates(SubGroup const &sg, int lane, Problem const &p,
   for (int j = 0; j < 4; ++j) {
     const int e = 16 * j + lane;
     const int tok = static_cast<int>(tok0) + (e < rows ? e : 0);
-    raw[j] = p.gate.a[p.gate.index(tok, hv)];
-    if (beta != nullptr)
-      braw[j] = p.gate.b[p.gate.index(tok, hv)];
+    if constexpr (Conv) {
+      // The bf16 gates widen exactly, as the conv kernel's copy of them.
+      const T *row = p.conv.ba + int64_t(tok) * p.conv.ba_row;
+      raw[j] = static_cast<float>(row[p.hv + hv]);
+      if (beta != nullptr)
+        braw[j] = static_cast<float>(row[hv]);
+    } else {
+      raw[j] = p.gate.a[p.gate.index(tok, hv)];
+      if (beta != nullptr)
+        braw[j] = p.gate.b[p.gate.index(tok, hv)];
+    }
   }
   float carry = 0.0f;
   CUTE_UNROLL

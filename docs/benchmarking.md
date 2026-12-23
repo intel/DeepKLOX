@@ -120,7 +120,7 @@ lines, so the column would count them twice. Measured serially, with nothing to
 overlap it, the column is about the most the following kernels pay: the op
 costs a model between its `"clean"` latency and that latency plus the write-back. One
 sample is noisy and can be negative, so the scripts report the median. That median
-still moves between processes, by up to about 12 µs on CRI (GDN, six processes), so
+still moves between processes, by up to about 12 µs on Intel GPU D-Series (formerly Crescent Island) (GDN, six processes), so
 read a value that small as no write-back.
 
 `cold_l2_cache=False` times a hot cache and is only for ops that are hot in the

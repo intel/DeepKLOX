@@ -1037,7 +1037,11 @@ class BSA:
                 runs = getattr(q2k_block_index, "_deepklox_bsa_fp8_runs", None)
             if runs is None and block <= 128:
                 runs = _C.bsa64_encode_runs(counts, indices)
-        fused_order = tile_order is not None and _bsa_fused_tile_dest()
+        fused_tile_dest = (
+            tile_order[1]
+            if tile_order is not None and _bsa_fused_tile_dest()
+            else None
+        )
         prepared = _prepare_sage_qrow_k16(
             q_tensor,
             k_tensor,
@@ -1046,9 +1050,9 @@ class BSA:
             indices,
             native_layout,
             block,
-            tile_order[1] if fused_order else None,
+            fused_tile_dest,
         )
-        if tile_order is not None and not fused_order:
+        if tile_order is not None and fused_tile_dest is None:
             prepared = _permute_sage_kv_tiles(prepared, tile_order[0])
         o_tensor = _attention_sage_prepared(
             prepared,

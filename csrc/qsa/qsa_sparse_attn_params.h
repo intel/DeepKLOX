@@ -22,8 +22,8 @@ namespace FLASH_NAMESPACE {
 inline constexpr int kQsaTileTokens = 16;
 // Upper bound on n_splits (the merge kernel keeps one weight per split in SLM).
 inline constexpr int kQsaMaxSplits = 64;
-// Largest block_topk whose full rows the bf16 prefill kernel walks in sorted
-// block order (sort_blocks).
+// Largest block_topk whose full rows the prefill kernels walk in sorted block
+// order (sort_blocks).
 inline constexpr int kQsaSortMaxBlocks = 512;
 
 struct QsaSparseAttnParams {
@@ -72,6 +72,7 @@ struct QsaSparseAttnParams {
   // output_gate on the bf16-rounded output with a bf16-rounded sigmoid
   // (rounded_gate_bf16) instead of on the fp32 output.
   bool round_before_gate;
+  bool forced_override = false;
   // The params are a QsaSparseAttnBlockParams (block selections).
   bool blocks;
   bool short_k; // decode: 4 K loads in flight at immediate offsets
@@ -96,7 +97,7 @@ struct QsaSparseAttnBlockParams : QsaSparseAttnFastDivParams {
   int block_topk;
   int ratio_shift; // log2(compress_ratio)
   int num_seqs;
-  // bf16 prefill: [num_kv_heads, rows, block_topk] scratch for the rows
+  // prefill: [num_kv_heads, rows, block_topk] scratch for the rows
   // walked in sorted block order, a slice per (KV head, row); null: no row is.
   int32_t *sorted_ptr;
 };

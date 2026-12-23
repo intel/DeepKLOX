@@ -246,6 +246,83 @@ if get_test_scope() == "ci":
     del test_shape_checks
 
 
+def _mx_reference(tokens, smooth_rows):
+    """(fp32 SwiGLU rows, int e8m0 exponent [rows, hidden / 32])."""
+    gate, up = tokens.float().chunk(2, dim=-1)
+    smoothed = F.silu(gate) * up * smooth_rows
+    amax = smoothed.abs().unflatten(-1, (-1, 32)).amax(dim=-1)
+    scale = torch.clamp(amax / 448.0, min=2.0**-9 / 448.0)
+    mantissa, exponent = torch.frexp(scale)
+    return smoothed, (exponent + 126 + (mantissa != 0.5).int()).int()
+
+
+@pytest.mark.parametrize("num_rows,hidden_size", [(37, 4096), (19, 2048), (3, 96)])
+@pytest.mark.parametrize("per_expert", [False, True])
+@pytest.mark.parametrize("in_dtype", IN_DTYPES)
+def test_mxfp8_output(num_rows, hidden_size, per_expert, in_dtype):
+    """group_size=32: one e8m0 scale per 32 columns, the power of two at or
+    above amax / 448, and the values e4m3 of the row divided by it."""
+    torch.manual_seed(0)
+    tokens = torch.randn(num_rows, 2 * hidden_size, dtype=in_dtype, device=DEVICE)
+    if per_expert:
+        smooth = torch.rand(NUM_EXPERTS, hidden_size, device=DEVICE) + 0.5
+        ids = torch.randint(
+            0, NUM_EXPERTS, (num_rows,), dtype=torch.int32, device=DEVICE
+        )
+        smooth_rows = smooth[ids.long()]
+    else:
+        smooth, ids = torch.rand(hidden_size, device=DEVICE) + 0.5, None
+        smooth_rows = smooth
+    tokens[0, :32] = 0  # an all-zero group gets the floor scale
+
+    q, s = swiglu_dynamic_quant(tokens, smooth, ids, group_size=32)
+    assert q.dtype == torch.float8_e4m3fn and q.shape == (num_rows, hidden_size)
+    assert s.dtype == torch.float8_e8m0fnu and s.shape == (num_rows, hidden_size // 32)
+
+    ref_smoothed, ref_exp = _mx_reference(tokens, smooth_rows)
+    got_exp = s.view(torch.uint8).int()
+    # The kernel's native exp can move an amax across a power of two.
+    assert int((got_exp - ref_exp).abs().max()) <= 1
+    assert float((got_exp != ref_exp).float().mean()) < 1e-3
+    assert int(got_exp[0, 0]) == 127 - 17  # 2**-9 / 448 rounds up to 2**-17
+
+    scale = torch.exp2(got_exp.float() - 127).repeat_interleave(32, dim=-1)
+    expected = (ref_smoothed / scale).to(torch.float8_e4m3fn).float()
+    torch.testing.assert_close(q.float(), expected, rtol=2.0**-3, atol=2.0**-9)
+    assert float(q.float().abs().max()) <= 448.0
+
+
+def test_mxfp8_rejects():
+    tokens = torch.randn(4, 2 * 1000, dtype=torch.bfloat16, device=DEVICE)
+    smooth = torch.ones(1000, device=DEVICE)
+    with pytest.raises(RuntimeError, match="group_size must be 0"):
+        swiglu_dynamic_quant(tokens, smooth, group_size=16)
+    with pytest.raises(RuntimeError, match="multiple of 32"):
+        swiglu_dynamic_quant(tokens, smooth, group_size=32)
+    tokens, smooth = tokens[:, :1024].contiguous(), smooth[:512].contiguous()
+    with pytest.raises(RuntimeError, match="needs quant_tokens float8_e4m3fn"):
+        swiglu_dynamic_quant(tokens, smooth, out_dtype=torch.int8, group_size=32)
+    with pytest.raises(RuntimeError, match="needs per_token_scale float8_e8m0fnu"):
+        swiglu_dynamic_quant(
+            tokens,
+            smooth,
+            per_token_scale=torch.empty(4, 16, device=DEVICE),
+            group_size=32,
+        )
+    with pytest.raises(RuntimeError, match=r"\[num_rows, hidden_size / 32\]"):
+        swiglu_dynamic_quant(
+            tokens,
+            smooth,
+            per_token_scale=torch.empty(
+                4, 8, dtype=torch.float8_e8m0fnu, device=DEVICE
+            ),
+            group_size=32,
+        )
+    wide = torch.randn(4, 2 * 8224, dtype=torch.bfloat16, device=DEVICE)
+    with pytest.raises(RuntimeError, match="no work-group size"):
+        swiglu_dynamic_quant(wide, torch.ones(8224, device=DEVICE), group_size=32)
+
+
 def test_rejects_cpu_smooth_scale():
     tokens = torch.ones(2, 256, dtype=torch.bfloat16, device=DEVICE)
     smooth = torch.ones(128, dtype=torch.float32)

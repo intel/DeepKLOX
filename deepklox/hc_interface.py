@@ -45,3 +45,25 @@ def hc_combine_norm(
         epsilon,
         hc_count,
     )
+
+
+def hc_up_gate_mix(
+    lora: torch.Tensor,
+    up_weight: torch.Tensor,
+    combined: torch.Tensor,
+    rstd: torch.Tensor,
+    norm_weight: torch.Tensor,
+    hc_count: int,
+) -> torch.Tensor:
+    """``mean_s(combined_s * rstd_s * (1 + w_s) * sigmoid(lora @ Wu_s^T))``.
+
+    All inputs must be contiguous on the same Xe3P XPU device: ``lora``
+    (``[tokens, rank]``), ``up_weight`` (``[hc_count * hidden, rank]``),
+    ``combined`` (``[tokens, hc_count * hidden]``) and ``norm_weight``
+    (``hc_count * hidden`` elements) are bfloat16; ``rstd``
+    (``[tokens, hc_count]``) is float32. ``lora``, ``up_weight`` and
+    ``combined`` must start on a 64-byte boundary. Supported shapes:
+    ``(hidden, hc_count, rank)`` in ``{(2560, 4, 320), (2048, 4, 256)}``.
+    Returns the bfloat16 ``[tokens, hidden]`` block input.
+    """
+    return _C.hc_up_gate_mix(lora, up_weight, combined, rstd, norm_weight, hc_count)

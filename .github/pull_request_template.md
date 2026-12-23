@@ -62,6 +62,7 @@ on the diff for tricky spots. -->
 - [ ] One logical change; source diff within ~500 lines, or the Summary explains why it cannot reasonably be split
 - [ ] No drive-by refactors, restating comments, duplicated helpers, single-use abstractions or artifacts
 - [ ] `pre-commit run --files <changed files>` is clean
+- [ ] Newly added source files (outside `third-party/`) include the Intel copyright and `SPDX-License-Identifier: BSD-3-Clause` header (`python3 .github/scripts/license_check.py`)
 - [ ] Op coding rules (OP-n, TLA-1) and stride rules (SO-n) checked on changed lines
 - [ ] No architecture branches (AGENTS.md "Architecture support")
 - [ ] Preconditions declared at the op entry; tests cover boundaries and rejected inputs

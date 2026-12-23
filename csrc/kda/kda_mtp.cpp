@@ -386,8 +386,111 @@ inline float kda_mtp_normalize(const Sg& sg, int lane, const KdaMtpParams& p,
   return sycl::reduce_over_group(sg, kq, sycl::plus<float>());
 }
 
+// Internal store policy for KdaMtpFastKernel.
+//   kUcUc: .uc.uc for all tokens
+//   kUcWb: .uc.wb for all tokens
+//   kStUc: .st.uc for all tokens
+//   kMixed: .st.uc for intermediate tokens, .uc.wb for the final token
+enum class MtpStorePolicy { kUcUc, kUcWb, kStUc, kMixed };
+
+template <typename T>
+inline void kda_mtp_load_state_a32u(const T* base_ptr, uint32_t byte_off,
+                                    float (&dst)[kMtpLaneElems]) {
+  constexpr int kWords = 2 * sizeof(T);
+  kda_state_u32v<kWords> data;
+#if defined(__SYCL_DEVICE_ONLY__)
+  const uintptr_t base = reinterpret_cast<uintptr_t>(base_ptr);
+  asm volatile("{\nlsc_load.ugm.st.uc (M1, 16) %0:d32x%3 flat(%1)[%2]:a32u \n}\n"
+               : "=rw"(data)
+               : "rw.u"(base), "rw"(byte_off), "P"(kWords)
+               : "memory");
+#else
+  std::memcpy(&data, reinterpret_cast<const char*>(base_ptr) + byte_off,
+              kMtpLaneElems * sizeof(T));
+#endif
+  kda_unpack_state8<T>(data, dst);
+}
+
+#if defined(__SYCL_DEVICE_ONLY__)
+template <KdaStateStore Store, int N>
+inline void kda_mtp_store_words_a32u(uintptr_t base, uint32_t byte_off,
+                                     const kda_state_u32v<N>& data) {
+#define KDA_MTP_STORE_A32_ASM(CC)                                             \
+  asm volatile("{\nlsc_store.ugm" CC                                          \
+               " (M1, 16) flat(%1)[%2]:a32u %0:d32x%3 \n}\n" ::"rw"(data),    \
+               "rw.u"(base), "rw"(byte_off), "P"(N)                           \
+               : "memory")
+  if constexpr (Store == KdaStateStore::kUcUc) {
+    KDA_MTP_STORE_A32_ASM(".uc.uc");
+  } else if constexpr (Store == KdaStateStore::kStUc) {
+    KDA_MTP_STORE_A32_ASM(".st.uc");
+  } else {
+    KDA_MTP_STORE_A32_ASM(".uc.wb");
+  }
+#undef KDA_MTP_STORE_A32_ASM
+}
+
+template <KdaStateStore Store>
+inline void kda_mtp_store8_a32u(bf16* base_ptr, uint32_t byte_off,
+                                const float (&src)[kMtpLaneElems]) {
+  bf16x8 tmp;
+  #pragma unroll
+  for (int e = 0; e < kMtpLaneElems; ++e) {
+    tmp[e] = bf16(src[e]);
+  }
+  kda_mtp_store_words_a32u<Store, kMtpLaneElems / 2>(
+      reinterpret_cast<uintptr_t>(base_ptr), byte_off,
+      sycl::bit_cast<kda_state_u32v<kMtpLaneElems / 2>>(tmp));
+}
+
+template <KdaStateStore Store>
+inline void kda_mtp_store8_a32u(float* base_ptr, uint32_t byte_off,
+                                const float (&src)[kMtpLaneElems]) {
+  kda_state_u32v<kMtpLaneElems> data;
+  #pragma unroll
+  for (int e = 0; e < kMtpLaneElems; ++e) {
+    data[e] = sycl::bit_cast<uint32_t>(src[e]);
+  }
+  kda_mtp_store_words_a32u<Store, kMtpLaneElems>(
+      reinterpret_cast<uintptr_t>(base_ptr), byte_off, data);
+}
+#else
+template <KdaStateStore Store>
+inline void kda_mtp_store8_a32u(bf16*, uint32_t, const float (&)[kMtpLaneElems]) {}
+template <KdaStateStore Store>
+inline void kda_mtp_store8_a32u(float*, uint32_t, const float (&)[kMtpLaneElems]) {}
+#endif
+
+template <MtpStorePolicy Policy, bool UseA32u, typename StateT>
+inline void kda_mtp_store_step(StateT* base_ptr, uint32_t byte_off,
+                               StateT* lane_ptr,
+                               const float (&src)[kMtpLaneElems],
+                               bool is_last) {
+  auto emit = [&](auto store_tag) {
+    constexpr KdaStateStore kStore = decltype(store_tag)::value;
+    if constexpr (UseA32u) {
+      kda_mtp_store8_a32u<kStore>(base_ptr, byte_off, src);
+    } else {
+      kda_mtp_store8<kStore>(lane_ptr, src);
+    }
+  };
+  if constexpr (Policy == MtpStorePolicy::kUcUc) {
+    emit(std::integral_constant<KdaStateStore, KdaStateStore::kUcUc>{});
+  } else if constexpr (Policy == MtpStorePolicy::kUcWb) {
+    emit(std::integral_constant<KdaStateStore, KdaStateStore::kUcWb>{});
+  } else if constexpr (Policy == MtpStorePolicy::kStUc) {
+    emit(std::integral_constant<KdaStateStore, KdaStateStore::kStUc>{});
+  } else {
+    if (is_last) {
+      emit(std::integral_constant<KdaStateStore, KdaStateStore::kUcWb>{});
+    } else {
+      emit(std::integral_constant<KdaStateStore, KdaStateStore::kStUc>{});
+    }
+  }
+}
+
 template <typename StateT, typename BetaT, int RowsPerSg, int SgPerWg,
-          KdaStateStore Store, bool Transposed>
+          MtpStorePolicy Store, bool Transposed>
 class KdaMtpFastKernel {
  public:
   using Params = KdaMtpParams;
@@ -444,23 +547,34 @@ class KdaMtpFastKernel {
     }
 
     StateT* const state = static_cast<StateT*>(p.state);
-    // Loads and stores address every row through a full per-lane pointer: a
-    // uniform base plus a 32-bit lane offset is slower for the stores.
-    const int64_t row_offset = (head_vec + v0) * kMtpHeadDim + key0;
+    constexpr bool kUseA32u = kRowsPerSg >= 4;
+    const int64_t row_base_offset = (head_vec + v0) * kMtpHeadDim;
+    const int64_t row_offset = row_base_offset + key0;
+    const uint32_t lane_byte_off =
+        static_cast<uint32_t>(key0) * static_cast<uint32_t>(sizeof(StateT));
+    constexpr uint32_t kRowByteStride =
+        static_cast<uint32_t>(kMtpHeadDim * sizeof(StateT));
 
     // The state load is issued first so phase A hides its latency.
     float s[kRowsPerSg][kMtpLaneElems];
     {
-      const StateT* src = state + read_slot * p.state_stride + row_offset;
-      #pragma unroll
-      for (int i = 0; i < kRowsPerSg; ++i) {
-        kda_load_state8(src + i * kMtpHeadDim, s[i]);
+      if constexpr (kUseA32u) {
+        const StateT* src_base = state + read_slot * p.state_stride + row_base_offset;
+        #pragma unroll
+        for (int i = 0; i < kRowsPerSg; ++i) {
+          kda_mtp_load_state_a32u(src_base, lane_byte_off + i * kRowByteStride, s[i]);
+        }
+      } else {
+        const StateT* src = state + read_slot * p.state_stride + row_offset;
+        #pragma unroll
+        for (int i = 0; i < kRowsPerSg; ++i) {
+          kda_load_state8(src + i * kMtpHeadDim, s[i]);
+        }
       }
     }
     float dt[kMtpLaneElems];
     kda_mtp_load8(p.dt_bias + head_vec + key0, dt);
-    // The base-2 decay is used by the 4-rows-per-sub-group layouts only.
-    constexpr bool kFastDecay = kRowsPerSg >= 4;
+    constexpr bool kFastDecay = true;
     const float a_log = p.a_log[h_idx];
     const bool gate_base2 = kda_mtp_gate_base2<kFastDecay>(p, a_log);
     const float a = kda_mtp_gate_coef(gate_base2, a_log);
@@ -527,7 +641,7 @@ class KdaMtpFastKernel {
       constexpr int kSpan = kMtpSgSize / kParts;
       const int64_t dst_slot = kda_mtp_write_slot(p, slot_row, t - bos);
       StateT* const dst = dst_slot >= 0
-          ? state + dst_slot * p.state_stride + row_offset
+          ? state + dst_slot * p.state_stride + row_base_offset
           : nullptr;
       bf16* const out_base = p.out + t * p.out_stride + head_vec + v0;
       if constexpr (decltype(pipelined)::value && !Transposed) {
@@ -557,7 +671,9 @@ class KdaMtpFastKernel {
             s[i][e] = sycl::fma(k[e], delta, s[i][e]);
           }
           if (dst_slot >= 0) {
-            kda_mtp_store8<Store>(dst + i * kMtpHeadDim, s[i]);
+            kda_mtp_store_step<Store, kUseA32u>(
+                dst, lane_byte_off + i * kRowByteStride,
+                dst + key0 + i * kMtpHeadDim, s[i], t + 1 == eos);
           }
         }
         if (lane < kRowsPerSg) {
@@ -623,7 +739,9 @@ class KdaMtpFastKernel {
           s[i][e] = sycl::fma(k[e], delta, s[i][e]);
         }
         if (dst_slot >= 0) {
-          kda_mtp_store8<Store>(dst + i * kMtpHeadDim, s[i]);
+          kda_mtp_store_step<Store, kUseA32u>(
+              dst, lane_byte_off + i * kRowByteStride,
+              dst + key0 + i * kMtpHeadDim, s[i], t + 1 == eos);
         }
       }
       if constexpr (Transposed) {
@@ -769,7 +887,7 @@ class KdaMtpFastKernel {
         const float beta = sm.beta[c];
         const int64_t dst_slot = kda_mtp_write_slot(p, slot_row, t - bos);
         StateT* const dst = dst_slot >= 0
-            ? state + dst_slot * p.state_stride + row_offset
+            ? state + dst_slot * p.state_stride + row_base_offset
             : nullptr;
         float out_value = 0.0f;
         #pragma unroll
@@ -790,7 +908,9 @@ class KdaMtpFastKernel {
             s[i][e] = sycl::fma(k[e], delta, s[i][e]);
           }
           if (dst_slot >= 0) {
-            kda_mtp_store8<Store>(dst + i * kMtpHeadDim, s[i]);
+            kda_mtp_store_step<Store, kUseA32u>(
+                dst, lane_byte_off + i * kRowByteStride,
+                dst + key0 + i * kMtpHeadDim, s[i], t + 1 == eos);
           }
         }
         bf16* const out_base = p.out + t * p.out_stride + head_vec + v0;
@@ -882,7 +1002,7 @@ class KdaMtpFastKernel {
 };
 
 template <typename StateT, typename BetaT, int RowsPerSg, int SgPerWg,
-          KdaStateStore Store, bool Transposed>
+          MtpStorePolicy Store, bool Transposed>
 void launch_kda_mtp_fast_impl(sycl::queue& queue, const KdaMtpParams& p) {
   using Kernel = KdaMtpFastKernel<StateT, BetaT, RowsPerSg, SgPerWg, Store,
                                   Transposed>;
@@ -917,10 +1037,8 @@ void launch_kda_mtp_fast_impl(sycl::queue& queue, const KdaMtpParams& p) {
 // Its store writes packed bf16 pairs as dwords, so out rows must be 4-byte
 // aligned.
 template <typename StateT, typename BetaT, int RowsPerSg, int SgPerWg,
-          KdaStateStore Store>
+          MtpStorePolicy Store>
 void launch_kda_mtp_fast(sycl::queue& queue, const KdaMtpParams& p) {
-  // The kernel only transposes with >= 4 rows per sub-group, so 2x16 builds
-  // the plain variant alone.
   if constexpr (RowsPerSg >= 4) {
     const bool out_dword_aligned =
         reinterpret_cast<uintptr_t>(p.out) % 4 == 0 && p.out_stride % 2 == 0;
@@ -938,60 +1056,71 @@ void launch_kda_mtp_fast(sycl::queue& queue, const KdaMtpParams& p) {
 }
 
 // Fast-kernel layouts (RowsPerSg x SgPerWg).
-enum class KdaMtpLayout { k4x8, k2x16, k4x4 };
+enum class KdaMtpLayout { k4x8, k2x16, k4x4, k4x16 };
 
-// 2x16 for up to 32 (seq, head) pairs. Above that, 4x4 when sequences
-// average at most 4 tokens, except for an fp32 state with up to 64 or more
-// than 512 pairs; 4x8 otherwise.
-// DEEPKLOX_KDA_MTP_LAYOUT=4x8|2x16|4x4 overrides (tuning only).
+// DEEPKLOX_KDA_MTP_LAYOUT=4x8|2x16|4x4|4x16 overrides (tuning only).
 template <typename StateT>
 KdaMtpLayout kda_mtp_select_layout(const KdaMtpParams& p) {
   if (const char* env = std::getenv("DEEPKLOX_KDA_MTP_LAYOUT")) {
     if (std::strcmp(env, "4x8") == 0) return KdaMtpLayout::k4x8;
     if (std::strcmp(env, "2x16") == 0) return KdaMtpLayout::k2x16;
     if (std::strcmp(env, "4x4") == 0) return KdaMtpLayout::k4x4;
+    if (std::strcmp(env, "4x16") == 0) return KdaMtpLayout::k4x16;
     TORCH_CHECK(env[0] == '\0',
-                "kda_mtp: DEEPKLOX_KDA_MTP_LAYOUT must be 4x8, 2x16 or 4x4, "
+                "kda_mtp: DEEPKLOX_KDA_MTP_LAYOUT must be 4x8, 2x16, 4x4 or 4x16, "
                 "got ",
                 env);
   }
   const int64_t pairs = int64_t{p.seqs} * p.heads;
-  if (pairs <= 32) return KdaMtpLayout::k2x16;
-  if (p.total_tokens > int64_t{4} * p.seqs) return KdaMtpLayout::k4x8;
-  if (std::is_same_v<StateT, float> && (pairs <= 64 || pairs > 512)) {
-    return KdaMtpLayout::k4x8;
+  if (p.total_tokens > int64_t{4} * p.seqs) {
+    return pairs <= 32 ? KdaMtpLayout::k2x16 : KdaMtpLayout::k4x8;
   }
+  if constexpr (std::is_same_v<StateT, float>) {
+    if (pairs <= 32) return KdaMtpLayout::k2x16;
+    if (pairs <= 64) return KdaMtpLayout::k4x16;
+    if (pairs <= 128 && p.total_tokens > int64_t{2} * p.seqs) {
+      return KdaMtpLayout::k4x16;
+    }
+    return KdaMtpLayout::k2x16;
+  }
+  if (pairs <= 32) return KdaMtpLayout::k2x16;
   return KdaMtpLayout::k4x4;
 }
 
-// Largest state write (one D x D state per token and head) of one call that
-// an fp32 state stores with .uc.wb; larger writes use .uc.uc.
-constexpr int64_t kMtpWbMaxStateWriteBytes = int64_t{10} << 20;
+// State write threshold for caching all written slots in L2 (.uc.wb) and
+// final-state threshold for caching only the last token's state in L2.
+constexpr int64_t kMtpWbMaxStateWriteBytes = int64_t{16} << 20;
+constexpr int64_t kMtpMixedMaxFinalStateBytes = int64_t{16} << 20;
 
-// State store policy: .st.uc for a bf16 state; for an fp32 state .uc.wb up
-// to kMtpWbMaxStateWriteBytes, .uc.uc above.
-// DEEPKLOX_KDA_MTP_STORE=ucuc|ucwb|stuc overrides the choice for tuning.
 template <typename StateT>
-KdaStateStore kda_mtp_select_state_store(const KdaMtpParams& p) {
+MtpStorePolicy kda_mtp_select_state_store(const KdaMtpParams& p) {
   if (const char* env = std::getenv("DEEPKLOX_KDA_MTP_STORE")) {
-    if (std::strcmp(env, "ucuc") == 0) return KdaStateStore::kUcUc;
-    if (std::strcmp(env, "ucwb") == 0) return KdaStateStore::kUcWb;
-    if (std::strcmp(env, "stuc") == 0) return KdaStateStore::kStUc;
+    if (std::strcmp(env, "ucuc") == 0) return MtpStorePolicy::kUcUc;
+    if (std::strcmp(env, "ucwb") == 0) return MtpStorePolicy::kUcWb;
+    if (std::strcmp(env, "stuc") == 0) return MtpStorePolicy::kStUc;
+    if (std::strcmp(env, "mixed") == 0) return MtpStorePolicy::kMixed;
     TORCH_CHECK(env[0] == '\0',
-                "kda_mtp: DEEPKLOX_KDA_MTP_STORE must be ucuc, ucwb or stuc, got ",
+                "kda_mtp: DEEPKLOX_KDA_MTP_STORE must be ucuc, ucwb, stuc or mixed, got ",
                 env);
   }
   if constexpr (std::is_same_v<StateT, bf16>) {
-    return KdaStateStore::kStUc;
+    return MtpStorePolicy::kStUc;
   }
-  const int64_t state_write_bytes = p.total_tokens * p.heads *
-      kMtpHeadDim * kMtpHeadDim * static_cast<int64_t>(sizeof(StateT));
-  return state_write_bytes <= kMtpWbMaxStateWriteBytes
-      ? KdaStateStore::kUcWb
-      : KdaStateStore::kUcUc;
+  const int64_t state_slot_bytes =
+      int64_t{kMtpHeadDim} * kMtpHeadDim * static_cast<int64_t>(sizeof(StateT));
+  const int64_t state_write_bytes = p.total_tokens * p.heads * state_slot_bytes;
+  if (state_write_bytes <= kMtpWbMaxStateWriteBytes) {
+    return MtpStorePolicy::kUcWb;
+  }
+  const int64_t final_state_bytes =
+      int64_t{p.seqs} * p.heads * state_slot_bytes;
+  if (final_state_bytes <= kMtpMixedMaxFinalStateBytes) {
+    return MtpStorePolicy::kMixed;
+  }
+  return MtpStorePolicy::kStUc;
 }
 
-template <typename StateT, typename BetaT, KdaStateStore Store>
+template <typename StateT, typename BetaT, MtpStorePolicy Store>
 void launch_kda_mtp_fast_layout(sycl::queue& queue, const KdaMtpParams& p) {
   switch (kda_mtp_select_layout<StateT>(p)) {
     case KdaMtpLayout::k4x8:
@@ -1002,6 +1131,9 @@ void launch_kda_mtp_fast_layout(sycl::queue& queue, const KdaMtpParams& p) {
       break;
     case KdaMtpLayout::k4x4:
       launch_kda_mtp_fast<StateT, BetaT, 4, 4, Store>(queue, p);
+      break;
+    case KdaMtpLayout::k4x16:
+      launch_kda_mtp_fast<StateT, BetaT, 4, 16, Store>(queue, p);
       break;
   }
 }
@@ -1275,14 +1407,17 @@ at::Tensor kda_mtp(
     using BetaT = decltype(beta_tag);
     if (fast) {
       switch (kda_mtp_select_state_store<StateT>(p)) {
-        case KdaStateStore::kUcUc:
-          launch_kda_mtp_fast_layout<StateT, BetaT, KdaStateStore::kUcUc>(queue, p);
+        case MtpStorePolicy::kUcUc:
+          launch_kda_mtp_fast_layout<StateT, BetaT, MtpStorePolicy::kUcUc>(queue, p);
           break;
-        case KdaStateStore::kUcWb:
-          launch_kda_mtp_fast_layout<StateT, BetaT, KdaStateStore::kUcWb>(queue, p);
+        case MtpStorePolicy::kUcWb:
+          launch_kda_mtp_fast_layout<StateT, BetaT, MtpStorePolicy::kUcWb>(queue, p);
           break;
-        case KdaStateStore::kStUc:
-          launch_kda_mtp_fast_layout<StateT, BetaT, KdaStateStore::kStUc>(queue, p);
+        case MtpStorePolicy::kStUc:
+          launch_kda_mtp_fast_layout<StateT, BetaT, MtpStorePolicy::kStUc>(queue, p);
+          break;
+        case MtpStorePolicy::kMixed:
+          launch_kda_mtp_fast_layout<StateT, BetaT, MtpStorePolicy::kMixed>(queue, p);
           break;
       }
       return;

@@ -62,7 +62,46 @@ struct FMHAVarlenLayoutField<true> {
   // NHD layout of Q/O and of K/V, inferred from the strides; HND otherwise.
   bool qo_nhd = false;
   bool kv_nhd = false;
+  // FmhaFwdArguments::pd_mixed, see fmha_skips_request.
+  bool pd_mixed = false;
+  // When positive, the grid runs this many Q tiles per head over the prefill requests of a
+  // pd_mixed batch instead of every request's max-length Q tiles (fmha_unpack_q_tile).
+  int packed_q_tiles = 0;
 };
+
+// A mixed prefill/decode batch runs a decode launch, which computes only the requests with one
+// query token, and a prefill launch, which computes only the longer ones.
+template <bool Decode>
+CUTLASS_HOST_DEVICE
+bool fmha_skips_request(bool pd_mixed, int q_len) {
+  return pd_mixed && (Decode ? q_len != 1 : q_len <= 1);
+}
+
+// Maps packed Q tile `tile` to (request `batch`, Q tile of that request), counting only the requests
+// the launch computes. Returns false past their last tile. Must be reached by the whole subgroup.
+template <class ProblemShape>
+CUTLASS_DEVICE
+bool fmha_unpack_q_tile(ProblemShape const& shape, int blk_rows, int& tile, int& batch) {
+  auto sg = sycl::ext::oneapi::this_work_item::get_sub_group();
+  int const lane = int(sg.get_local_linear_id());
+  int first_tile = 0;
+  for (int b0 = 0; b0 < shape.batch; b0 += intel::sg_size) {
+    int tiles = 0;
+    if (b0 + lane < shape.batch) {
+      int const q_len = shape.seq_len_qo.length(b0 + lane);
+      tiles = fmha_skips_request<false>(shape.pd_mixed, q_len) ? 0 : cute::ceil_div(q_len, blk_rows);
+    }
+    int const end = first_tile + sycl::inclusive_scan_over_group(sg, tiles, sycl::plus<>());
+    int const hit = sycl::reduce_over_group(sg, end > tile ? lane : int(intel::sg_size), sycl::minimum<>());
+    if (hit < intel::sg_size) {
+      batch = b0 + hit;
+      tile -= sycl::select_from_group(sg, end - tiles, hit);
+      return true;
+    }
+    first_tile = sycl::group_broadcast(sg, end, intel::sg_size - 1);
+  }
+  return false;
+}
 
 template <bool IsVarLen_ = false>
 struct FMHAProblemShape : FMHAVarlenLayoutField<IsVarLen_> {
@@ -198,7 +237,7 @@ template <bool PackedStrides = false, class KernelParams>
 CUTLASS_DEVICE auto
 make_blockscale_tensors(KernelParams const& p, int rows_q, int heads_q,
                         int kv_rows, int batch_dim,
-                        int offset_q = 0, int offset_k = 0, int offset_v = 0)
+                        int64_t offset_q = 0, int64_t offset_k = 0, int64_t offset_v = 0)
 {
   using ElementScale = cute::remove_const_t<cute::remove_pointer_t<decltype(p.scaleQ)>>;
   using StrideScaleQ = cute::remove_cvref_t<decltype(p.dScaleQ)>;
@@ -359,8 +398,10 @@ auto fmha_align_head_base(Tensor2D const& head_2d, int head_size,
   auto shape_2d = head_2d.shape();
   get<HeadDimMode>(shape_2d) = head_col + head_size;
   get<kRowMode>(shape_2d) = head_row + get<kRowMode>(shape_2d);
-  return make_tensor(head_2d.data() + (-head_col - head_row * row_stride),
-                     make_layout(shape_2d, head_2d.stride()));
+  // Step back in bytes: a sub-byte (FP4) iterator wraps a negative offset.
+  auto const base_bytes = recast_ptr<uint8_t>(head_2d.data())
+      + (-(int64_t(head_col) * kElementBits / 8 + head_row * pitch_bytes));
+  return make_tensor(recast_ptr<Element>(base_bytes), make_layout(shape_2d, head_2d.stride()));
 }
 
 // Aligned head window (FMHAFwdMainloop::AlignedHeadWindow). When the heads of a K or V tensor are
@@ -500,6 +541,12 @@ public:
   using TileSchedulerParams = typename TileScheduler::Params;
 
   static constexpr bool kPacksGqa = TileScheduler::kGqaFusion;
+  static constexpr int kThreadsPerXeCore = 32;
+  // Exclude multi-D-tile BlockScale tiles to avoid GRF pressure in the persistent outer loop.
+  static constexpr bool kPersistentBhActive =
+      TileScheduler::kPersistentBh && !is_var_len
+      && (SGPerWG::value * 2 > kThreadsPerXeCore)
+      && !(BlockScale && CollectiveMainloop::DTiles > 1);
 
   static_assert(!(BlockScale && kPacksGqa && is_var_len),
                 "BlockScale with GQA-fused Q rows does not support variable-length sequences");
@@ -545,7 +592,7 @@ public:
 
   // Params::causal_tail_first moves the partial last Q tile to tile 0 (short K range) and shifts the others down.
   static constexpr bool kCausalTailFirst = CollectiveMainloop::CausalMask && kTailFirstFormat
-      && !is_var_len && !TileScheduler::kGqaFusion && !TileScheduler::kHeadPacked
+      && !TileScheduler::kGqaFusion && !TileScheduler::kHeadPacked
       && kIndependentSubgroups && !CollectiveMainloop::BlhdGqa && !CollectiveMainloop::PagedKV;
 
   // Device side arguments
@@ -620,10 +667,19 @@ public:
       // skip the epilogue); never let it reach the epilogue.
       epilogue_args.lse_ptr = nullptr;
     }
+    auto scheduler_params = [&]() {
+      if constexpr (kPersistentBhActive) {
+        return TileScheduler::to_underlying_arguments(
+            scheduler_shape(args.kernel.shape), args.hw_info, TileShapeO{}, args.hw_info.sm_count);
+      } else {
+        return TileScheduler::to_underlying_arguments(
+            scheduler_shape(args.kernel.shape), args.hw_info, TileShapeO{});
+      }
+    }();
     ParamsBase params{args.kernel,
                       CollectiveMainloop::to_underlying_arguments(args.mainloop, workspace),
                       CollectiveEpilogue::to_underlying_arguments(epilogue_args, workspace),
-                      TileScheduler::to_underlying_arguments(args.kernel.shape, args.hw_info, TileShapeO{})};
+                      scheduler_params};
     params.causal_tail_first = use_causal_tail_first(args.kernel.shape, args.hw_info, params.scheduler);
     if constexpr (InactiveEarlyExit) {
       return ParamsEarlyExit{params, single_wave(params.scheduler, args.hw_info)};
@@ -632,13 +688,23 @@ public:
     }
   }
 
+  // Shape the grid is sized by: packed varlen Q tiles run as one batch of packed_q_tiles tiles.
+  static ProblemShape scheduler_shape(ProblemShape shape) {
+    if constexpr (is_var_len && !TileScheduler::kGqaFusion) {
+      if (shape.packed_q_tiles > 0) {
+        shape.batch = 1;
+        shape.seq_len_qo.max_length = shape.packed_q_tiles * int(get<0>(TileShapeO{}));
+      }
+    }
+    return shape;
+  }
+
   static int64_t grid_work_groups(TileSchedulerParams const& scheduler) {
     dim3 const grid = TileScheduler::template get_grid_shape<SGPerWG::value>(scheduler);
     return int64_t(grid.x) * grid.y * grid.z;
   }
 
   static int64_t resident_work_groups(cutlass::KernelHardwareInfo const& hw_info) {
-    constexpr int kThreadsPerXeCore = 32;
     return int64_t(hw_info.sm_count) * (kThreadsPerXeCore / SGPerWG::value);
   }
 
@@ -651,14 +717,22 @@ public:
       constexpr int kMinWaves = 2;
       constexpr int blk_rows = get<0>(TileShapeQK{});
       constexpr int q_sg_tile = get<0>(shape_div(TileShapeQK{}, cute::shape(SubgroupLayoutQK{})));
-      if (hw_info.sm_count <= 0 || shape.seq_len_kv_cache != 0 || shape.seq_len_kv != shape.seq_len_qo
+      int const q_len = int(shape.seq_len_qo);
+      int const kv_len = int(shape.seq_len_kv);
+      int const cache_len = int(shape.seq_len_kv_cache);
+      if (hw_info.sm_count <= 0 || cache_len != 0
           || shape.head_size_qk != get<1>(TileShapeO{}) || shape.head_size_vo != get<1>(TileShapeO{})
-          || shape.seq_len_qo <= blk_rows || shape.seq_len_qo % blk_rows == 0) {
+          || q_len <= blk_rows) {
         return false;
       }
-      // Block-scaled causal prefill does not verify when the tail is not a multiple of the subgroup rows.
-      if (BlockScale && (shape.seq_len_qo % blk_rows) % q_sg_tile != 0) {
-        return false;
+      if (!is_var_len || shape.batch == 1) {
+        if (kv_len != q_len || q_len % blk_rows == 0) {
+          return false;
+        }
+        // Block-scaled causal prefill does not verify when the tail is not a multiple of the subgroup rows.
+        if (BlockScale && (q_len % blk_rows) % q_sg_tile != 0) {
+          return false;
+        }
       }
       return grid_work_groups(scheduler) >= kMinWaves * resident_work_groups(hw_info);
     }
@@ -683,7 +757,7 @@ public:
   }
 
   static bool inactive_early_exit_applies(ProblemShape const& shape, cutlass::KernelHardwareInfo const& hw_info) {
-    if constexpr (!kIndependentSubgroups || !CollectiveMainloop::CausalMask || is_var_len
+    if constexpr (!kIndependentSubgroups || !CollectiveMainloop::CausalMask
                   || TileScheduler::kHeadPacked) {
       return false;
     } else {
@@ -692,12 +766,13 @@ public:
       if (use_causal_tail_first(shape, hw_info, scheduler)) {
         return false;
       }
-      int const tail_q_rows = shape.seq_len_qo % get<0>(TileShapeQK{});
-      int64_t const kv_rows = int64_t(shape.seq_len_kv) + shape.seq_len_kv_cache;
+      int const q_len = int(shape.seq_len_qo);
+      int const tail_q_rows = q_len % get<0>(TileShapeQK{});
+      int64_t const kv_rows = int64_t(int(shape.seq_len_kv)) + int(shape.seq_len_kv_cache);
       int64_t const k_blocks_prefetch = cute::ceil_div(kv_rows, int(get<1>(TileShapeQK{})));
       return tail_q_rows != 0
           && exits_inactive_early(tail_q_rows, single_wave(scheduler, hw_info),
-                                  shape.seq_len_qo, k_blocks_prefetch);
+                                  q_len, k_blocks_prefetch);
     }
   }
 
@@ -780,7 +855,6 @@ public:
   CUTLASS_DEVICE
   void run_head_packed(Params const &params, char *smem_buf)
   {
-    static_assert(!is_var_len, "Head-packed tiles do not support variable-length sequences");
     static_assert(!BlockScale, "Head-packed tiles do not support block-scaled inputs");
     static_assert(is_empty_v<MainloopSharedStorage> && is_empty_v<EpilogueSharedStorage>,
                   "Head-packed tiles need subgroups that share no SLM: they work on different heads");
@@ -793,12 +867,6 @@ public:
     float const scale_k = fmha_load_descale(p.descale_k);
     float const scale_v = fmha_load_descale(p.descale_v);
     float const scale_q = fmha_load_descale(p.descale_q);
-    int const seq_len_qo = s.seq_len_qo;
-    int const seq_len_kv = s.seq_len_kv;
-    int const seq_len_kv_cache = s.seq_len_kv_cache;
-    __builtin_assume(seq_len_qo >= 0);
-    __builtin_assume(seq_len_kv >= 0);
-    __builtin_assume(seq_len_kv_cache >= 0);
 
     int thr_id = int(ThreadIdxX());
     constexpr int q_sg_tile = get<0>(shape_div(TileShapeQK{}, shape(SubgroupLayoutQK{})));
@@ -813,9 +881,16 @@ public:
     for (; tile_scheduler.is_valid(); ++tile_scheduler) {
       auto [blk_q, blk_v, head_tile, idx_b] = tile_scheduler.get_block_coord(); // (Q,V,head tile,b)
 
+      auto sequence_length_shape = get_sequence_length_shape(s, idx_b);
+      auto [seq_len_qo, seq_len_kv, seq_len_kv_cache] = sequence_length_shape;
+      MHA_ASSUME(seq_len_qo >= 0);
+      MHA_ASSUME(seq_len_kv >= 0);
+      MHA_ASSUME(seq_len_kv_cache >= 0);
+
       int const rows_per_head = tile_scheduler.rows_per_head();
       int const head_in_tile = q_offset_sg / rows_per_head;
       int const q_tile_start = blk_q * rows_per_head;
+      if (q_tile_start >= seq_len_qo || (seq_len_kv + seq_len_kv_cache) == 0) continue;
       int const q_row_start = q_tile_start + q_offset_sg - head_in_tile * rows_per_head;
       int const first_head_q = head_tile * tile_scheduler.heads_per_tile();
       int const head_q = first_head_q + head_in_tile;
@@ -853,8 +928,46 @@ public:
       int k_blocks_prefetch = cute::ceil_div(seq_len_new_wg + seq_len_kv_cache, get<1>(TileShapeQK{}));
       int kv_rows = paged_kv_rows(seq_len_kv_cache + seq_len_kv, params.mainloop.page_size);
       int kv_surface_rows = paged_kv_surface_rows(params.mainloop, kv_rows);
+      int64_t offset_q = 0, offset_o = 0;
       int64_t offset_k = 0, offset_v = 0;
-      if constexpr (!CollectiveMainloop::PagedKV) {
+      int batch_dim = s.batch;
+      int l_coord = idx_b;
+      if constexpr (is_var_len) {
+        batch_dim = 1;
+        l_coord = 0;
+        auto qo_cumulative = s.seq_len_qo.cumulative_length;
+        if (s.qo_nhd) {
+          offset_q = int64_t(qo_cumulative[idx_b]) * int64_t(get<0>(p.dQ));
+          offset_o = int64_t(qo_cumulative[idx_b]) * int64_t(get<0>(p.dO));
+        } else {
+          offset_q = int64_t(s.num_heads_q) * s.head_size_qk * qo_cumulative[idx_b];
+          offset_o = int64_t(s.num_heads_q) * s.head_size_vo * qo_cumulative[idx_b];
+        }
+        if (s.kv_nhd) {
+          int64_t kv_begin = 0;
+          if constexpr (!CollectiveMainloop::PagedKV) {
+            // deepklox: dense varlen prefill K/V are packed by cu_seqlens_k (flash_attn_varlen_func).
+            kv_begin = s.seq_len_kv.offset(idx_b) + s.seq_len_kv_cache.offset(idx_b);
+            kv_surface_rows = seq_len_kv_cache + seq_len_kv;
+          } else if (params.mainloop.page_pool_rows == 0) {
+            kv_begin = int64_t(fmha_sequence_page_offset<false, false>(s, idx_b, params.mainloop.page_size))
+                     * params.mainloop.page_size;
+          }
+          offset_k = kv_begin * int64_t(get<0>(p.dK));
+          offset_v = kv_begin * int64_t(get<1>(p.dV));
+        } else {
+          int64_t rows_before_batch = 0;
+          if (!(CollectiveMainloop::PagedKV && params.mainloop.page_pool_rows > 0)) {
+            rows_before_batch = int64_t(fmha_sequence_page_offset<false, false>(s, idx_b, params.mainloop.page_size))
+                              * params.mainloop.page_size;
+          }
+          offset_k = int64_t(s.num_heads_kv) * s.head_size_qk * rows_before_batch;
+          offset_v = int64_t(s.num_heads_kv) * s.head_size_vo * rows_before_batch;
+          if constexpr (!CollectiveMainloop::PagedKV) {
+            kv_surface_rows = seq_len_kv_cache + seq_len_kv;
+          }
+        }
+      } else if constexpr (!CollectiveMainloop::PagedKV) {
         // Dense K/V of one sequence: clip block loads at its end, not at the whole batch's rows.
         kv_surface_rows = seq_len_kv_cache + seq_len_kv;
         int64_t const page_row = single_page_kv_row(
@@ -863,15 +976,33 @@ public:
         offset_v = page_row * int64_t(get<1>(p.dV));
       }
 
-      auto shape_Q = make_shape(seq_len_qo, s.head_size_qk, s.num_heads_q, s.batch);
-      auto shape_K = make_shape(kv_surface_rows, s.head_size_qk, s.num_heads_kv, s.batch);
-      auto shape_V = make_shape(s.head_size_vo, kv_surface_rows, s.num_heads_kv, s.batch);
-      auto shape_O = make_shape(seq_len_qo, s.head_size_vo, s.num_heads_q, s.batch);
+      auto shape_Q = make_shape(seq_len_qo, s.head_size_qk, s.num_heads_q, batch_dim);
+      auto shape_K = make_shape(kv_surface_rows, s.head_size_qk, s.num_heads_kv, batch_dim);
+      auto shape_V = make_shape(s.head_size_vo, kv_surface_rows, s.num_heads_kv, batch_dim);
+      auto shape_O = make_shape(seq_len_qo, s.head_size_vo, s.num_heads_q, batch_dim);
 
-      Tensor Q = make_tensor(make_gmem_ptr(fmha_subbyte_aware_ptr<ElementQ>(p.Q, 0)), make_layout(shape_Q, p.dQ));
-      Tensor K = make_tensor(make_gmem_ptr(fmha_subbyte_aware_ptr<ElementK>(p.K, offset_k)), make_layout(shape_K, p.dK));
-      Tensor V = make_tensor(make_gmem_ptr(fmha_subbyte_aware_ptr<ElementV>(p.V, offset_v)), make_layout(shape_V, p.dV));
-      Tensor O = make_tensor(make_gmem_ptr(p.O), make_layout(shape_O, p.dO));
+      StrideQ stride_q = p.dQ;
+      StrideK stride_k = p.dK;
+      StrideV stride_v = p.dV;
+      StrideO stride_o = p.dO;
+      if constexpr (is_var_len) {
+        if (!s.qo_nhd) {
+          stride_q = stride(make_ordered_layout(shape_Q, Step<_1, _0, _2, _3>{}));
+          stride_o = stride(make_ordered_layout(shape_O, Step<_1, _0, _2, _3>{}));
+        }
+        // deepklox: dense prefill HND K/V keep the caller's head stride (unpadded rows).
+        if (!s.kv_nhd && CollectiveMainloop::PagedKV) {
+          stride_k = stride(make_ordered_layout(
+              make_shape(kv_surface_rows, s.head_size_qk, s.num_heads_kv, batch_dim), Step<_1, _0, _2, _3>{}));
+          stride_v = stride(make_ordered_layout(
+              make_shape(s.head_size_vo, kv_surface_rows, s.num_heads_kv, batch_dim), Step<_0, _1, _2, _3>{}));
+        }
+      }
+
+      Tensor Q = make_tensor(make_gmem_ptr(fmha_subbyte_aware_ptr<ElementQ>(p.Q, offset_q)), make_layout(shape_Q, stride_q));
+      Tensor K = make_tensor(make_gmem_ptr(fmha_subbyte_aware_ptr<ElementK>(p.K, offset_k)), make_layout(shape_K, stride_k));
+      Tensor V = make_tensor(make_gmem_ptr(fmha_subbyte_aware_ptr<ElementV>(p.V, offset_v)), make_layout(shape_V, stride_v));
+      Tensor O = make_tensor(make_gmem_ptr(p.O + offset_o), make_layout(shape_O, stride_o));
 
       FragA tArA;
       FragARow tA_max;
@@ -885,25 +1016,25 @@ public:
       mainloop.template operator()<false, TileScheduler::kDisablePrefetchV,
           /*MaskInvalidV=*/false, /*SubgroupBarrier=*/CollectiveMainloop::CausalMask,
           /*InactiveEarlyExit=*/false, /*ShiftQRows=*/true>(
-               slice_2d_wide(Q, head_q, idx_b),
-               slice_2d_wide(K, head_kv, idx_b),
-               slice_2d_wide(V, head_kv, idx_b),
+               slice_2d_wide(Q, head_q, l_coord),
+               slice_2d_wide(K, head_kv, l_coord),
+               slice_2d_wide(V, head_kv, l_coord),
                tArA, tA_max, tA_sum,
                blk_qv, 0, k_blocks, k_blocks, k_blocks_prefetch,
                thr_id, seq_len, seq_len_kv_cache, idx_b,
                full_tile_offset, discard_seq_coord,
                q_row_shift, 1, 0,
                scale_k, scale_v, scale_q,
-               scales.Q(_,_,head_q,idx_b),
-               scales.K(_,_,head_kv,idx_b),
-               scales.V(_,_,head_kv,idx_b),
+               scales.Q(_,_,head_q,l_coord),
+               scales.K(_,_,head_kv,l_coord),
+               scales.V(_,_,head_kv,l_coord),
                compute_sg_active);
 
       if constexpr (kIndependentSubgroups) {
         if (!compute_sg_active) continue;
       }
 
-      epilogue.template operator()<true>(slice_2d_wide(O, head_q, idx_b),
+      epilogue.template operator()<true>(slice_2d_wide(O, head_q, l_coord),
                                          tArA, tA_max, tA_sum,
                                          blk_qv, thr_id, head_q, idx_b, scale_v,
                                          /*head_window=*/{}, q_row_shift);
@@ -932,15 +1063,23 @@ public:
 
     CUTLASS_PRAGMA_NO_UNROLL
     for (; tile_scheduler.is_valid(); ++tile_scheduler) {
-      auto [blk_q, blk_v, head_q, idx_b] = tile_scheduler.get_block_coord(); // (Q,V,h,b)
+      auto [grid_blk_q, blk_v, head_q, grid_idx_b] = tile_scheduler.get_block_coord(); // (Q,V,h,b)
+      int blk_q = grid_blk_q;
+      int idx_b = grid_idx_b;
+      if constexpr (is_var_len && !TileScheduler::kGqaFusion) {
+        if (s.packed_q_tiles > 0 && !fmha_unpack_q_tile(s, blk_rows, blk_q, idx_b)) continue;
+      }
       auto blk_qv = make_coord(kCausalTailFirst ? 0 : int(blk_q), int(blk_v));
       int head = tile_scheduler.divide_head_group(head_q);
 
       auto sequence_length_shape = get_sequence_length_shape(s, idx_b);
       auto [seq_len_qo, seq_len_kv, seq_len_kv_cache] = sequence_length_shape;
-      __builtin_assume(seq_len_qo >= 0);
-      __builtin_assume(seq_len_kv >= 0);
-      __builtin_assume(seq_len_kv_cache >= 0);
+      if constexpr (is_var_len) {
+        if (fmha_skips_request<DecodeVarLen>(s.pd_mixed, seq_len_qo)) continue;
+      }
+      MHA_ASSUME(seq_len_qo >= 0);
+      MHA_ASSUME(seq_len_kv >= 0);
+      MHA_ASSUME(seq_len_kv_cache >= 0);
       int q_rows = seq_len_qo;
       if constexpr (TileScheduler::kGqaFusion) {
         q_rows *= head_group_q;
@@ -951,7 +1090,14 @@ public:
       int q_tile_start = blk_q * blk_rows;
       int q_tile_rows = blk_rows;
       if constexpr (kCausalTailFirst) {
-        if (params.causal_tail_first) {
+        bool tail_first = params.causal_tail_first;
+        if constexpr (is_var_len) {
+          int const rem = q_rows % blk_rows;
+          tail_first = tail_first && seq_len_kv_cache == 0 && seq_len_kv == seq_len_qo
+              && q_rows > blk_rows && rem != 0
+              && (!BlockScale || rem % q_sg_tile == 0);
+        }
+        if (tail_first) {
           int const lead_rows = cute::ceil_div(q_rows % blk_rows, q_sg_tile) * q_sg_tile;
           q_tile_start = blk_q == 0 ? 0 : lead_rows + (blk_q - 1) * blk_rows;
           if (blk_q == 0) {
@@ -1004,23 +1150,31 @@ public:
       int k_blocks_prefetch = cute::ceil_div(seq_len_new_wg + seq_len_kv_cache, get<1>(TileShapeQK{}));
       int kv_rows = paged_kv_rows(seq_len_kv_cache + seq_len_kv, params.mainloop.page_size);
 
-      int offset_q = 0, offset_o = 0;
+      int64_t offset_q = 0, offset_o = 0;
       int64_t offset_k = 0, offset_v = 0;
       int batch_dim = s.batch;
       int l_coord = idx_b;
       int kv_surface_rows = paged_kv_surface_rows(params.mainloop, kv_rows);
       if constexpr (is_var_len) {
+        constexpr bool kPowerOfTwoPageDivision = DecodeVarLen && CollectiveMainloop::PagedKV;
         batch_dim = 1;
         l_coord = 0;
         auto qo_cumulative = s.seq_len_qo.cumulative_length;
         if (s.qo_nhd) {
-          offset_q = qo_cumulative[idx_b] * int(get<0>(p.dQ));
-          offset_o = qo_cumulative[idx_b] * int(get<0>(p.dO));
+          offset_q = int64_t(qo_cumulative[idx_b]) * int64_t(get<0>(p.dQ));
+          offset_o = int64_t(qo_cumulative[idx_b]) * int64_t(get<0>(p.dO));
         } else {
-          offset_q = s.num_heads_q * s.head_size_qk * qo_cumulative[idx_b];
-          offset_o = s.num_heads_q * s.head_size_vo * qo_cumulative[idx_b];
+          offset_q = int64_t(s.num_heads_q) * s.head_size_qk * qo_cumulative[idx_b];
+          offset_o = int64_t(s.num_heads_q) * s.head_size_vo * qo_cumulative[idx_b];
         }
-        if (s.kv_nhd) {
+        if (DecodeVarLen && !CollectiveMainloop::PagedKV
+            && params.mainloop.ptr_page_table != nullptr && params.mainloop.page_pool_rows > 0) {
+          // Single-page varlen KV from a caller page pool: each sequence fits in one physical page.
+          int64_t const page_row = single_page_kv_row(
+              params.mainloop, idx_b, seq_len_kv_cache + seq_len_kv, kv_surface_rows);
+          offset_k = page_row * int64_t(get<0>(p.dK));
+          offset_v = page_row * int64_t(get<1>(p.dV));
+        } else if (s.kv_nhd) {
           // Pool-wide page ids address paged K/V from row 0.
           int64_t kv_begin = 0;
           if constexpr (!CollectiveMainloop::PagedKV) {
@@ -1028,7 +1182,7 @@ public:
               // K/V are padded to whole pages like the HND surfaces: sequence b starts after the
               // pages of sequences 0..b-1, not after their packed lengths. A shift replaces the
               // division per previous sequence, which dominates the loop for large batches.
-              kv_begin = int64_t(fmha_sequence_page_offset<false, true>(s, idx_b, params.mainloop.page_size))
+              kv_begin = int64_t(fmha_sequence_page_offset<DecodeVarLen, true>(s, idx_b, params.mainloop.page_size))
                        * params.mainloop.page_size;
             } else {
               // deepklox: dense varlen prefill K/V are packed by cu_seqlens_k (flash_attn_varlen_func).
@@ -1038,7 +1192,8 @@ public:
             kv_surface_rows = seq_len_kv_cache + seq_len_kv;
           } else if (params.mainloop.page_pool_rows == 0) {
             // Sequence-local page ids: the pages of sequence b follow those of sequences 0..b-1.
-            kv_begin = int64_t(fmha_sequence_page_offset(s, idx_b, params.mainloop.page_size))
+            kv_begin = int64_t(fmha_sequence_page_offset<DecodeVarLen, kPowerOfTwoPageDivision>(
+                                   s, idx_b, params.mainloop.page_size))
                      * params.mainloop.page_size;
           }
           offset_k = kv_begin * int64_t(get<0>(p.dK));
@@ -1048,11 +1203,17 @@ public:
           // page pool from row 0.
           int64_t rows_before_batch = 0;
           if (!(CollectiveMainloop::PagedKV && params.mainloop.page_pool_rows > 0)) {
-            rows_before_batch = int64_t(fmha_sequence_page_offset(s, idx_b, params.mainloop.page_size))
+            rows_before_batch = int64_t(fmha_sequence_page_offset<DecodeVarLen, kPowerOfTwoPageDivision>(
+                                            s, idx_b, params.mainloop.page_size))
                               * params.mainloop.page_size;
           }
           offset_k = s.num_heads_kv * s.head_size_qk * rows_before_batch;
           offset_v = s.num_heads_kv * s.head_size_vo * rows_before_batch;
+          if constexpr (!CollectiveMainloop::PagedKV) {
+            // Clip block loads at the sequence end so unmasked non-paged V loads do not
+            // read padding rows past seq_len.
+            kv_surface_rows = seq_len_kv_cache + seq_len_kv;
+          }
         }
       } else if constexpr (!CollectiveMainloop::PagedKV) {
         // Dense K/V of one sequence: clip block loads at its end, not at the whole batch's rows.
@@ -1083,9 +1244,17 @@ public:
           stride_q = stride(make_ordered_layout(shape_Q, Step<_1, _0, _2, _3>{}));
           stride_o = stride(make_ordered_layout(shape_O, Step<_1, _0, _2, _3>{}));
         }
-        if (!s.kv_nhd) {
-          stride_k = stride(make_ordered_layout(shape_K, Step<_1, _0, _2, _3>{}));
-          stride_v = stride(make_ordered_layout(shape_V, Step<_0, _1, _2, _3>{}));
+        // deepklox: dense prefill HND K/V keep the caller's head stride (unpadded rows).
+        if (!s.kv_nhd && (DecodeVarLen || CollectiveMainloop::PagedKV)
+            && !(DecodeVarLen && !CollectiveMainloop::PagedKV
+                 && params.mainloop.ptr_page_table != nullptr
+                 && params.mainloop.page_pool_rows > 0)) {
+          int const kv_stride_rows = (DecodeVarLen && !CollectiveMainloop::PagedKV)
+                                   ? kv_rows : kv_surface_rows;
+          stride_k = stride(make_ordered_layout(
+              make_shape(kv_stride_rows, s.head_size_qk, s.num_heads_kv, batch_dim), Step<_1, _0, _2, _3>{}));
+          stride_v = stride(make_ordered_layout(
+              make_shape(s.head_size_vo, kv_stride_rows, s.num_heads_kv, batch_dim), Step<_0, _1, _2, _3>{}));
         }
       }
 
@@ -1108,21 +1277,27 @@ public:
 
       [[maybe_unused]] ScaleTensors scales = ScaleTensors::make_null();
       if constexpr (BlockScale) {
-        int offset_scaleQ = 0, offset_scaleK = 0, offset_scaleV = 0;
+        int64_t offset_scaleQ = 0, offset_scaleK = 0, offset_scaleV = 0;
         if constexpr (is_var_len) {
           int scale_d = cute::ceil_div(s.head_size_qk, p.group_size);
-          offset_scaleQ = s.num_heads_q  * scale_d * s.seq_len_qo.cumulative_length[idx_b];
-          int rows_before_batch = fmha_sequence_page_offset(s, idx_b, params.mainloop.page_size)
-                                * params.mainloop.page_size;
-          offset_scaleK = s.num_heads_kv * scale_d * rows_before_batch;
-          offset_scaleV = s.num_heads_kv * s.head_size_vo * cute::ceil_div(rows_before_batch, p.group_size);
+          offset_scaleQ = int64_t(s.num_heads_q) * scale_d * s.seq_len_qo.cumulative_length[idx_b];
+          int64_t rows_before_batch = 0;
+          if (!(CollectiveMainloop::PagedKV && params.mainloop.page_pool_rows > 0)) {
+            rows_before_batch = int64_t(fmha_sequence_page_offset(s, idx_b, params.mainloop.page_size))
+                              * params.mainloop.page_size;
+          }
+          offset_scaleK = int64_t(s.num_heads_kv) * scale_d * rows_before_batch;
+          offset_scaleV = int64_t(s.num_heads_kv) * s.head_size_vo * cute::ceil_div(rows_before_batch, int64_t(p.group_size));
         }
+        int const kv_scale_rows = is_var_len
+            ? fmha_scale_kv_rows((CollectiveMainloop::PagedKV && params.mainloop.page_pool_rows > 0)
+                                 ? params.mainloop.page_pool_rows : kv_rows)
+            : blockscale_kv_rows(p, params.mainloop, kv_rows);
         scales = make_blockscale_tensors<is_var_len>(
             p,
             fmha_scaleq_rows(kGqaFusion, int(seq_len_qo), head_group_q),
             kGqaFusion ? s.num_heads_kv : s.num_heads_q,
-            is_var_len ? fmha_scale_kv_rows(kv_rows)
-                       : blockscale_kv_rows(p, params.mainloop, kv_rows),
+            kv_scale_rows,
             batch_dim,
             offset_scaleQ, offset_scaleK, offset_scaleV);
       }
@@ -1142,6 +1317,10 @@ public:
         int gqa_row_pos_mod         = 0;
         [[maybe_unused]] const FmhaBlhdGqaRows q_rows = fmha_blhd_gqa_rows(
             g, q_len, int(stride<0>(Q.layout())), int(stride<2>(Q.layout())));
+        if constexpr (CollectiveMainloop::BlhdGqa && BlockScale && !CollectiveMainloop::F8kvF16mma) {
+          gqa_row_pos_div = q_rows.pos_div;
+          gqa_row_pos_mod = q_rows.pos_mod;
+        }
         if constexpr (CollectiveMainloop::CausalMask) {
           if constexpr (CollectiveMainloop::BlhdGqa) {
             gqa_row_pos_div = q_rows.pos_div;
@@ -1150,6 +1329,7 @@ public:
             gqa_row_pos_mod = q_len;
           }
           fusion_seq_len          = seq_len_kv_cache + seq_len_kv;
+          // No rows are discarded: causal Q longer than KV is masked wrongly, so dispatch must avoid it.
           fusion_full_tile_offset = seq_len_kv - cute::min(q_len, seq_len_kv);
           fusion_discard          = 0;
           fusion_k_blocks = cute::ceil_div(fusion_seq_len, get<1>(TileShapeQK{}));
@@ -1159,15 +1339,19 @@ public:
         const int64_t q_group_off = int64_t(head_kv) * g * stride<2>(Q.layout());
         const int64_t o_group_off = int64_t(head_kv) * g * stride<2>(O.layout());
         const int64_t q_offset = int64_t(idx_b_l) * stride<3>(Q.layout()) + q_group_off;
+        AlignedHeadWindowOffsets q_window;
         auto q_view = [&]() {
           if constexpr (CollectiveMainloop::BlhdGqa) {
             return fmha_blhd_gqa_view(Q.data() + q_offset, q_rows, int(s.head_size_qk),
                                       stride<1>(Q.layout()));
           } else {
-            return make_tensor(
+            auto view = make_tensor(
                 Q.data() + q_offset,
                 make_layout(make_shape(total_rows, int(s.head_size_qk)),
                             make_stride(int(stride<0>(Q.layout())), stride<1>(Q.layout()))));
+            // Block 2D needs a 64 B base (e.g. FP8 head size 96 puts odd heads at 32 B).
+            return fmha_align_head_base<1>(view, int(s.head_size_qk), q_window.q_row_offset,
+                                           q_window.q_head_offset);
           }
         }();
         const int64_t o_offset = int64_t(idx_b_l) * stride<3>(O.layout()) + o_group_off;
@@ -1199,7 +1383,9 @@ public:
                 scale_k, scale_v, scale_q,
                 scales.Q(_,_,head_kv,idx_b_l),
                 scales.K(_,_,head_kv,idx_b_l),
-                scales.V(_,_,head_kv,idx_b_l));
+                scales.V(_,_,head_kv,idx_b_l),
+                /*compute_sg_active=*/true,
+                q_window);
 
         if constexpr (!is_empty_v<MainloopSharedStorage> && !is_empty_v<EpilogueSharedStorage>) {
           sycl::group_barrier(get_work_group<3>());
@@ -1208,7 +1394,15 @@ public:
         epilogue(o_view,
                 tArA, tA_max, tA_sum,
                 blk_qv, thr_id, head_kv * g, idx_b, scale_v);
-        return;
+        if constexpr (kPersistentBhActive) {
+          if constexpr (!is_empty_v<MainloopSharedStorage> || !is_empty_v<EpilogueSharedStorage>) {
+            if (tile_scheduler.has_next()) {
+              sycl::group_barrier(get_work_group<3>());
+            }
+          }
+        } else {
+          return;
+        }
       } else {
         // Coordinate mappings are documented with AlignedHeadWindowOffsets.
         AlignedHeadWindowOffsets head_window;
@@ -1567,9 +1761,9 @@ public:
     int const seq_len_qo = int(s.seq_len_qo);
     int const seq_len_kv = int(s.seq_len_kv);
     int const seq_len_kv_cache = int(s.seq_len_kv_cache);
-    __builtin_assume(seq_len_qo >= 0);
-    __builtin_assume(seq_len_kv >= 0);
-    __builtin_assume(seq_len_kv_cache >= 0);
+    MHA_ASSUME(seq_len_qo >= 0);
+    MHA_ASSUME(seq_len_kv >= 0);
+    MHA_ASSUME(seq_len_kv_cache >= 0);
 
     int thr_id = int(ThreadIdxX());
     constexpr int kv_tile_size = get<1>(TileShapeQK{});
@@ -1590,9 +1784,14 @@ public:
       }
       int hkv = bh % s.num_heads_kv;
       int idx_b_o = bh / s.num_heads_kv;
+      // Varlen O rows start at the request's first token: other requests may hold several tokens.
+      int64_t o_batch = idx_b_o;
+      if constexpr (is_var_len) {
+        o_batch = s.seq_len_qo.cumulative_length[idx_b_o];
+      }
       const int64_t o_group_off = int64_t(hkv) * head_group_q * stride<2>(O.layout());
       auto o_view = [&]() {
-        auto o_data = O.data() + int64_t(idx_b_o) * stride<3>(O.layout()) + o_group_off;
+        auto o_data = O.data() + o_batch * stride<3>(O.layout()) + o_group_off;
         if constexpr (CollectiveMainloop::BlhdGqa) {
           return fmha_blhd_gqa_view(
               o_data,
@@ -1641,17 +1840,27 @@ public:
           part, total_rows_o, scale_v);
     };
 
-    constexpr bool kNonCausalBf16BlhdD256 = CollectiveMainloop::BlhdGqa && !CollectiveMainloop::CausalMask &&
+    constexpr bool kNonCausalBf16D256 = !CollectiveMainloop::CausalMask &&
         is_same_v<ElementQ, bfloat16_t> && is_same_v<ElementK, bfloat16_t> && is_same_v<ElementV, bfloat16_t> &&
         get<1>(TileShapeO{}) == 256;
+    constexpr bool kNonCausalBf16Blhd = CollectiveMainloop::BlhdGqa && !CollectiveMainloop::CausalMask &&
+        is_same_v<ElementQ, bfloat16_t> && is_same_v<ElementK, bfloat16_t> && is_same_v<ElementV, bfloat16_t> &&
+        (get<1>(TileShapeO{}) == 256 || get<1>(TileShapeO{}) == 128);
+    // 16-bit Q with 8-bit KV keeps the subgroup barrier: the workgroup barrier gains nothing there.
+    constexpr bool kNonCausalFp8Decode = !CollectiveMainloop::CausalMask && !BlockScale &&
+        sizeof_bits_v<ElementQ> == 8 && sizeof_bits_v<ElementK> == 8 && sizeof_bits_v<ElementV> == 8;
     // Non-causal packed decode has the same KV iteration range in every subgroup of a WG.
-    constexpr bool kWorkgroupBarrier = kNonCausalBf16BlhdD256 && get<0>(TileShapeQK{}) <= 16;
-    // Q8 and shorter-KV tile families regress with the constant-prefix code path.
-    constexpr bool kSinglePageDecodeOffset = kNonCausalBf16BlhdD256 &&
-        get<0>(TileShapeQK{}) == 16 && get<1>(TileShapeQK{}) >= 64;
-    // Short-KV tiles retain division: the shift path increases their latency.
-    constexpr bool kPowerOfTwoPageDivision = kNonCausalBf16BlhdD256 &&
-        get<0>(TileShapeQK{}) <= 16 && get<1>(TileShapeQK{}) >= 128;
+    constexpr bool kWorkgroupBarrier = ((kNonCausalBf16Blhd || kNonCausalFp8Decode) &&
+        get<0>(TileShapeQK{}) <= 16) || (kNonCausalBf16D256 && get<0>(TileShapeQK{}) >= 32);
+    // Q8 and shorter-KV tile families regress with the constant-prefix code path;
+    // d256 Q>=32 (e.g. GQA32) benefits across all KV tile sizes for both HND and NHD.
+    constexpr bool kSinglePageDecodeOffset = (kNonCausalBf16Blhd &&
+        get<0>(TileShapeQK{}) == 16 && get<1>(TileShapeQK{}) >= 64)
+        || (kNonCausalBf16D256 && get<0>(TileShapeQK{}) >= 32);
+    // Short-KV Q<=16 tiles retain division: the shift path increases their latency.
+    constexpr bool kPowerOfTwoPageDivision = ((kNonCausalBf16Blhd || kNonCausalFp8Decode) &&
+        get<0>(TileShapeQK{}) <= 16 && get<1>(TileShapeQK{}) >= 128)
+        || (kNonCausalBf16D256 && get<0>(TileShapeQK{}) >= 32 && get<1>(TileShapeQK{}) >= 64);
 
     [[maybe_unused]] ScaleTensors scales = ScaleTensors::make_null();
     if constexpr (BlockScale && !is_var_len) {
@@ -1670,9 +1879,12 @@ public:
       int head_kv = batch_head_id % s.num_heads_kv;
       int idx_b = batch_head_id / s.num_heads_kv;
       auto [q_len, kv_len, cache_len] = sequence_lengths(s, idx_b);
-      __builtin_assume(q_len >= 0);
-      __builtin_assume(kv_len >= 0);
-      __builtin_assume(cache_len >= 0);
+      if constexpr (is_var_len) {
+        if (fmha_skips_request</*Decode=*/true>(s.pd_mixed, q_len)) continue;
+      }
+      MHA_ASSUME(q_len >= 0);
+      MHA_ASSUME(kv_len >= 0);
+      MHA_ASSUME(cache_len >= 0);
       int local_k_blocks = cute::ceil_div(cache_len + kv_len, kv_tile_size);
       int active_partitions = num_partitions;
       if constexpr (is_var_len) {
@@ -1686,13 +1898,21 @@ public:
       int kv_rows = paged_kv_rows(cache_len + kv_len, params.mainloop.page_size);
       int kv_surface_rows = paged_kv_surface_rows(params.mainloop, kv_rows);
       int64_t offset_q = 0, offset_k = 0, offset_v = 0;
-      if constexpr (!is_var_len && !CollectiveMainloop::PagedKV) {
-        // Dense K/V of one sequence: clip block loads at its end, not at the tile-rounded page.
-        kv_surface_rows = cache_len + kv_len;
-        int64_t const page_row = single_page_kv_row(
-            params.mainloop, idx_b, cache_len + kv_len, kv_surface_rows);
-        offset_k = page_row * int64_t(get<0>(p.dK));
-        offset_v = page_row * int64_t(get<1>(p.dV));
+      bool const varlen_single_page_pool = is_var_len && !CollectiveMainloop::PagedKV
+          && params.mainloop.ptr_page_table != nullptr && params.mainloop.page_pool_rows > 0;
+      if constexpr (!CollectiveMainloop::PagedKV) {
+        if (!is_var_len || varlen_single_page_pool) {
+          // Dense K/V of one sequence: clip block loads at its end, not at the tile-rounded page.
+          if (!is_var_len) kv_surface_rows = cache_len + kv_len;
+          int64_t const page_row = single_page_kv_row(
+              params.mainloop, idx_b, cache_len + kv_len, kv_surface_rows);
+          offset_k = page_row * int64_t(get<0>(p.dK));
+          offset_v = page_row * int64_t(get<1>(p.dV));
+        } else {
+          // Clip block loads at the sequence end so unmasked non-paged V loads do not
+          // read padding rows past seq_len while keeping the page-padded head stride below.
+          kv_surface_rows = cache_len + kv_len;
+        }
       }
       auto shape_K = make_shape(kv_surface_rows, s.head_size_qk, s.num_heads_kv, batch_dim);
       auto shape_V = make_shape(s.head_size_vo, kv_surface_rows, s.num_heads_kv, batch_dim);
@@ -1700,15 +1920,18 @@ public:
       if constexpr (BlockScale && is_var_len) {
         int const scale_d = cute::ceil_div(s.head_size_qk, p.group_size);
         int const q_rows = fmha_scaleq_rows(true, 1, head_group_q);
-        int const rows_before = params.mainloop.page_pool_rows == 0
-            ? fmha_sequence_page_offset<kSinglePageDecodeOffset, kPowerOfTwoPageDivision>(
-                  s, idx_b, params.mainloop.page_size) * params.mainloop.page_size
-            : 0;
+        int64_t const rows_before = params.mainloop.page_pool_rows == 0
+            ? int64_t(fmha_sequence_page_offset<kSinglePageDecodeOffset, kPowerOfTwoPageDivision>(
+                  s, idx_b, params.mainloop.page_size)) * params.mainloop.page_size
+            : int64_t(0);
+        int const kv_scale_rows = fmha_scale_kv_rows(
+            (CollectiveMainloop::PagedKV && params.mainloop.page_pool_rows > 0)
+                ? params.mainloop.page_pool_rows : kv_rows);
         scales = make_blockscale_tensors<true>(
-            p, q_rows, s.num_heads_kv, fmha_scale_kv_rows(kv_surface_rows), 1,
-            idx_b * s.num_heads_kv * q_rows * scale_d,
+            p, q_rows, s.num_heads_kv, kv_scale_rows, 1,
+            int64_t(idx_b) * s.num_heads_kv * q_rows * scale_d,
             rows_before * s.num_heads_kv * scale_d,
-            s.num_heads_kv * s.head_size_vo * cute::ceil_div(rows_before, p.group_size));
+            int64_t(s.num_heads_kv) * s.head_size_vo * cute::ceil_div(rows_before, int64_t(p.group_size)));
       }
 
       auto dQ = p.dQ;
@@ -1716,22 +1939,29 @@ public:
       auto dV = p.dV;
       if constexpr (is_var_len) {
         offset_q = int64_t(s.seq_len_qo.cumulative_length[idx_b]) * s.num_heads_q * s.head_size_qk;
-        if (params.mainloop.page_pool_rows == 0) {
+        if (!varlen_single_page_pool && params.mainloop.page_pool_rows == 0) {
           offset_k = int64_t(fmha_sequence_page_offset<kSinglePageDecodeOffset, kPowerOfTwoPageDivision>(
                         s, idx_b, params.mainloop.page_size))
               * params.mainloop.page_size * s.num_heads_kv * s.head_size_qk;
           offset_v = offset_k;
         }
-        bool blhd_layout = int(get<0>(p.dQ)) >= s.num_heads_q * int(get<2>(p.dQ));
+        bool blhd_layout = int64_t(get<0>(p.dQ)) > 0 && int64_t(get<2>(p.dQ)) > 0
+            && int64_t(get<0>(p.dQ)) >= int64_t(s.num_heads_q) * int64_t(get<2>(p.dQ));
         if ((s.num_heads_q == 1 && q_len == 1)
-            || (int(get<0>(p.dQ)) == int(get<2>(p.dQ))
-                && int(get<3>(p.dQ)) == s.num_heads_q * int(get<2>(p.dQ)))) {
-          blhd_layout = int(get<0>(p.dK)) >= s.num_heads_kv * int(get<2>(p.dK));
+            || (int64_t(get<0>(p.dQ)) == int64_t(get<2>(p.dQ))
+                && int64_t(get<3>(p.dQ)) == int64_t(s.num_heads_q) * int64_t(get<2>(p.dQ)))) {
+          blhd_layout = int64_t(get<0>(p.dK)) > 0 && int64_t(get<2>(p.dK)) > 0
+              && int64_t(get<0>(p.dK)) >= int64_t(s.num_heads_kv) * int64_t(get<2>(p.dK));
         }
         if (!blhd_layout) {
           dQ = stride(make_ordered_layout(shape_Q, Step<_1, _0, _2, _3>{}));
-          dK = stride(make_ordered_layout(shape_K, Step<_1, _0, _2, _3>{}));
-          dV = stride(make_ordered_layout(shape_V, Step<_0, _1, _2, _3>{}));
+          if (!varlen_single_page_pool) {
+            int const kv_stride_rows = !CollectiveMainloop::PagedKV ? kv_rows : kv_surface_rows;
+            dK = stride(make_ordered_layout(
+                make_shape(kv_stride_rows, s.head_size_qk, s.num_heads_kv, batch_dim), Step<_1, _0, _2, _3>{}));
+            dV = stride(make_ordered_layout(
+                make_shape(s.head_size_vo, kv_stride_rows, s.num_heads_kv, batch_dim), Step<_0, _1, _2, _3>{}));
+          }
         }
       }
       auto dcQ = fmha_subbyte_aware_ptr<ElementQ>(p.Q, offset_q);
@@ -1747,9 +1977,8 @@ public:
       FragARow tA_max;
       FragSPartialRow tA_sum_partial;
 
-      int blocks_per_partition = cute::ceil_div(local_k_blocks, active_partitions);
-      int start_blk = partition_id * blocks_per_partition;
-      int end_blk = cute::min(start_blk + blocks_per_partition, local_k_blocks);
+      int start_blk = (partition_id * local_k_blocks) / active_partitions;
+      int end_blk = ((partition_id + 1) * local_k_blocks) / active_partitions;
 
       // Main loop
       CollectiveMainloop mainloop(params.mainloop, shared_storage.mainloop);
@@ -1757,22 +1986,30 @@ public:
       const int64_t q_group_off = int64_t(head_kv) * head_group_q * stride<2>(Q.layout());
       const FmhaBlhdGqaRows q_rows = fmha_blhd_gqa_rows(
           head_group_q, q_len, int(stride<0>(Q.layout())), int(stride<2>(Q.layout())));
+      AlignedHeadWindowOffsets q_window;
       auto make_gqa_view_q = [&]() {
         int64_t offset = int64_t(tensor_batch) * stride<3>(Q.layout()) + q_group_off;
         if constexpr (CollectiveMainloop::BlhdGqa) {
           return fmha_blhd_gqa_view(Q.data() + offset, q_rows, int(s.head_size_qk),
                                     stride<1>(Q.layout()));
         } else {
-          return make_tensor(
+          auto q_view = make_tensor(
             Q.data() + offset,
             make_layout(make_shape(total_rows_q, int(s.head_size_qk)),
                         make_stride(int(stride<0>(Q.layout())), stride<1>(Q.layout()))));
+          // Block 2D needs a 64 B base (e.g. FP8 head size 96 puts odd heads at 32 B).
+          return fmha_align_head_base<1>(q_view, int(s.head_size_qk), q_window.q_row_offset,
+                                         q_window.q_head_offset);
         }
       };
 
       int split_full_tile_offset = 0;
       int split_row_pos_div = 1;
       int split_row_pos_mod = 0;
+      if constexpr (CollectiveMainloop::BlhdGqa && BlockScale && !CollectiveMainloop::F8kvF16mma) {
+        split_row_pos_div = q_rows.pos_div;
+        split_row_pos_mod = q_rows.pos_mod;
+      }
       if constexpr (CollectiveMainloop::CausalMask) {
         if constexpr (CollectiveMainloop::BlhdGqa) {
           split_row_pos_div = q_rows.pos_div;
@@ -1783,9 +2020,11 @@ public:
       // Adjacent Q tiles of one KV head stream the same KV blocks.
       bool const kv_shared_across_wgs = total_rows_q > int(get<0>(typename CollectiveMainloop::TileShapeQK{}));
       constexpr bool kSubgroupBarrier = is_var_len && CollectiveMainloop::PagedKV && !kWorkgroupBarrier;
+      // Built before the mainloop call: it sets q_window, which the call reads.
+      auto const gqa_view_q = make_gqa_view_q();
       auto run_mainloop = [&, kv_len = kv_len, cache_len = cache_len](auto mask_invalid_v) {
         mainloop.template operator()<DisableKVPrefetch_, false, decltype(mask_invalid_v)::value, kSubgroupBarrier>(
-            make_gqa_view_q(),
+            gqa_view_q,
             slice_2d_wide(K, head_kv, tensor_batch),
             slice_2d_wide(V, head_kv, tensor_batch),
             tArA, tA_max, tA_sum_partial,
@@ -1797,16 +2036,16 @@ public:
             scales.K(_,_,head_kv,tensor_batch),
             scales.V(_,_,head_kv,tensor_batch),
             /*compute_sg_active=*/true,
-            /*head_window=*/{},
+            q_window,
             kv_shared_across_wgs);
       };
       if constexpr (is_var_len) {
-        // One mainloop serves every partition: it zeroes the V rows past the sequence end in the
-        // last (masked) KV block only. Called directly rather than through run_mainloop, whose
-        // by-value captures make IGC spill registers in the FP8 hdim128 variable-length kernels;
-        // keep the arguments in sync with run_mainloop.
-        mainloop.template operator()<DisableKVPrefetch_, false, /*MaskInvalidV=*/true, kSubgroupBarrier>(
-            make_gqa_view_q(),
+        // One mainloop serves every partition: when paged, it zeroes the V rows past the sequence
+        // end in the last (masked) KV block only; non-paged surfaces are already clipped to seq_len.
+        // Called directly rather than through run_mainloop, whose by-value captures make IGC spill
+        // registers in the FP8 hdim128 variable-length kernels; keep the arguments in sync with run_mainloop.
+        mainloop.template operator()<DisableKVPrefetch_, false, /*MaskInvalidV=*/CollectiveMainloop::PagedKV, kSubgroupBarrier>(
+            gqa_view_q,
             slice_2d_wide(K, head_kv, tensor_batch),
             slice_2d_wide(V, head_kv, tensor_batch),
             tArA, tA_max, tA_sum_partial,
@@ -1818,7 +2057,7 @@ public:
             scales.K(_,_,head_kv,tensor_batch),
             scales.V(_,_,head_kv,tensor_batch),
             /*compute_sg_active=*/true,
-            /*head_window=*/{},
+            q_window,
             kv_shared_across_wgs);
       } else {
         run_mainloop(C<false>{});
@@ -1909,8 +2148,13 @@ public:
     int idx_b = int(BlockIdxZ());
     int num_partitions = params.num_partitions;
     int active_partitions = num_partitions;
+    // O batch coordinate of the final store: a varlen request's rows start at its first token,
+    // after the tokens of the requests before it (the split kernel's do_epilogue does the same).
+    int64_t o_batch = idx_b;
     if constexpr (kVarLen) {
+      o_batch = s.seq_len_qo.cumulative_length[idx_b];
       auto [q_len, kv_len, cache_len] = MHA_NAMESPACE::kernel::fmha_sequence_lengths(s, idx_b);
+      if (MHA_NAMESPACE::kernel::fmha_skips_request</*Decode=*/true>(s.pd_mixed, q_len)) return;
       constexpr int kv_tile = KvTile;
       active_partitions = MHA_NAMESPACE::kernel::fmha_varlen_num_partitions(
           cute::ceil_div(kv_len + cache_len, kv_tile), num_partitions);
@@ -1998,7 +2242,7 @@ public:
     ElementLSE inv_sum = global_exp_sum == ElementLSE(0) ? ElementLSE(0) : ElementLSE(1) / global_exp_sum;
     CUTLASS_PRAGMA_UNROLL
     for (int j = 0; j < kColsPerLane; j++) {
-      O(seq_idx, col0 + sg_col + lane + j * intel::sg_size, head_q, idx_b) =
+      O(seq_idx, col0 + sg_col + lane + j * intel::sg_size, head_q, o_batch) =
           static_cast<ElementO>(output_accum[j] * inv_sum);
     }
   }

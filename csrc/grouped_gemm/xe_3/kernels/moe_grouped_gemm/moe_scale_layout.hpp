@@ -59,6 +59,30 @@ struct ScaleABlock {
   }
 };
 
+// Zeroes the padding of an expert's A-scale block: rows rows_e..ld of each of scale_k columns
+// (ld = ScaleABlock::rows(rows_e)), then up to block_elems (the next expert's block start).
+// Work-item `lid` of `wg_size` takes every wg_size-th element.
+template <class T>
+inline void zero_scale_a_padding(T *block, long long rows_e, long long block_elems, int scale_k,
+                                 int lid, int wg_size) {
+  const long long ld = ScaleABlock::rows(rows_e);
+  for (long long k = lid; k < scale_k; k += wg_size) {
+    for (long long r = rows_e; r < ld; ++r) block[k * ld + r] = T(0);
+  }
+  for (long long j = ld * scale_k + lid; j < block_elems; j += wg_size) block[j] = T(0);
+}
+
+// Writes row `local` of an expert's A-scale block: block[k * ld + local] = value(k) for k <
+// scale_k; work-item `lid` of `wg_size` takes every wg_size-th k. The expert's last row also
+// zeroes the padding (zero_scale_a_padding).
+template <class T, class Value>
+inline void write_scale_a_row(T *block, long long local, long long rows_e, long long block_elems,
+                              int scale_k, Value value, int lid, int wg_size) {
+  const long long ld = ScaleABlock::rows(rows_e);
+  for (long long k = lid; k < scale_k; k += wg_size) block[k * ld + local] = value(k);
+  if (local == rows_e - 1) zero_scale_a_padding(block, rows_e, block_elems, scale_k, lid, wg_size);
+}
+
 // Element offset of (mn, k) in one MN-major scale slice whose MN extent is padded to
 // padded_mn: MN is contiguous, one padded_mn-wide row per K block. Scale A is one
 // [scale_k][padded M_e] slice per expert, back to back; scale B is one

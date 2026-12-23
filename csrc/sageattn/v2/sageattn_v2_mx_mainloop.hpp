@@ -130,10 +130,9 @@ static constexpr bool kProbeAccS = kSageProbe == 2 || kSageProbe == 3 || kSagePr
 
 // BF16 scores (V3-style): the direct QK BDPAS writes BF16 scores; row max,
 // exp (BF16 Schraudolph -> HF bits with 3 mantissa bits) and the E4M3 P
-// conversion run at SIMD32 on packed BF16/HF in inline vISA.
-#ifndef SAGE_V2_BF16S
-#define SAGE_V2_BF16S 1
-#endif
+// conversion run at SIMD32 on packed BF16/HF in inline vISA. This is a
+// per-call option (V2Options::bf16_scores); the mainloop template parameter
+// Bf16Scores selects the compiled variant.
 
 // QK-ahead (BF16S + raw K-ahead only): each step runs
 // softmax(k) -> PV(k) -> QK(k+1). 1: rotation only (remaining K atoms loaded
@@ -144,8 +143,11 @@ static constexpr bool kProbeAccS = kSageProbe == 2 || kSageProbe == 3 || kSagePr
 #endif
 
 namespace sage_ka_detail {
-inline constexpr bool kInterleavePV = kKRaw && kProbeSoftmax && SAGE_V2_BF16S &&
-                                      !SAGE_V2_DEFER_PV && !SAGE_V2_FUSED_P;
+inline constexpr bool kInterleavePVCapable =
+    kKRaw && kProbeSoftmax && !SAGE_V2_DEFER_PV && !SAGE_V2_FUSED_P;
+// Historical name kept for the launcher's capability plumbing; the per-call
+// choice is V2Options::bf16_scores.
+inline constexpr bool kInterleavePV = kInterleavePVCapable;
 
 template <class Op> struct bf16_dst_op;
 template <int M, class TD, class TA, class TB, class TC>
@@ -261,12 +263,14 @@ template <class DispatchPolicy_,
           class TiledCopyV_ = void,   // Optional TiledCopy for loading V
           class TiledCopyK_cache_ = void,
           class TiledCopyV_cache_ = void,   // Optional TiledCopy for loading V_cache
-          bool FullStack_ = true>           // MSUM row sums + K-scale ahead (full stack)
+          bool FullStack_ = true,           // MSUM row sums + K-scale ahead (full stack)
+          bool Bf16Scores_ = false>         // BF16 QK scores + SIMD32 softmax
 struct SageMXFwdMainloop {
   // The full stack (MSUM row sums, K-scale ahead) is a win on power-limited
   // parts; XMX-throughput-limited parts run the pre-MSUM body instead. The
   // launcher picks the body from the SAGE_V2_STEP8_BODY tuning knob.
   static constexpr bool kFullStack = FullStack_;
+  static constexpr bool kBf16Scores = Bf16Scores_;
   static_assert(cutlass::detail::dependent_false<DispatchPolicy_>, "Could not find a mainloop specialization.");
 };
 
@@ -279,18 +283,21 @@ template <int Stages,
           class TensorScaleQ_, class TensorScaleK_, class TensorScaleV_,
           class TensorK_cache_, class TensorV_cache_,
           class TiledCopyQ_, class TiledCopyK_, class TiledCopyV_,
-          class TiledCopyK_cache_, class TiledCopyV_cache_, bool FullStack_>
+          class TiledCopyK_cache_, class TiledCopyV_cache_, bool FullStack_,
+          bool Bf16Scores_>
 struct SageMXFwdMainloop<XeDefault<Stages>, CausalMask_, BlockScale_, F8kvF16mma_,
                          PerTensorScale_, PagedKV_, TiledMMAQK_, TiledMMAPV_, VTiles_,
                          TensorQ_, TensorK_, TensorV_,
                          TensorScaleQ_, TensorScaleK_, TensorScaleV_,
                          TensorK_cache_, TensorV_cache_,
                          TiledCopyQ_, TiledCopyK_, TiledCopyV_,
-                         TiledCopyK_cache_, TiledCopyV_cache_, FullStack_> {
+                         TiledCopyK_cache_, TiledCopyV_cache_, FullStack_,
+                         Bf16Scores_> {
   // The full stack (MSUM row sums, K-scale ahead) is a win on power-limited
   // parts; XMX-throughput-limited parts run the pre-MSUM body instead. The
   // launcher picks the body from the SAGE_V2_STEP8_BODY tuning knob.
   static constexpr bool kFullStack = FullStack_;
+  static constexpr bool kBf16Scores = Bf16Scores_;
   //
   // Type Aliases
   //
@@ -1202,7 +1209,7 @@ struct SageMXFwdMainloop<XeDefault<Stages>, CausalMask_, BlockScale_, F8kvF16mma
       }
 
       /* GEMM 1: S = K * Q */
-      constexpr bool kBf16 = SAGE_V2_BF16S != 0 && kProbeSoftmax && !kDefer && !SAGE_V2_FUSED_P &&
+      constexpr bool kBf16 = Bf16Scores_ && kProbeSoftmax && !kDefer && !SAGE_V2_FUSED_P &&
                              kProbeDoQK && !CausalMask && (kKARole >= 3 || kDirectQK) &&
                              decltype(cute::size<0>(tSrS.layout()))::value == 8 &&
                              decltype(cute::size<1>(tSrS.layout()))::value == 2 &&
@@ -2088,7 +2095,7 @@ struct SageMXFwdMainloop<XeDefault<Stages>, CausalMask_, BlockScale_, F8kvF16mma
     });
   }
 
-  // BF16 scores (SAGE_V2_BF16S): S[a] is the QK BDPAS destination of atom
+  // BF16 scores (Bf16Scores): S[a] is the QK BDPAS destination of atom
   // a = m + 2n (rows 8m..8m+7 of key block n); GRF pc of an atom holds rows
   // 2pc / 2pc+1 in words 0-15 / 16-31, lane = key. Row max, lane = row.
   CUTE_DEVICE static float bf16_row_max(intel::vector_t<uint16_t, 8> const (&S)[8]) {

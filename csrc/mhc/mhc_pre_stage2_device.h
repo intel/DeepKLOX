@@ -18,6 +18,112 @@ using stage2_bf16 = sycl::ext::oneapi::bfloat16;
 
 static constexpr int MHC_PRE_FUSED_NORM_MAX_HIDDEN = 7168;
 
+// Same layer_input as mhc_pre_write_layer_input_norm<HC, VEC, 128, SG_SIZE,
+// *, true>, for a workgroup wider than 128 threads. The residual collapse is
+// spread over every non-SG0 thread; the rounded outputs go to SLM and the
+// first 128 threads re-accumulate the sum of squares in the 128-thread order,
+// so the result stays bitwise identical to the narrow kernel.
+// rounded_slm must hold hidden_size floats.
+template <int HC, int VEC, int WG_THREADS, int SG_SIZE, int MAX_TILES>
+static inline void mhc_pre_write_layer_input_norm_wide(
+    const sycl::nd_item<1>& item,
+    const sycl::sub_group& sg,
+    const stage2_bf16* residual,
+    const stage2_bf16* norm_weight,
+    stage2_bf16* layer_input,
+    float* norm_red,
+    float* rounded_slm,
+    const float (&pre_mix)[HC],
+    int64_t tok,
+    int hidden_size,
+    float norm_eps) {
+    using vec_bf16_t = aligned_vec<stage2_bf16, VEC>;
+    constexpr int REF_THREADS = 128;
+    static_assert(WG_THREADS > REF_THREADS && REF_THREADS % SG_SIZE == 0);
+    constexpr int STRIDE = (WG_THREADS - SG_SIZE) * VEC;
+    constexpr int REF_STRIDE = (REF_THREADS - SG_SIZE) * VEC;
+    constexpr int REF_SGS = REF_THREADS / SG_SIZE;
+
+    const int tid = item.get_local_id(0);
+    const int sg_id = sg.get_group_id()[0];
+    const int lane = sg.get_local_id()[0];
+    // SG0 skips the tile loops, as in the narrow kernel.
+    const int worker_tid =
+        sg_id == 0 ? (hidden_size + VEC - 1) / VEC : tid - SG_SIZE;
+    stage2_bf16 stash[MAX_TILES * VEC];
+
+    #pragma unroll
+    for (int tile = 0; tile < MAX_TILES; ++tile) {
+        const int k = worker_tid * VEC + tile * STRIDE;
+        if (k >= hidden_size)
+            break;
+
+        float acc[VEC];
+        #pragma unroll
+        for (int v = 0; v < VEC; ++v)
+            acc[v] = 0.f;
+
+        #pragma unroll
+        for (int m = 0; m < HC; ++m) {
+            auto rv = *reinterpret_cast<const vec_bf16_t*>(
+                residual + (tok * HC + m) * hidden_size + k);
+            #pragma unroll
+            for (int v = 0; v < VEC; ++v)
+                acc[v] += pre_mix[m] * float(rv.val[v]);
+        }
+
+        #pragma unroll
+        for (int v = 0; v < VEC; ++v) {
+            const stage2_bf16 value = static_cast<stage2_bf16>(acc[v]);
+            stash[tile * VEC + v] = value;
+            rounded_slm[k + v] = static_cast<float>(value);
+        }
+    }
+    sycl::group_barrier(item.get_group());
+
+    if (tid < REF_THREADS) {
+        float partial_sumsq = 0.f;
+        if (sg_id != 0) {
+            for (int k = (tid - SG_SIZE) * VEC; k < hidden_size;
+                 k += REF_STRIDE) {
+                #pragma unroll
+                for (int v = 0; v < VEC; ++v) {
+                    const float rounded = rounded_slm[k + v];
+                    partial_sumsq += rounded * rounded;
+                }
+            }
+        }
+        const float sg_sum = sycl::reduce_over_group(
+            sg, partial_sumsq, sycl::plus<float>());
+        if (lane == 0)
+            norm_red[sg_id] = sg_sum;
+    }
+    sycl::group_barrier(item.get_group());
+
+    float total_sumsq = 0.f;
+    #pragma unroll
+    for (int i = 0; i < REF_SGS; ++i)
+        total_sumsq += norm_red[i];
+    const float inv_rms = sycl::native::rsqrt(
+        total_sumsq / static_cast<float>(hidden_size) + norm_eps);
+
+    #pragma unroll
+    for (int tile = 0; tile < MAX_TILES; ++tile) {
+        const int k = worker_tid * VEC + tile * STRIDE;
+        if (k >= hidden_size)
+            break;
+        const auto weight = *reinterpret_cast<const vec_bf16_t*>(norm_weight + k);
+        vec_bf16_t output;
+        #pragma unroll
+        for (int v = 0; v < VEC; ++v) {
+            output.val[v] = static_cast<stage2_bf16>(
+                static_cast<float>(stash[tile * VEC + v]) * inv_rms *
+                static_cast<float>(weight.val[v]));
+        }
+        *reinterpret_cast<vec_bf16_t*>(layer_input + tok * hidden_size + k) = output;
+    }
+}
+
 static inline float stage2_sigmoid(float x) {
     return 1.f / (1.f + sycl::native::exp(-x));
 }
@@ -144,7 +250,12 @@ static inline void mhc_pre_reduce_stage2_token(
     static constexpr int COMB_LANES = HC * HC;          // 16
     // WG128 is used by the Xe3P large-token reduce+Stage2 paths (SIMD32 in
     // mhc_fused_post_pre) and by the Xe3P split small-M Stage2 in mhc_fused_post_pre.
-    static constexpr bool OVERLAP_LAYER_INPUT = WG_THREADS == 128;
+    // SIMD32 workgroups wider than 128 (few-token norm path) also overlap,
+    // and reproduce the 128-thread reduction orders bitwise; their norm_red
+    // must also hold MHC_PRE_FUSED_NORM_MAX_HIDDEN floats.
+    static constexpr bool OVERLAP_LAYER_INPUT =
+        WG_THREADS == 128 || SG_SIZE == 32;
+    static constexpr bool WIDE = OVERLAP_LAYER_INPUT && WG_THREADS > 128;
     static constexpr int LAYER_THREADS =
         OVERLAP_LAYER_INPUT ? WG_THREADS - SG_SIZE : WG_THREADS;
     static constexpr int NORM_MAX_TILES =
@@ -179,9 +290,9 @@ static inline void mhc_pre_reduce_stage2_token(
         // splits g, g + GROUPS, ... with coalesced loads, so no thread runs a
         // serial chain over all splits.
         constexpr int COLS = 32;
-        constexpr int GROUPS = WG_THREADS / COLS;
+        constexpr int GROUPS = 128 / COLS;
         static_assert(COLS > HC3, "one column per lane group");
-        {
+        if (tid < GROUPS * COLS) {
             const int c = tid % COLS;
             const int g = tid / COLS;
             float partial = 0.f;
@@ -324,7 +435,16 @@ static inline void mhc_pre_reduce_stage2_token(
     for (int m = 0; m < HC; ++m)
         pre_mix[m] = slm[m];
 
-    if (norm_weight != nullptr) {
+    if constexpr (WIDE) {
+        if (norm_weight != nullptr) {
+            mhc_pre_write_layer_input_norm_wide<
+                HC, VEC, WG_THREADS, SG_SIZE, NORM_MAX_TILES>(
+                item, sg, residual, norm_weight, layer_input, norm_red,
+                norm_red + WG_THREADS / SG_SIZE, pre_mix, tok, hidden_size,
+                norm_eps);
+            return;
+        }
+    } else if (norm_weight != nullptr) {
         mhc_pre_write_layer_input_norm<
             HC, VEC, WG_THREADS, SG_SIZE, NORM_MAX_TILES,
             OVERLAP_LAYER_INPUT>(

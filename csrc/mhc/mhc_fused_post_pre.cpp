@@ -610,7 +610,14 @@ mhc_fused_post_pre(
             RUN_MHC_FUSED_POST(256, true);
             // SIMD32 halves the HW threads per Stage2 WG, so twice as many
             // tokens are resident and a 512-token chunk runs in one wave.
-            RUN_MHC_FUSED_PRE_LARGE(128, 256, 512, 128, 128, , 32);
+            // Up to 256-token chunks everything is resident either way and
+            // the SIMD16 Stage2 has the shorter per-token latency chain.
+            // Decided per call (chunk_size), so a short tail chunk of a
+            // SIMD32 prefill call stays SIMD32.
+            if (chunk_size <= 256)
+                RUN_MHC_FUSED_PRE_LARGE(128, 256, 512, 128, 128);
+            else
+                RUN_MHC_FUSED_PRE_LARGE(128, 256, 512, 128, 128, , 32);
         }
     }
 

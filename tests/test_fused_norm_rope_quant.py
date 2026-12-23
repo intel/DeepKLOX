@@ -60,13 +60,15 @@ class Case:
 
 CASES = (
     Case("wan_bf16", 24, 40, "bf16"),
-    Case("wan_bf16_single_token", 1, 1, "bf16"),
-    Case("wan_bf16_odd_positions", 5, 3, "bf16", True),
+    Case("wan_bf16_single_token", 1, 2, "bf16"),
+    Case("wan_bf16_odd_positions", 5, 6, "bf16", True),
     Case("wan_fp8_mixed_positions", 31, 40, "fp8_mixed", True),
     Case("wan_fp8_mixed_model_cache", 31, 40, "fp8_mixed", True, True),
-    Case("wan_fp8_mixed_single_token", 1, 1, "fp8_mixed"),
-    Case("wan_fp8_mixed_padding", 65, 3, "fp8_mixed", True),
+    Case("wan_fp8_mixed_single_token", 1, 2, "fp8_mixed"),
+    Case("wan_fp8_mixed_padding", 65, 6, "fp8_mixed", True),
     Case("wan_mxfp4", 64, 40, "mxfp4"),
+    Case("wan_mxfp8_single_token", 1, 2, "mxfp8"),
+    Case("wan_mxfp8_padding_positions", 65, 6, "mxfp8", True, True),
 )
 
 FULL_CASES = (
@@ -75,6 +77,7 @@ FULL_CASES = (
     Case("run_ring_sp8", 57408 // 8, 40, "bf16"),
     Case("run_ring_sp8", 57408 // 8, 40, "fp8_mixed"),
     Case("run_ring_sp8", 57408 // 8, 40, "mxfp4"),
+    Case("run_ring_sp8", 57408 // 8, 40, "mxfp8"),
 
     Case("wan_mxfp4", 9450, 16, "bf16"),
     Case("wan_mxfp4", 9450, 24, "bf16"),
@@ -382,9 +385,87 @@ def decode_prepared_fp8_v(data, scales, heads):
     return (values * scale.repeat_interleave(32, dim=1)).permute(1, 0, 2)
 
 
-def reference_attn_fp8_prepare(q, k, v, tensor_layout="HND"):
-    """All block-scaled E4M3; Q/K group D, V groups sequence as in mixed."""
-    return reference_attn_fp8_mixed_prepare(q, k, v, tensor_layout, all_fp8=True)
+def reference_mxfp8_mean(value, valid):
+    """Match the native split sums and eight-slice FP32 reduction order."""
+    _, heads, sequence, dim = value.shape
+    if valid == 0:
+        return torch.zeros((1, heads, dim), device=value.device)
+    chunk = 64 if sequence <= 512 else 192 if sequence <= 14352 else 384
+    splits = (valid + chunk - 1) // chunk
+    source = torch.zeros((heads, splits * chunk, dim), dtype=torch.float32)
+    source[:, :valid] = value[0, :, :valid].float().cpu()
+    source = source.reshape(heads, splits, chunk, dim)
+    even = torch.zeros((heads, splits, dim))
+    odd = torch.zeros_like(even)
+    for token in range(0, chunk, 2):
+        even = even + source[:, :, token]
+        if token + 1 < chunk:
+            odd = odd + source[:, :, token + 1]
+    partial = even + odd
+    slices = []
+    for lane in range(8):
+        total = torch.zeros((heads, dim))
+        for split in range(lane, splits, 8):
+            total = total + partial[:, split]
+        slices.append(total)
+    for stride in (1, 2, 4):
+        slices = [slices[index] + slices[index ^ stride] for index in range(8)]
+    inverse = torch.tensor(1.0 / valid, dtype=torch.float32)
+    return (slices[0] * inverse).unsqueeze(0).to(value.device)
+
+
+def reference_attn_fp8_prepare(
+    q, k, v, tensor_layout="HND", *, smooth_v=False, qk_rotation=None,
+    rotation_seed=42, valid_kv_len=None,
+):
+    """MXFP8 with FP32 RNE, scale floor, optional RH128 and V smoothing."""
+    hnd = tuple(x if tensor_layout == "HND" else x.permute(0, 2, 1, 3)
+                for x in (q, k, v))
+    _, heads, sequence, dim = hnd[0].shape
+    valid = sequence if valid_kv_len is None else valid_kv_len
+    padded = (sequence + 63) // 64 * 64
+    mean = (reference_mxfp8_mean(hnd[2], valid) if smooth_v else
+            torch.zeros((1, heads, dim), device=q.device))
+    rotate = qk_rotation in ("auto", "rh128")
+    if rotate:
+        generator = torch.Generator(device="cpu").manual_seed(rotation_seed)
+        signs = (torch.randint(0, 2, (dim,), generator=generator) * 2 - 1).to(q.device)
+    payloads, scales = [], []
+    for operand, tensor in enumerate(hnd):
+        values = tensor[0].float()
+        length = sequence if operand == 0 else valid
+        if operand < 2 and rotate:
+            values = values * signs
+            for stride in (1, 2, 4, 8, 16, 32, 64):
+                pairs = values.reshape(heads, sequence, -1, 2 * stride)
+                lower, upper = pairs[..., :stride], pairs[..., stride:]
+                values = torch.cat((lower + upper, lower - upper), -1).reshape(
+                    heads, sequence, dim)
+            values = (values * 0.08838834764831845).bfloat16().float()
+        if operand == 2 and smooth_v:
+            values = values - mean[0, :, None, :]
+        source = torch.zeros((heads, padded, dim), device=q.device)
+        source[:, :length] = values[:, :length]
+        groups = (source.reshape(heads, padded, 4, 32) if operand < 2 else
+                  source.reshape(heads, padded // 32, 32, dim))
+        axis = -1 if operand < 2 else 2
+        mantissa, exponent = torch.frexp((groups.abs().amax(axis) / 448).clamp_min(1e-30))
+        exponent = exponent - (mantissa == 0.5).to(exponent.dtype)
+        scaled = (groups * (1.0 / torch.exp2(exponent)).unsqueeze(axis)).clamp(-448, 448)
+        code = scaled.to(torch.float8_e4m3fn).view(torch.uint8)
+        sign = ((scaled.contiguous().view(torch.int32) >> 24) & 128).to(torch.uint8)
+        payloads.append(((code & 127) | sign).flatten())
+        scale = (exponent + 127).to(torch.uint8)
+        if operand < 2:
+            scale = scale.permute(0, 2, 1).contiguous()
+            scale[:, :, length:] = 127
+        else:
+            scale[:, (valid + 31) // 32:] = 127
+        scales.append(scale.flatten())
+    outputs = shape_prepared_outputs(payloads, scales, heads, padded, mixed=True, all_fp8=True)
+    if smooth_v:
+        outputs = (*outputs, mean)
+    return outputs
 
 
 def decode_prepared_fp8_qk(data, scales, heads):
@@ -641,15 +722,15 @@ def run_case(kernel, case: Case) -> None:
         )
         check_prepared_mxfp4(outputs, expected, case.heads)
     else:
-        assert case.precision in ("fp8_mixed", "fp8")
-        prepare = (reference_attn_fp8_prepare if case.precision == "fp8"
+        assert case.precision in ("fp8_mixed", "mxfp8")
+        prepare = (reference_attn_fp8_prepare if case.precision == "mxfp8"
                    else reference_attn_fp8_mixed_prepare)
         expected = prepare(
             expected_q.unsqueeze(0), expected_k.unsqueeze(0), expected_v.unsqueeze(0),
             tensor_layout="NHD",
         )
         check_prepared_fp8_mixed(
-            outputs, expected, case.heads, all_fp8=case.precision == "fp8"
+            outputs, expected, case.heads, all_fp8=case.precision == "mxfp8"
         )
     print(
         f"SUCCESS {case.name}: tokens={case.tokens}, heads={case.heads}, "
@@ -658,7 +739,7 @@ def run_case(kernel, case: Case) -> None:
 
 
 def check_unsupported_precision(kernel) -> None:
-    case = Case("invalid", 1, 1, "unsupported")
+    case = Case("invalid", 1, 2, "unsupported")
     inputs = make_inputs(case)
     with pytest.raises(RuntimeError, match="Unsupported ring_precision 'unsupported'"):
         kernel(*inputs, EPSILON, None, case.precision)
@@ -863,8 +944,45 @@ def test_fused_norm_rope_quant(kernel, case):
     run_case(kernel, case)
 
 
+@pytest.mark.parametrize("heads", (6, 40))
+@pytest.mark.parametrize("tokens,valid,smooth_v,qk_rotation", [
+    (65, valid, smooth_v, rotation)
+    for valid in (0, 31, 65)
+    for smooth_v, rotation in (
+        (False, None), (False, False), (False, "auto"),
+        (True, None), (True, "rh128"), (True, "auto"),
+    )
+] + [
+    (tokens, valid, True, "auto")
+    for tokens in (512, 513, 14352, 14353)
+    for valid in (0, 31, tokens - 17, tokens)
+])
+@torch.inference_mode()
+def test_mxfp8_options(kernel, heads, tokens, valid, smooth_v, qk_rotation):
+    torch.manual_seed(5451 + heads)
+    qkv = torch.ones((tokens, 3, heads, HEAD_DIM), device=DEVICE, dtype=torch.bfloat16)
+    qkv[:, 2] = torch.randn_like(qkv[:, 2]) + 4
+    original = qkv.clone()
+    weights = torch.randn(heads * HEAD_DIM, device=DEVICE, dtype=torch.bfloat16)
+    weights[:32] = 2.0**-120
+    weights[32:64] = 0
+    cache = torch.cat((torch.ones(tokens, 64, device=DEVICE),
+                       torch.zeros(tokens, 64, device=DEVICE)), -1)
+    options = dict(smooth_v=smooth_v, qk_rotation=qk_rotation, rotation_seed=7,
+                   valid_kv_len=valid)
+    actual = kernel(qkv, weights, weights, cache, EPSILON, None, "mxfp8", **options)
+    query = weights.view(1, 1, heads, HEAD_DIM).expand(1, tokens, -1, -1)
+    expected = reference_attn_fp8_prepare(query, query, qkv[:, 2].unsqueeze(0),
+                                          "NHD", **options)
+    assert len(actual) == len(expected)
+    for got, ref in zip(actual, expected):
+        assert got.shape == ref.shape and got.dtype == ref.dtype
+        check_exact("MXFP8 options", got, ref)
+    check_exact("input unchanged", qkv, original)
+
+
 @pytest.mark.parametrize("tokens", (1, 31, 32, 63, 64, 65, 129))
-@pytest.mark.parametrize("heads", (3, 16, 24, 32, 40, 64))
+@pytest.mark.parametrize("heads", (3, 6, 16, 24, 32, 40, 64))
 @torch.inference_mode()
 def test_mxfp4_partial_tiles(kernel, tokens, heads):
     run_case(kernel, Case("mxfp4_partial_tiles", tokens, heads, "mxfp4", True))
@@ -874,19 +992,25 @@ def test_mxfp4_partial_tiles(kernel, tokens, heads):
     not hasattr(torch.xpu, "XPUGraph"),
     reason="torch.xpu graph capture unavailable",
 )
-@pytest.mark.parametrize("heads", (40, 3))
+@pytest.mark.parametrize("heads", (40, 6))
+@pytest.mark.parametrize("tokens,precision,options", (
+    (65, "mxfp4", {}), (65, "mxfp8", {}),
+    (65, "mxfp8", dict(smooth_v=True, qk_rotation="auto", valid_kv_len=31)),
+    (513, "mxfp8", dict(smooth_v=True, qk_rotation="auto", valid_kv_len=193)),
+    (14353, "mxfp8", dict(smooth_v=True, qk_rotation="auto", valid_kv_len=14336)),
+))
 @torch.inference_mode()
-def test_fused_norm_rope_quant_graph(kernel, heads):
+def test_fused_norm_rope_quant_graph(kernel, heads, tokens, precision, options):
     torch.manual_seed(5451 + heads)
-    case = Case("mxfp4_graph", 65, heads, "mxfp4")
+    case = Case("quant_graph", tokens, heads, precision)
     inputs = make_inputs(case)
     for _ in range(3):
-        kernel(*inputs, EPSILON, None, case.precision)
+        kernel(*inputs, EPSILON, None, case.precision, **options)
     torch.xpu.synchronize()
 
     graph = torch.xpu.XPUGraph()
     with torch.xpu.graph(graph):
-        outputs = kernel(*inputs, EPSILON, None, case.precision)
+        outputs = kernel(*inputs, EPSILON, None, case.precision, **options)
 
     for _ in range(2):
         fresh = make_inputs(case)
@@ -900,13 +1024,21 @@ def test_fused_norm_rope_quant_graph(kernel, heads):
 
         q, k, v = inputs[0].unbind(1)
         cos, sin = inputs[3].chunk(2, dim=-1)
-        expected = reference_attn_mxfp4_prepare(
+        prepare = (reference_attn_fp8_prepare if precision == "mxfp8"
+                   else reference_attn_mxfp4_prepare)
+        expected = prepare(
             reference_norm_rope(q, inputs[1], cos, sin).unsqueeze(0),
             reference_norm_rope(k, inputs[2], cos, sin).unsqueeze(0),
             v.unsqueeze(0),
             tensor_layout="NHD",
+            **options,
         )
-        check_prepared_mxfp4(outputs, expected, heads)
+        if precision == "mxfp8":
+            check_prepared_fp8_mixed(outputs[:6], expected[:6], heads, all_fp8=True)
+            if len(expected) == 7:
+                check_exact("graph V mean", outputs[6], expected[6])
+        else:
+            check_prepared_mxfp4(outputs, expected, heads)
 
 
 @pytest.mark.skipif(get_test_scope() == "ci", reason="Skipped in CI to save time")
@@ -924,20 +1056,44 @@ def test_unsupported_precision(kernel):
     check_unsupported_precision(kernel)
 
 
-@pytest.mark.parametrize("precision", ("bf16", "mxfp4", "fp8_mixed"))
+@pytest.mark.parametrize("precision,weight_index", [
+    (precision, index)
+    for precision in ("bf16", "mxfp4", "fp8_mixed", "mxfp8")
+    for index in (1, 2)
+] + [("mxfp8", 0)])
+@torch.inference_mode()
+def test_tensor_alignment(kernel, precision, weight_index):
+    inputs = list(make_inputs(Case("weight_alignment", 5, 6, precision)))
+    weight = torch.ones(inputs[weight_index].numel() + 1,
+                        dtype=torch.bfloat16, device=DEVICE)[1:].view_as(
+                            inputs[weight_index])
+    assert weight.is_contiguous() and weight.data_ptr() % 32 != 0
+    if precision != "mxfp8":
+        expected = kernel(*inputs, EPSILON, None, precision)
+    inputs[weight_index] = weight
+    if precision == "mxfp8":
+        with pytest.raises(RuntimeError, match="must be 32-byte aligned"):
+            kernel(*inputs, EPSILON, None, precision)
+    else:
+        actual = kernel(*inputs, EPSILON, None, precision)
+        for got, ref in zip(actual, expected):
+            check_exact("offset weight", got, ref)
+
+
+@pytest.mark.parametrize("precision", ("bf16", "mxfp4", "fp8_mixed", "mxfp8"))
 @pytest.mark.parametrize("tokens", (0, 1, 63, 64, 65))
 @torch.inference_mode()
 def test_output_shapes(kernel, precision, tokens):
-    heads = 3
+    heads = 6
     inputs = make_inputs(Case("shapes", tokens, heads, precision))
     output = kernel(*inputs, EPSILON, None, precision)
     padded = (tokens + 63) // 64 * 64
     if precision == "bf16":
         shapes = [(tokens, heads, HEAD_DIM)] * 3 + [(0,)] * 3
     else:
-        v_shape = ((heads, padded, HEAD_DIM) if precision == "fp8_mixed" else
+        v_shape = ((heads, padded, HEAD_DIM) if precision in ("fp8_mixed", "mxfp8") else
                    (heads, padded // 64, 4096))
-        shapes = [(heads, padded, 64)] * 2 + [v_shape] + [
+        shapes = [(heads, padded, HEAD_DIM if precision == "mxfp8" else 64)] * 2 + [v_shape] + [
             (heads, 4, padded), (heads, 4, padded),
             (heads, padded // 32, HEAD_DIM),
         ]
@@ -947,9 +1103,9 @@ def test_output_shapes(kernel, precision, tokens):
         assert tensor.is_contiguous() and tensor.device == inputs[0].device
 
 
-@pytest.mark.parametrize("precision", ("bf16", "mxfp4", "fp8_mixed"))
+@pytest.mark.parametrize("precision", ("bf16", "mxfp4", "fp8_mixed", "mxfp8"))
 @pytest.mark.parametrize("model_cache_shape", (False, True))
-@pytest.mark.parametrize("heads", (3, 40, 64))
+@pytest.mark.parametrize("heads", (6, 40, 64))
 @torch.inference_mode()
 def test_position_boundaries(kernel, precision, model_cache_shape, heads):
     # Includes the last legal row, zero, duplicates and an odd final token.
@@ -965,10 +1121,10 @@ def test_position_boundaries(kernel, precision, model_cache_shape, heads):
         check_exact("position lookup", got, ref)
 
 
-@pytest.mark.parametrize("precision", ("bf16", "mxfp4", "fp8_mixed"))
+@pytest.mark.parametrize("precision", ("bf16", "mxfp4", "fp8_mixed", "mxfp8"))
 @torch.inference_mode()
 def test_empty_positions(kernel, precision):
-    inputs = make_inputs(Case("empty_positions", 0, 3, precision))
+    inputs = make_inputs(Case("empty_positions", 0, 6, precision))
     positions = torch.empty(0, device=DEVICE, dtype=torch.int64)
     output = kernel(*inputs, EPSILON, positions, precision)
     assert len(output) == 6
@@ -978,7 +1134,7 @@ def test_empty_positions(kernel, precision):
 @pytest.mark.parametrize("precision", ("bf16", "mxfp4", "fp8_mixed"))
 @torch.inference_mode()
 def test_short_position_cache_without_positions(kernel, precision):
-    qkv, qw, kw, cache = make_inputs(Case("short_cache", 5, 3, precision))
+    qkv, qw, kw, cache = make_inputs(Case("short_cache", 5, 6, precision))
     with pytest.raises(RuntimeError):
         kernel(qkv, qw, kw, cache[:4].contiguous(), EPSILON, None, precision)
 
@@ -990,7 +1146,7 @@ def test_short_position_cache_without_positions(kernel, precision):
 @pytest.mark.parametrize("precision", ("bf16", "mxfp4", "fp8_mixed"))
 @pytest.mark.parametrize("model_cache_shape", (False, True))
 @pytest.mark.parametrize("bad_position", (-1, 7, 2**63 - 1))
-@pytest.mark.parametrize("heads", (3, 40, 64))
+@pytest.mark.parametrize("heads", (6, 40, 64))
 @torch.inference_mode()
 def test_debug_position_range(kernel, precision, model_cache_shape, bad_position, heads):
     qkv, qw, kw, _ = make_inputs(Case("bad_positions", 5, heads, precision))
@@ -1010,7 +1166,7 @@ def test_debug_position_range(kernel, precision, model_cache_shape, bad_position
 @pytest.mark.parametrize("precision", ("bf16", "mxfp4", "fp8_mixed"))
 @torch.inference_mode()
 def test_debug_empty_position_cache(kernel, precision):
-    qkv, qw, kw, _ = make_inputs(Case("empty_cache", 1, 3, precision))
+    qkv, qw, kw, _ = make_inputs(Case("empty_cache", 1, 6, precision))
     cache = torch.empty((0, HEAD_DIM), device=DEVICE)
     positions = torch.zeros(1, device=DEVICE, dtype=torch.int64)
     with pytest.raises(RuntimeError, match="positions must be in"):

@@ -1,0 +1,25 @@
+name: License Check
+
+# Requires newly added source files in a PR to include the Intel copyright notice
+# and BSD-3-Clause SPDX header. Files under third-party/ are skipped.
+
+on:
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  license-check:
+    name: License check
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 2  # the merge commit and its first parent
+
+      - name: Check added files for Intel BSD-3-Clause header
+        run: python3 .github/scripts/license_check.py --base HEAD^1

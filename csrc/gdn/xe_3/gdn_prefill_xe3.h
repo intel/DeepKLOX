@@ -5,11 +5,13 @@
 #pragma once
 
 #include <optional>
+#include <string>
 
 #include <ATen/ATen.h>
 #include <sycl/sycl.hpp>
 
 #include "../../namespace_config.h"
+#include "../common/gdn_seq_offsets.h"
 #include "../kernels/gdn_attention/xe35_single_launch_prefill.hpp"
 #include "../kernels/gdn_decode/xe35_recurrent_gated_delta_rule.hpp"
 
@@ -75,6 +77,16 @@ namespace FLASH_NAMESPACE::gdn_xe3 {
  * empty batch too). */
 bool state_dtype_supported(const at::Tensor& state);
 
+/* How many kernel launches a prefill op may use: kAuto lets the adapter pick
+ * (the tiny-prefill recurrent route, the single launch or the two launches,
+ * by the rules at chunk_gated_delta_rule); kSingle forces the single-launch
+ * kernel and kTwo the two chunk launches, and both raise where the forced
+ * route cannot run the problem. */
+enum class PrefillLaunches { kAuto, kSingle, kTwo };
+
+/* "auto", "single" or "two"; raises on any other name. */
+PrefillLaunches parse_prefill_launches(const std::string& launch_mode);
+
 /* Present means the prefill kernels derive the gates themselves: `g` and `beta`
  * then carry the raw `a`/`b` projections and no gate tensor is materialized. */
 struct FusedGating {
@@ -88,10 +100,10 @@ struct FusedGating {
  * `every` of its tokens, the j-th (from 0) at row cu_starts[b] + j of `state`,
  * for rows in [0, state.size(0)) below cu_starts[b + 1]. The two launches and
  * the single launch store them at chunk ends, so `every` is a multiple of
- * kPrefillCheckpointAlignment; the recurrent route stores none, so a request,
- * even with zero rows, skips it. */
+ * kPrefillCheckpointAlignment; the recurrent route stores none, so a request
+ * takes it only when the call holds fewer tokens than `every`. */
 struct PrefillCheckpoints {
-  at::Tensor state;      // [rows, num_v_heads, V, K] fp32, contiguous
+  at::Tensor state;      // [rows, num_v_heads, V, K] fp32 (bf16 with a bf16 state), contiguous
   at::Tensor cu_starts;  // [num_seqs + 1] int64, contiguous
   int64_t every;
 };
@@ -116,13 +128,14 @@ bool can_run_chunk_gated_delta_rule(
  * launches above. The adapter alone picks: it runs the single launch only
  * where every rule below holds, and the two launches otherwise:
  *   1. the tiny-prefill recurrent route, chosen before this call, has not
- *      taken the problem;
+ *      taken the problem (a checkpointed one only when the call holds fewer
+ *      tokens than the interval);
  *   2. the kernel covers the tensors: K = V = 128, bf16 q/k/v and output,
  *      dense tensors and state slots, 64 B lines (checkpoint rows included),
  *      the pool stride rules, the kernel's int index limits, the 2D block
  *      pitch and height, and a device with the SLM and work-group size the
  *      kernel needs (single_launch_plan below lists them);
- *   3. Hv / Hk is 2, 3, 4 or 8;
+ *   3. Hv / Hk is 2, 3, 4 or 8 (2, 4 or 8 with bf16 checkpoint rows);
  *   4. prefill_pays_off (xe35_single_launch_prefill.hpp) holds: the problem
  *      fills the device, starts from an initial state, and lies in a shape
  *      class where the single launch was measured faster: a (state dtype,
@@ -141,25 +154,29 @@ bool can_run_chunk_gated_delta_rule(
  *      stays on the two launches.
  *      max_seqlen is the longest sequence's tokens where the caller knows it,
  *      and 0 or less where it does not; the mean length then decides alone.
- *      The op passes T for one sequence and, for a batch, the longest
- *      length in cu_seqlens_cpu, or its max_seqlen_hint without it; -1 when
- *      a sequence of the batch is empty. Such a batch is routed by its mean
- *      length alone, however uneven its lengths.
+ *      The op passes T for one sequence and, for a batch, from
+ *      cu_seqlens_cpu, the longest length in the host offsets, or -1
+ *      without host offsets or when a sequence of the batch is empty. Such a
+ *      batch is routed by its mean length alone, however uneven its lengths.
+ *
+ * kSingle skips rules 1 and 4 and raises where rules 2-3 fail, or where
+ * initial_state's stride differs from final_state's (the copy that aligns
+ * them is one more launch). kTwo skips rules 1 to 4.
  *
  * A ragged batch the single launch rejects may be split, given host_starts
  * (cu_seqlens as a contiguous int64 host tensor, same values): one long
  * sequence at either end runs the two launches on a pool stream at the
  * current stream's priority, joined back by an event, while the other
- * sequences run the single launch on part of the Xe-cores. Only on a 32
- * Xe-core device, for an fp32 state, either gating, 8 K heads at V/K ratio 3,
- * and lengths in the ranges find_ragged_split lists; never with checkpoints
- * or while the queue records a graph.
+ * sequences run the single launch on part of the Xe-cores. Only under kAuto,
+ * on the tuned Xe-core count, for an fp32 state, either gating, 8 K heads at V/K
+ * ratio 3, and lengths in the ranges find_ragged_split lists; never with
+ * checkpoints or while the queue records a graph.
  *
  * The route depends only on shapes, dtypes, alignment, the device,
- * max_seqlen and host_starts, and a recording queue never splits, so a
- * captured XPU graph replays the route it was captured with. A split and an
- * unsplit run of the same batch differ in rounding, so eager and captured
- * calls, or calls with and without host_starts, can differ that way. */
+ * max_seqlen, the launch mode and host_starts, and a recording queue never
+ * splits, so a captured XPU graph replays the route it was captured with. A
+ * split and an unsplit run of the same batch differ in rounding, so eager and
+ * captured calls, or calls with and without host_starts, can differ that way. */
 void chunk_gated_delta_rule(
     sycl::queue& queue,
     at::Tensor& output,
@@ -176,11 +193,13 @@ void chunk_gated_delta_rule(
     const std::optional<FusedGating>& gating = std::nullopt,
     int64_t max_seqlen = 0,
     const std::optional<PrefillCheckpoints>& checkpoints = std::nullopt,
+    PrefillLaunches launches = PrefillLaunches::kAuto,
     const std::optional<at::Tensor>& host_starts = std::nullopt);
 
-/* The single-launch decision of chunk_gated_delta_rule (rules 2 to 4 above):
- * the kernel's arguments when the problem goes to the single launch, or
- * nullopt for the two launches. The caller launches the result with
+/* The single-launch decision of chunk_gated_delta_rule (rules 2 to 4 above,
+ * or rules 2 and 3 alone when !require_pays_off): the kernel's arguments when
+ * the problem goes to the single launch, or nullopt for the two launches.
+ * The caller launches the result with
  * deepklox::gdn::single_launch::launch_prefill.
  *
  * Covered: K = V = 128; Hv / Hk of 2, 3, 4 or 8; Hv up to 65535; an fp32
@@ -202,7 +221,7 @@ void chunk_gated_delta_rule(
  * query_start_loc is null for a single sequence, and initial_state is null
  * when it was copied into final_state, with carries_state still true. The
  * kernel stores the checkpoints when it takes the problem; checkpoint rows
- * off a 64 B line keep the two launches. */
+ * off a 64 B line, and bf16 rows at V/K ratio 3, keep the two launches. */
 std::optional<deepklox::gdn::single_launch::PrefillArguments>
 single_launch_plan(
     sycl::queue& queue,
@@ -222,6 +241,7 @@ single_launch_plan(
     float scale,
     const std::optional<FusedGating>& gating,
     const std::optional<PrefillCheckpoints>& checkpoints = std::nullopt,
+    bool require_pays_off = true,
     /* If set: where the problem is covered and fails prefill_pays_off only on
      * the length balance, its arguments with max_seqlen 0. */
     std::optional<deepklox::gdn::single_launch::PrefillArguments>*
@@ -252,11 +272,28 @@ single_launch_plan(
  *                nullopt means every sequence continues both.
  *   initial_state, final_state  as chunk_gated_delta_rule's, fp32.
  * total_virtual is the sum of the sequence lengths each padded to a chunk
- * multiple, or -1 for a bound that needs no host lengths. max_seqlen_hint is
+ * multiple, or -1 for a bound that needs no host lengths. max_seqlen is
  * the longest sequence's length, or -1. q/k are always
  * L2-normalized in the kernel and `scale` folded into q. round_v
  * is GDNConvArguments::round_v: true keeps the result bit-identical to the
- * separate conv's v. */
+ * separate conv's v.
+ *
+ * max_seqlen is the longest sequence's tokens where the host knows them (T
+ * for one sequence), and -1 otherwise.
+ *
+ * launches: kAuto with conv_in_chunk_kernels and round_v first tries
+ * causal_conv1d_fn followed by the recurrent kernel, where the problem's
+ * conv_then_prefill_cell allows it and can_run_chunk_gated_delta_rule_recurrent
+ * takes max_seqlen, or by the single
+ * launch, where single_launch_plan covers the problem and
+ * conv_then_prefill_pays_off (gdn_prefill_xe3.cpp) holds, or runs the conv
+ * inside the single launch where conv_in_single_launch_pays_off
+ * (gdn_prefill_single_launch_conv_xe3.h) holds; it decides before the conv
+ * runs. Every other problem runs as above. kTwo needs
+ * conv_in_chunk_kernels and raises where the in-kernel conv would fall back to
+ * the separate conv (a third launch). kSingle runs causal_conv1d_fn followed
+ * by the single launch and raises where single_launch_plan does not cover the
+ * problem. */
 bool can_run_chunk_gated_delta_rule_with_conv(
     const at::Tensor& x,
     const at::Tensor& weight,
@@ -264,7 +301,7 @@ bool can_run_chunk_gated_delta_rule_with_conv(
     const at::Tensor& mixed_ba,
     const at::Tensor& conv_states,
     const at::Tensor& query_start_loc,
-    const std::optional<at::Tensor>& query_start_loc_cpu,
+    const HostSeqOffsets& host_offsets,
     const at::Tensor& output_state,
     int64_t num_k_heads,
     int64_t num_v_heads,
@@ -296,7 +333,9 @@ void chunk_gated_delta_rule_with_conv(
     bool conv_in_chunk_kernels,
     bool round_v,
     int64_t total_virtual,
-    int64_t max_seqlen_hint);
+    int64_t max_seqlen,
+    int64_t longest_seqlen,
+    PrefillLaunches launches = PrefillLaunches::kAuto);
 
 /* Tiny prefills use MTP to avoid two launches and chunk padding. The chunked
  * path costs about the same from 1 to 64 tokens, while MTP grows with every
@@ -309,7 +348,9 @@ void chunk_gated_delta_rule_with_conv(
  * disables, capped at kPrefillRecurrentMaxTokensLimit). max_seqlen is the
  * longest sequence; -1 keeps the chunked path. Callers must first pass
  * can_run_chunk_gated_delta_rule and ensure all sequences are nonempty, and
- * pass the arguments they would give chunk_gated_delta_rule. */
+ * pass the arguments they would give chunk_gated_delta_rule.
+ * has_initial_state ([num_seqs] bool, or null) starts the sequences where it
+ * is false from zeros. */
 inline constexpr int kPrefillRecurrentMaxTokensLimit =
     deepklox::gdn::kMaxSpecTokens;
 
@@ -351,6 +392,7 @@ void chunk_gated_delta_rule_recurrent(
     int64_t max_seqlen,
     bool use_qk_l2norm,
     float scale,
-    const std::optional<FusedGating>& gating = std::nullopt);
+    const std::optional<FusedGating>& gating = std::nullopt,
+    const bool* has_initial_state = nullptr);
 
 } // namespace FLASH_NAMESPACE::gdn_xe3

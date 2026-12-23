@@ -25,6 +25,7 @@ struct Args {
     // T::kSharedApart: the shared expert, one buffer: w13, s13, w2, s2 back to
     // back in the routed tables' layouts (see shared_entry_ptr).
     const uint8_t *shared_expert;
+    const float *bias13; // T::kBiasedRouted: [E, 2I]
   };
   const bf16 *router_w; // [kExperts, H] or null
   const bf16 *sh13;     // shared gate_up [2 Is, H] or null (e4m3 if kSharedMx8)
@@ -33,6 +34,7 @@ struct Args {
   union {
     const bf16 *shg;       // BF16 shared expert gate [H]
     const uint8_t *sh13_s; // T::kSharedMx8: e8m0 scales of sh13
+    const float *bias2;    // T::kBiasedRouted: [E, H]
   };
   // Prepacked [E][K13/64][2I/16][8][16] dwords (K13/32 for kRoutedMx8).
   const uint32_t *w13; // PairRows: plain e2m1 [E, 2I, K13/2]
@@ -53,7 +55,10 @@ struct Args {
   };
   float routed_scaling_factor;
   // T::kSwigluClamp: the limit of the shared expert (infinity: none).
-  float shared_limit;
+  union {
+    float shared_limit;
+    bool is_per_expert; // T::kBiasedRouted: use the GPT-OSS activation
+  };
   const int *ids; // [M, topk] or null for the in-kernel top-k
   union {
     const float *wts;         // [M, topk]
@@ -70,13 +75,25 @@ struct Args {
     int shared_sel; // SigmoidBiasRouter: shared expert on the tokens t with
                     // t % (shared_sel >> 16) == shared_sel & 0xffff; 0: none
   };
-  // Caller-quantized x (MXFP4 [M, H/2], e8m0 [M, H/32]) under T::kGivenX.
-  const uint32_t *xq_in;
+  // Caller-quantized x (MXFP4 [M, H/2], e8m0 [M, H/32]) under T::kGivenX;
+  // otherwise an optional [M] bool padding mask (skips routed experts for
+  // padded rows).
+  union {
+    const uint32_t *xq_in;
+    const bool *is_padding;
+  };
   union {
     const uint8_t *xs_in; // T::kGivenX
     float swiglu_limit;   // T::kSwigluClamp: bf16-rounded limit
   };
 };
+
+template <class T> inline bool is_pad_token(const Args &a, int t) {
+  if constexpr (T::kGivenX)
+    return false;
+  else
+    return a.is_padding && a.is_padding[t];
+}
 
 // The sigmoid router keeps the picks of this rank only (expert parallelism).
 template <class T>

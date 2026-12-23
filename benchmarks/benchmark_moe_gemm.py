@@ -81,9 +81,13 @@ from itertools import accumulate
 from pathlib import Path
 from typing import List, Optional
 
-# The SYCL kernel-name classes of every MoE GEMM launch (runner/moe_launch.hpp,
-# runner/moe_launch.hpp): the device-time pass times exactly these.
-MOE_KERNEL_NAMES = ("GemmCuteName", "MoeDecodeKernelName")
+# The SYCL kernel-name classes of every MoE GEMM launch (runner/moe_launch.hpp, and
+# the mxfp4 down kernels under mxfp4_down/): the device-time pass times exactly these.
+MOE_KERNEL_NAMES = (
+    "GemmCuteName",
+    "MoeDecodeKernelName",
+    "deepklox::moe::mxfp4_down::",
+)
 
 try:
     import benchmarks.moe_gemm_cases as moe_gemm_cases
@@ -910,7 +914,9 @@ def make_bias(case, torch, a_ref=None, b_ref=None):
 class MoeGemmRunner:
     """deepklox.moe_gemm, timed by torch.profiler's own kernel device time."""
 
-    def __init__(self, torch, deepklox, case, a, b, scales, out, hint=None):
+    def __init__(
+        self, torch, deepklox, case, a, b, scales, out, hint=None, num_tokens=None
+    ):
         # The probing API is not exported from deepklox: import it here, so a
         # caller that hands in deepklox (the sanity test) needs no import of its own.
         import deepklox.moe_probe as moe_probe
@@ -919,6 +925,7 @@ class MoeGemmRunner:
         self.moe_probe = moe_probe
         self.a, self.b, self.scales, self.out = a, b, scales, out
         self.hint = hint
+        self.num_tokens = num_tokens  # moe_gemm's bound on every expert's rows
 
     def call(self):
         """The bound deepklox.moe_gemm call, dispatch only."""
@@ -946,6 +953,7 @@ class MoeGemmRunner:
             out=self.out if gate_up_out is None else gate_up_out,
             m_counts=self.scales["counts_dev"],
             uniform_m=self.hint,
+            **({"num_tokens": self.num_tokens} if self.num_tokens is not None else {}),
             **(
                 {"bias": self.scales["bias"]} if self.scales["bias"] is not None else {}
             ),
@@ -1006,13 +1014,20 @@ class MoeGemmRunner:
             if e.device_type == torch.autograd.DeviceType.XPU
             and any(name in e.name for name in MOE_KERNEL_NAMES)
         ]
-        if len(kernels) != iterations:
+        if not kernels or len(kernels) % iterations:
             raise RuntimeError(
                 f"profiler saw {len(kernels)} MoE GEMM kernel events for "
                 f"{iterations} launches; kernel names: "
                 + ", ".join(sorted({e.name[:60] for e in prof.events()})[:8])
             )
-        dev_us = [e.time_range.elapsed_us() for e in kernels]
+        # A launch of several MoE GEMM kernels is
+        # timed from its first kernel's start to its last kernel's end.
+        kernels.sort(key=lambda e: e.time_range.start)
+        per = len(kernels) // iterations
+        dev_us = [
+            kernels[i + per - 1].time_range.end - kernels[i].time_range.start
+            for i in range(0, len(kernels), per)
+        ]
         return Timing(dev_us)
 
     def _measure_span(self, iterations, warmup, flush):

@@ -119,9 +119,7 @@ def flash_mla_with_kvcache(
     if softmax_scale is None:
         softmax_scale = q.shape[-1] ** (-0.5)
 
-    v41_prefill = (
-        is_prefill and q.shape[-1] == 512 and k_cache.shape[-1] == 528
-    )
+    v41_prefill = is_prefill and q.shape[-1] == 512 and k_cache.shape[-1] == 528
     if is_prefill:
         if topk is None:
             raise ValueError("is_prefill requires sparse indices")
@@ -235,9 +233,7 @@ def flash_mla_with_kvcache(
         scheduler_metadata = (
             None if sched_meta is None else sched_meta.tile_scheduler_metadata
         )
-        scheduler_num_splits = (
-            None if sched_meta is None else sched_meta.num_splits
-        )
+        scheduler_num_splits = None if sched_meta is None else sched_meta.num_splits
 
         if topk_length is not None:
             if len(topk_length.shape) != 1 or topk_length.shape[0] != q.shape[0]:
@@ -355,3 +351,57 @@ def flash_mla_sparse_fwd(
     if return_softmax_lse or lse is not None:
         return (results[0], results[1], results[2])
     return results[0]
+
+
+def flash_mla_window_prefill(
+    q: torch.Tensor,  # [s_q, h_q, 576]
+    kv_cache: torch.Tensor,  # [num_blocks, block_size, (1,) 656]
+    block_table: torch.Tensor,  # [>= num_reqs, max_blocks], int32
+    cu_seqlens_q: torch.Tensor,  # [num_reqs + 1], int32
+    seq_lens: torch.Tensor,  # [num_reqs], int32
+    window: int,
+    sm_scale: float,
+    attn_sink: Optional[torch.Tensor] = None,  # [h_q]
+    out: Optional[torch.Tensor] = None,  # [s_q, h_q, 512]
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """
+    Causal sliding-window (dense) MLA prefill over a paged DeepSeek V3.2
+    fp8_ds_mla cache.
+
+    The i-th query row of request r is at position
+    p = seq_lens[r] - (cu_seqlens_q[r + 1] - cu_seqlens_q[r]) + i and attends
+    the keys at positions (p - window, p] of request r, read through
+    block_table. Those keys must already be in the cache. Rows outside
+    cu_seqlens_q are not written.
+
+    Args:
+        q: [s_q, h_q, 576], bfloat16, contiguous; h_q must be 8, 16, 32 or a
+            multiple of 64.
+        kv_cache: [num_blocks, block_size, (1,) 656], uint8 or float8_e4m3fn,
+            with contiguous 656-byte rows; block_size must be a power of 2 and
+            at least 32. Pages may be strided (e.g. BLHNC layer packing):
+            stride(0) >= block_size * 656 and data_ptr / stride(0) 16-byte
+            aligned.
+        block_table: [>= num_reqs, max_blocks], int32.
+        cu_seqlens_q: [num_reqs + 1], int32 query row offsets.
+        seq_lens: [num_reqs], int32 total tokens per request, queries included.
+        window: number of keys each query attends, itself included.
+        sm_scale: softmax scale.
+        attn_sink: optional [h_q] float32, as in flash_mla_sparse_fwd.
+        out: optional [s_q, h_q, 512] bfloat16 output.
+
+    Returns:
+        (output [s_q, h_q, 512] bfloat16, lse [s_q, h_q] float32)
+    """
+    out, lse = _C.mla_window_prefill_fwd(
+        q,
+        kv_cache,
+        block_table,
+        cu_seqlens_q,
+        seq_lens,
+        window,
+        sm_scale,
+        attn_sink,
+        out,
+    )
+    return out, lse

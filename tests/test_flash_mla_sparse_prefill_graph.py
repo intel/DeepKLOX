@@ -142,12 +142,81 @@ def _v41(h_q, extra_fmt):
     return run, (q,), [_roll(indices_rows, extra_rows), shrink_lengths]
 
 
+def _v41_splitk(b, topk, extra_topk, is_prefill):
+    from deepklox import flash_mla_with_kvcache
+
+    block_size, num_blocks, extra_num_blocks = 64, 64, 32
+    h_q = 64
+    q_shape = (1, b, h_q, V41_D_QK) if is_prefill else (b, 1, h_q, V41_D_QK)
+    idx_shape = (1, b, topk) if is_prefill else (b, 1, topk)
+    q = torch.randn(q_shape, dtype=torch.bfloat16) * 0.5
+    packed_kv, _ = _pack_sparse_fp8_kv_deepseek_v41(
+        _make_logical_kv((num_blocks, block_size, 1, V41_D_QK), "v41", "xpu")
+    )
+    n_main = num_blocks * block_size
+    indices = torch.randint(0, n_main, idx_shape, dtype=torch.int32)
+    indices[..., :2] = -1
+
+    packed_extra = extra_indices = extra_topk_length = None
+    if extra_topk > 0:
+        packed_extra, _ = _pack_sparse_fp8_kv_deepseek_v41(
+            _make_logical_kv((extra_num_blocks, block_size, 1, V41_D_QK), "v41", "xpu")
+        )
+        n_extra = extra_num_blocks * block_size
+        xidx_shape = (1, b, extra_topk) if is_prefill else (b, 1, extra_topk)
+        extra_indices = torch.randint(0, n_extra, xidx_shape, dtype=torch.int32)
+        extra_indices[..., 2:4] = n_extra
+
+    len_b = 1 if is_prefill else b
+    topk_length = torch.full((len_b,), topk - 7, dtype=torch.int32)
+    if extra_topk > 0:
+        extra_topk_length = torch.full((len_b,), extra_topk - 35, dtype=torch.int32)
+    attn_sink = torch.randn((h_q,), dtype=torch.float32) * 0.25
+    out = torch.empty(
+        (1, b, h_q, D_V) if is_prefill else (b, 1, h_q, D_V),
+        dtype=torch.bfloat16,
+    )
+
+    def run():
+        flash_mla_with_kvcache(
+            q,
+            packed_kv,
+            None,
+            None,
+            D_V,
+            out=out,
+            softmax_scale=V41_D_QK**-0.5,
+            is_fp8_kvcache=True,
+            indices=indices,
+            attn_sink=attn_sink,
+            extra_k_cache=packed_extra,
+            extra_indices_in_kvcache=extra_indices,
+            topk_length=topk_length,
+            extra_topk_length=extra_topk_length,
+            is_prefill=is_prefill,
+        )
+        return out
+
+    def shrink_lengths():
+        topk_length.sub_(5)
+        if extra_topk_length is not None:
+            extra_topk_length.sub_(17)
+
+    roll_targets = [indices.view(b, topk)]
+    if extra_indices is not None:
+        roll_targets.append(extra_indices.view(b, extra_topk))
+    return run, (q,), [_roll(*roll_targets), shrink_lengths]
+
+
 FEATURES = {
     "bf16_h64": lambda: _bf16(64),
     "bf16_h128": lambda: _bf16(128),
     "v41_mxfp8_h64": lambda: _v41(64, "fp8"),
     "v41_mxfp4_h64": lambda: _v41(64, "mxfp4"),
     "v41_mxfp8_h16": lambda: _v41(16, "fp8"),
+    "v41_mxfp8_h64_splitk_decode_b1": lambda: _v41_splitk(1, 128, 512, False),
+    "v41_mxfp8_h64_splitk_decode_b4_k2048": lambda: _v41_splitk(4, 2048, 0, False),
+    "v41_mxfp8_h64_splitk_prefill_b2": lambda: _v41_splitk(2, 128, 512, True),
 }
 
 

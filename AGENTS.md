@@ -19,7 +19,7 @@ env vars) > `CMakeLists.txt` > `requirements.txt` > `README.md` / `docs/`.
   `uv pip install -r requirements.txt`.
 - `source /opt/intel/oneapi/setvars.sh` before any native build or GPU run.
 - Build: `uv pip install --no-build-isolation -e . -v` (currently targets
-  CRI only).
+  Intel GPU D-Series only).
 - Iterate on one kernel group with `DEEPKLOX_ENABLED_KERNELS=<group>` (see
   `docs/advanced_build_options.md`). Full builds are slow; avoid them unless
   the change touches shared code.
@@ -49,9 +49,11 @@ env vars) > `CMakeLists.txt` > `requirements.txt` > `README.md` / `docs/`.
   is not DeepKLOX specific.
 - Never edit `third-party/`; bump submodules only when explicitly asked (see
   "Submodule" under Shared review rules).
-- New C/C++ files get the Intel header used in `csrc/`:
+- Every newly added source file (C/C++, Python, Shell, CMake; excluding
+  `third-party/`) must include the Intel header:
   `Copyright (C) <year> Intel Corporation, All rights reserved.` +
-  `SPDX-License-Identifier: BSD-3-Clause`. Preserve existing headers.
+  `SPDX-License-Identifier: BSD-3-Clause` (checked by
+  `python3 .github/scripts/license_check.py`). Preserve existing headers.
 - Format with pre-commit (clang-format for C/C++, ruff for Python):
   `pre-commit run --files <changed files>`.
 - Before claiming a kernel change works, build the affected group and run its
@@ -140,6 +142,10 @@ Never trade a rule for speed; ask the user if a violation seems necessary.
 - New ops need a test in `tests/` and, for perf-relevant kernels, a benchmark.
 - Check the op coding rules above on every changed line and report
   findings as `[RULE-ID] path:line`.
+- Check newly added source files (outside `third-party/`) for the Intel
+  copyright and `SPDX-License-Identifier: BSD-3-Clause` header
+  (`python3 .github/scripts/license_check.py`). Always leave an explicit
+  review comment on every newly added file missing either line.
 - Ask to remove comments that carry ticket ids, measured data or background,
   and comments that only restate the code.
 - Hints, not blockers: when the diff adds inline `asm`, ask the author whether
@@ -148,7 +154,8 @@ Never trade a rule for speed; ask the user if a violation seems necessary.
 
 ### Architecture support: Xe3P only
 
-DeepKLOX supports CRI (Xe3P) only. Xe2 (BMG/PVC) is removed; the tag
+DeepKLOX supports Intel GPU D-Series (Xe3P) only.
+Xe2 (BMG/PVC) is removed; the tag
 `xe2-final` keeps the last tree that had it. There is one code path, written
 for Xe3P. **A PR whose diff tells architectures apart in code is blocked from
 merging.**
@@ -239,12 +246,12 @@ bump. Restore the pin with
 2. Build **all** kernel groups with the `ci/ci_env.sh` settings. A change to a
    sycl-tla header touches every translation unit that includes it, and a
    subset build skips the groups that do.
-3. Run the **whole** test suite on a CRI device, on the PR and on current
+3. Run the **whole** test suite on an Intel GPU D-Series device, on the PR and on current
    main, and compare per test (CI scope at least; full scope for the groups
    that use the changed parts). A test that fails only on the PR blocks it.
    Known failures are the ones in `ci/known_issue_ut_skiplist.txt` or failing
    identically on main.
-4. Run the performance harness against main on the same CRI card, for all
+4. Run the performance harness against main on the same Intel GPU D-Series card, for all
    kernels (smoke tier), with both builds made from committed refs:
 
    ```bash

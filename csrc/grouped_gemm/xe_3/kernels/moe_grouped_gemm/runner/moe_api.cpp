@@ -240,14 +240,15 @@ bool moe_prepare_kernel(MoeSetup const &setup, const void *vendor_tm, const char
   const MemoryConfig memory_config = resolve_memory_config(setup.device.memory_config);
   const DeviceClass device_class = setup.device.device_class;
   // This call's memory configuration may differ from setup.device's pre-setup detection: the
-  // memory_config probe override (g_memory_config_override / MOE_MEMORY_CONFIG) is resolved fresh above.
+  // memory_config probe override (g_memory_config_override) is resolved fresh above.
   MoeDevice device = setup.device;
   device.memory_config = memory_config;
   if (const DecodePrepareFn decode = find_decode(dtype);
       decode && !options.force_mid && !options.force_no_mid && decode(setup, vendor_tm, rows, device, prepared)) {
     return true;
   }
-  const Flavor *flavor = select_flavor(dtype, num_experts, N, K, rows, device, error);
+  GreedyKernel kernel;
+  const Flavor *flavor = select_flavor(dtype, num_experts, N, K, rows, device, dims.bias.data != nullptr, &kernel, error);
   if (!flavor) {
     return false;
   }
@@ -267,7 +268,7 @@ bool moe_prepare_kernel(MoeSetup const &setup, const void *vendor_tm, const char
   std::cerr << std::endl;
   }
   #endif
-  return flavor->prepare(setup, vendor_tm, rows, device, prepared, error);
+  return flavor->prepare(setup, vendor_tm, rows, kernel, prepared, error);
 }
 
 } // namespace deepklox::moe

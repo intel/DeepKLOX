@@ -192,7 +192,7 @@ struct FlashKdaParams {
   const T* k;               // [T, H * D]
   const T* v;               // [T, H * D]
   const T* raw_gate;        // [1, >=T, H, D]
-  const float* raw_beta;    // [1, >=T, H]
+  const float* raw_beta;    // [1, >=T, H]; bf16 when FlashKdaConv::beta_bf16
   StateT* recurrent_state;  // [slots, H, V, K]
   int64_t state_stride_0;   // elements between slots
   int num_slots;            // recurrent_state.size(0)
@@ -242,6 +242,39 @@ struct FlashKdaParams {
   // and prefetch adds LSC traffic (measured +1.8% at tp8_b1_t51200).
   // See flash_kda_xe3.cpp for the host-side policy.
   bool gate_prefetch_enable;
+};
+
+// Fused q/k short conv (kConvW taps, SiLU): q/k of FlashKdaParams are then
+// the raw projections. Only the conv instantiations take it, as a separate
+// kernel argument: any field added to FlashKdaParams, even in its padding,
+// slows the plain kernels.
+template <typename T>
+struct FlashKdaConv {
+  // First: at the end its padding measurably slows the conv kernels.
+  int beta_bf16;         // FlashKdaParams::raw_beta holds bf16 logits
+  const T* w;            // [kConvW, w_stride] tap-major
+  int64_t w_stride;
+  int64_t wq_off;        // q channel 0 in w / state
+  int64_t wk_off;
+  const T* state;        // [slots, kConvW - 1, *], read only
+  int64_t slot_stride;
+  int64_t tap_stride;
+  int64_t x_stride;      // q/k row stride (elements)
+  const bool* has_init;  // nullptr: no sequence has history
+};
+
+// The conv argument of a kernel functor: empty without the conv, so the
+// functor of a plain kernel is exactly FlashKdaParams.
+// The kernels take it by value: the address of a kernel argument would keep
+// it in memory rather than in registers.
+template <typename T, bool FusedConv>
+struct FlashKdaConvArg {
+  FlashKdaConv<T> conv() const { return FlashKdaConv<T>{}; }
+};
+template <typename T>
+struct FlashKdaConvArg<T, true> {
+  FlashKdaConv<T> conv_;
+  FlashKdaConv<T> conv() const { return conv_; }
 };
 
 // Pad slots (-1) and out-of-range slots own no state: skip them.
@@ -763,9 +796,65 @@ CUTE_DEVICE void set_a_element(AVector& a, int i, uint16_t bits) {
 #endif
 }
 
+// Block-2D address payload. Widths and pitches are in bytes; `x` is in
+// elements of the message's data size.
+CUTE_DEVICE int* block2d_payload(
+    const void* base,
+    int width_bytes,
+    int height,
+    int pitch_bytes,
+    int x,
+    int block_w,
+    int block_h,
+    int blocks) {
+#ifdef __SYCL_DEVICE_ONLY__
+  return __builtin_IB_subgroup_createBlock2DAddressPayload(
+      reinterpret_cast<long>(base),
+      width_bytes - 1,
+      height - 1,
+      pitch_bytes - 1,
+      x,
+      0,
+      block_w,
+      block_h,
+      blocks);
+#else
+  (void)base, (void)width_bytes, (void)height, (void)pitch_bytes, (void)x;
+  (void)block_w, (void)block_h, (void)blocks;
+  return nullptr;
+#endif
+}
+
+CUTE_DEVICE void block2d_set_base(int* payload, const void* base) {
+#ifdef __SYCL_DEVICE_ONLY__
+  __builtin_IB_subgroup_setBlock2DAddressPayloadBase(
+      payload, reinterpret_cast<long>(base));
+#else
+  (void)payload, (void)base;
+#endif
+}
+
+CUTE_DEVICE void block2d_set_y(int* payload, int y) {
+#ifdef __SYCL_DEVICE_ONLY__
+  __builtin_IB_subgroup_setBlock2DAddressPayloadBlockY(payload, y);
+#else
+  (void)payload, (void)y;
+#endif
+}
+
+CUTE_DEVICE void block2d_set_x(int* payload, int x) {
+#ifdef __SYCL_DEVICE_ONLY__
+  __builtin_IB_subgroup_setBlock2DAddressPayloadBlockX(payload, x);
+#else
+  (void)payload, (void)x;
+#endif
+}
+
 // SLM row pitch of K_hat in bf16 elements: 272 bytes keeps the 16 per-lane
 // row reads of a B fragment on distinct banks.
 static constexpr int kKhPitch = kHeadDim + 8;
+static constexpr int kConvW = 4;
+
 static constexpr int kK1SlmFloats = static_cast<int>(static_cast<size_t>(kChunk * kKhPitch * 2) / sizeof(float));
 
 // ---------------------------------------------------------------------------
@@ -840,6 +929,7 @@ template <
     typename StateT,
     int LoadAhead,
     bool UseSlmKtQt,
+    bool FusedConv,
     class Bar>
 CUTE_DEVICE void k1_tile(
     const FlashKdaParams<T, StateT>& p,
@@ -848,7 +938,9 @@ CUTE_DEVICE void k1_tile(
     int valid,
     int64_t ws_tile,
     Bar&& bar,
-    uint16_t* ktqt_slm = nullptr) {
+    uint16_t* ktqt_slm = nullptr,
+    int seq = -1,
+    const FlashKdaConv<T>* conv = nullptr) {
   using Op = XE_DPAS_TT<8, float, T>;
   using AVec = typename Op::AVector;
   using CVec = typename Op::CVector;
@@ -878,14 +970,20 @@ CUTE_DEVICE void k1_tile(
       reinterpret_cast<uint16_t*>(p.Kr + ws_tile * kChunk * kHeadDim);
 
   // beta for row `lane`. Row r's value is broadcast from lane r below.
-  const float beta_lane =
-      lane < valid
-          ? kda_gate::kda_factor_sigmoid(
-                p.raw_beta
-                    [static_cast<int64_t>(t0 + sycl::min(lane, valid - 1)) *
-                         num_heads +
-                     head_id])
-          : 0.0f;
+  float beta_lane = 0.0f;
+  if (lane < valid) {
+    const int64_t bi =
+        static_cast<int64_t>(t0 + sycl::min(lane, valid - 1)) * num_heads +
+        head_id;
+    // Only the fused conv path takes bf16 logits.
+    const float raw = FusedConv && conv->beta_bf16
+        ? sycl::bit_cast<float>(
+              static_cast<uint32_t>(
+                  reinterpret_cast<const uint16_t*>(p.raw_beta)[bi])
+              << 16)
+        : p.raw_beta[bi];
+    beta_lane = kda_gate::kda_factor_sigmoid(raw);
+  }
 
   // --- One pass: L2 norms, gate, cumsum G and the decayed operands.
   // Tail rows re-read row valid - 1 (so they never touch padding, which may
@@ -925,6 +1023,119 @@ CUTE_DEVICE void k1_tile(
   AVec qt_a[kAtoms][kKeyBlocks];
   AVec kt_a[kAtoms][kKeyBlocks];
   constexpr int kLoadAhead = LoadAhead;
+  // Fused conv pre-pass: convolve the tile's q/k rows into an SLM stash
+  // (k at row r, q at row kChunk + r) so the main loop below keeps the
+  // register footprint of the plain path. The fused paths stash in place
+  // in their Kt/Qt ring slot, whose row r is only overwritten after it is
+  // read; K1' gets 2 * kChunk extra rows after `kh_slm`. The kConvW - 1
+  // rows before t0 come from this sequence, or at its start from the conv
+  // state (zero without history).
+  uint16_t* const conv_stash =
+      ktqt_slm != nullptr ? ktqt_slm : kh_slm + kChunk * kKhPitch;
+  if constexpr (FusedConv) {
+    const FlashKdaConv<T>& cv = *conv;
+    // Like the standalone causal_conv1d: each 2D block message loads the
+    // halo'd window (rows t0 - 3 .. t0 + 16) of 32 channels, lane L holding
+    // channels 32c + L and 32c + 16 + L. The surface spans this sequence
+    // only, so rows before it and past its end read as zero; at the start of
+    // a sequence with history the kConvW - 1 halo rows come from the state.
+    constexpr int kWinRows = kChunk + 4;
+    constexpr int kPairs = kHeadDim / 32;
+    using LoadWin = XE_LOAD_2D<16, kWinRows, 32, 16>;
+    using U16x2 = DevVec<uint16_t, 2>;
+    U16x8 cw_q[kConvW];
+    U16x8 cw_k[kConvW];
+    const uint16_t* const w = reinterpret_cast<const uint16_t*>(cv.w);
+    CUTE_UNROLL
+    for (int i = 0; i < kConvW; ++i) {
+      cw_q[i] = sg_load_u16x8(w + i * cv.w_stride + cv.wq_off + head_off);
+      cw_k[i] = sg_load_u16x8(w + i * cv.w_stride + cv.wk_off + head_off);
+    }
+    const int bos = p.query_start_loc[seq];
+    const int seq_len = p.query_start_loc[seq + 1] - bos;
+    const bool halo_state = t0 - (kConvW - 1) < bos &&
+        (cv.has_init != nullptr && cv.has_init[seq]);
+    const uint16_t* const st =
+        reinterpret_cast<const uint16_t*>(cv.state) +
+        static_cast<int64_t>(p.state_indices[seq]) * cv.slot_stride +
+        head_off + sg.get_local_linear_id();
+    const int pitch = static_cast<int>(cv.x_stride * sizeof(T));
+    const int y0 = t0 - bos - (kConvW - 1);
+    auto win_payload = [&](const uint16_t* in) {
+      const auto addr = reinterpret_cast<uintptr_t>(
+          in + static_cast<int64_t>(bos) * cv.x_stride + head_off);
+      const int mis = static_cast<int>(addr & 63);
+      int* const pl = block2d_payload(
+          reinterpret_cast<const void*>(addr - mis),
+          (kHeadDim * static_cast<int>(sizeof(T)) + mis + 3) & ~3,
+          seq_len,
+          pitch,
+          mis / 2,
+          16,
+          kWinRows,
+          2);
+      block2d_set_y(pl, y0);
+      return pl;
+    };
+    int* const q_pl = win_payload(q_in);
+    int* const k_pl = win_payload(k_in);
+    const int x0q = (reinterpret_cast<uintptr_t>(
+                         q_in + static_cast<int64_t>(bos) * cv.x_stride +
+                         head_off) &
+                     63) / 2;
+    const int x0k = (reinterpret_cast<uintptr_t>(
+                         k_in + static_cast<int64_t>(bos) * cv.x_stride +
+                         head_off) &
+                     63) / 2;
+    auto conv_pair = [&](uint16_t (&x)[2 * kWinRows],
+                         const U16x8 (&cw)[kConvW],
+                         int c,
+                         int64_t wo,
+                         uint16_t* dst) {
+      if (halo_state) {
+        CUTE_UNROLL
+        for (int i = 0; i < kConvW - 1; ++i) {
+          const int row = t0 - (kConvW - 1) + i;
+          if (row < bos) {
+            const uint16_t* const s =
+                st + static_cast<int64_t>(row - bos + kConvW - 1) *
+                         cv.tap_stride +
+                wo + 32 * c;
+            x[i] = s[0];
+            x[kWinRows + i] = s[16];
+          }
+        }
+      }
+      CUTE_UNROLL
+      for (int r = 0; r < kChunk; ++r) {
+        U16x2 out;
+        CUTE_UNROLL
+        for (int b = 0; b < 2; ++b) {
+          float acc = 0.0f;
+          CUTE_UNROLL
+          for (int i = 0; i < kConvW; ++i) {
+            acc += bf16_bits_to_float(x[b * kWinRows + r + i]) *
+                bf16_bits_to_float(cw[i][2 * c + b]);
+          }
+          out[b] = float_to_bf16_bits(acc / (1.0f + sycl::native::exp(-acc)));
+        }
+        slm_store_vec(dst + r * kKhPitch + 32 * c, out);
+      }
+    };
+    CUTE_UNROLL
+    for (int c = 0; c < kPairs; ++c) {
+      uint16_t qx[2 * kWinRows];
+      uint16_t kx[2 * kWinRows];
+      block2d_set_x(q_pl, x0q + 32 * c);
+      block2d_set_x(k_pl, x0k + 32 * c);
+      LoadWin::copy(q_pl, qx);
+      LoadWin::copy(k_pl, kx);
+      conv_pair(qx, cw_q, c, cv.wq_off, conv_stash + kChunk * kKhPitch);
+      conv_pair(kx, cw_k, c, cv.wk_off, conv_stash);
+    }
+    // The stash rows are stored per lane and read back as block rows.
+    bar();
+  }
   CUTE_UNROLL
   for (int r0 = 0; r0 < kChunk; r0 += kLoadAhead) {
     U16x8 q_rows[kLoadAhead];
@@ -932,12 +1143,16 @@ CUTE_DEVICE void k1_tile(
     U16x8 g_rows[kLoadAhead];
     CUTE_UNROLL
     for (int j = 0; j < kLoadAhead; ++j) {
+      const int row = sycl::min(r0 + j, valid - 1);
       const int64_t in_off =
-          static_cast<int64_t>(t0 + sycl::min(r0 + j, valid - 1)) *
-              token_stride +
-          head_off;
-      q_rows[j] = sg_load_u16x8(q_in + in_off);
-      k_rows[j] = sg_load_u16x8(k_in + in_off);
+          static_cast<int64_t>(t0 + row) * token_stride + head_off;
+      if constexpr (FusedConv) {
+        q_rows[j] = slm_load_u16x8(conv_stash + (kChunk + row) * kKhPitch);
+        k_rows[j] = slm_load_u16x8(conv_stash + row * kKhPitch);
+      } else {
+        q_rows[j] = sg_load_u16x8(q_in + in_off);
+        k_rows[j] = sg_load_u16x8(k_in + in_off);
+      }
       g_rows[j] = sg_load_u16x8(g_in + in_off);
     }
     CUTE_UNROLL
@@ -1096,10 +1311,11 @@ CUTE_DEVICE void k1_tile(
   }
 }
 
-template <typename T, typename StateT, int LoadAhead>
+template <typename T, typename StateT, int LoadAhead, bool FusedConv>
 CUTE_DEVICE void flashkda_k1_kernel(
     float* slm_acc,
-    const FlashKdaParams<T, StateT> p) {
+    const FlashKdaParams<T, StateT> p,
+    const FlashKdaConv<T> conv) {
   static_assert(
       std::is_same_v<T, cutlass::bfloat16_t>, "K1' handles bf16 activations");
   using Op = XE_DPAS_TT<8, float, T>;
@@ -1180,9 +1396,10 @@ CUTE_DEVICE void flashkda_k1_kernel(
 
     const int64_t ws_tile =
         static_cast<int64_t>(tile - p.tile_begin) * num_heads + head_id;
-    k1_tile<T, StateT, LoadAhead, false>(
+    k1_tile<T, StateT, LoadAhead, false, FusedConv>(
         p, ctx, t0, valid, ws_tile,
-        [&] { sycl::group_barrier(item.get_group()); });
+        [&] { sycl::group_barrier(item.get_group()); },
+        nullptr, seq, &conv);
 
     // `kh_slm` is rewritten by the next tile of this work-group.
     sycl::group_barrier(item.get_group());
@@ -1582,51 +1799,6 @@ CUTE_DEVICE void static_for(F&& f) {
   static_for_impl(std::make_integer_sequence<int, N>{}, f);
 }
 
-// Block-2D address payload. Widths and pitches are in bytes; `x` is in
-// elements of the message's data size.
-CUTE_DEVICE int* block2d_payload(
-    const void* base,
-    int width_bytes,
-    int height,
-    int pitch_bytes,
-    int x,
-    int block_w,
-    int block_h,
-    int blocks) {
-#ifdef __SYCL_DEVICE_ONLY__
-  return __builtin_IB_subgroup_createBlock2DAddressPayload(
-      reinterpret_cast<long>(base),
-      width_bytes - 1,
-      height - 1,
-      pitch_bytes - 1,
-      x,
-      0,
-      block_w,
-      block_h,
-      blocks);
-#else
-  (void)base, (void)width_bytes, (void)height, (void)pitch_bytes, (void)x;
-  (void)block_w, (void)block_h, (void)blocks;
-  return nullptr;
-#endif
-}
-
-CUTE_DEVICE void block2d_set_base(int* payload, const void* base) {
-#ifdef __SYCL_DEVICE_ONLY__
-  __builtin_IB_subgroup_setBlock2DAddressPayloadBase(
-      payload, reinterpret_cast<long>(base));
-#else
-  (void)payload, (void)base;
-#endif
-}
-
-CUTE_DEVICE void block2d_set_y(int* payload, int y) {
-#ifdef __SYCL_DEVICE_ONLY__
-  __builtin_IB_subgroup_setBlock2DAddressPayloadBlockY(payload, y);
-#else
-  (void)payload, (void)y;
-#endif
-}
 
 template <class AVec, class CVec>
 CUTE_DEVICE AVec c_to_a_bf16(const CVec& c) {
@@ -1758,7 +1930,7 @@ CUTE_DEVICE void flashkda_k2_r8x_kernel(
         for (int i = pid; i < kFusedWindow; i += kFusedProducers) {
           const int lt = w * kFusedWindow + i;
           if (lt < n_tiles) {
-            k1_tile<T, StateT, 4, kFusedSlmKtQt>(
+            k1_tile<T, StateT, 4, kFusedSlmKtQt, false>(
                 p,
                 ctx,
                 bos + lt * kChunk,
@@ -2107,9 +2279,11 @@ static constexpr int kFusedItemCost = 4;
 // last chunk of the previous window, possibly of the previous item).
 // Producers and consumers skip the same tile-less items (pad slots, empty
 // sequences), so their barrier counts match.
-template <typename T, typename StateT, bool Ckpt = false>
+template <typename T, typename StateT, bool FusedConv, bool Ckpt = false>
 CUTE_DEVICE void flashkda_fused_persistent_kernel(
-    const FlashKdaParams<T, StateT> p, uint16_t* kh_slm_base) {
+    const FlashKdaParams<T, StateT> p,
+    uint16_t* kh_slm_base,
+    const FlashKdaConv<T> conv) {
   static_assert(kFusedSlmKtQt);
   using Op = XE_DPAS_TT<8, float, T>;
   using AVec = typename Op::AVector;
@@ -2231,14 +2405,16 @@ CUTE_DEVICE void flashkda_fused_persistent_kernel(
           const int lt = w * kFusedWindow + i;
           if (lt < n_tiles) {
             const int slot = ring_slot(gw, i);
-            k1_tile<T, StateT, 4, kFusedSlmKtQt>(
+            k1_tile<T, StateT, 4, kFusedSlmKtQt, FusedConv>(
                 p,
                 ctx,
                 bos + lt * kChunk,
                 sycl::min(kChunk, seq_len - lt * kChunk),
                 ws_tile0 + slot,
                 [&] { sycl::group_barrier(sg); },
-                ktqt_ring + static_cast<int64_t>(slot * kSlotHalves));
+                ktqt_ring + static_cast<int64_t>(slot * kSlotHalves),
+                seq,
+                &conv);
           }
         }
         sycl::group_barrier(item.get_group());
@@ -2536,7 +2712,7 @@ CUTE_DEVICE void flashkda_fused_persistent_kernel(
 // ---------------------------------------------------------------------------
 template <int Grf>
 class FlashKdaTilePrefixKernel;
-template <typename T, typename StateT, int Grf, int LoadAhead>
+template <typename T, typename StateT, int Grf, int LoadAhead, bool FusedConv>
 class FlashKdaK1Kernel;
 template <typename T, typename StateT, int VB, int KrMode, bool Ckpt>
 class FlashKdaK2Kernel;
@@ -2636,51 +2812,71 @@ void launch_fused_parts(
     }
 
     void operator()(sycl::nd_item<3>) const {
-          float* slm = deepklox::scratch_ptr<float>();
-          flashkda_k2_r8x_kernel<T, StateT, Parts, true, Ckpt>(
-              p,
-              reinterpret_cast<uint16_t*>(slm));
+      float* slm = deepklox::scratch_ptr<float>();
+      flashkda_k2_r8x_kernel<T, StateT, Parts, true, Ckpt>(
+          p, reinterpret_cast<uint16_t*>(slm));
     }
   };
   deepklox::nd_launch<FlashKdaFusedKernel<T, StateT, Parts, Ckpt>>(
       queue, sycl::nd_range<3>{global * local, local}, Kernel{p});
 }
 
-template <typename T, typename StateT, bool Ckpt>
+template <typename T, typename StateT, bool FusedConv, bool Ckpt>
 class FlashKdaFusedPersistentKernel;
 
 // Single-launch FlashKDA on `groups` persistent work-groups, each running K1'
 // and the R8 recurrence for its chain of (sequence, head) items.
 template <int GrfSize, bool Ckpt, typename T, typename StateT>
 void launch_fused_persistent(
-    sycl::queue& queue, const FlashKdaParams<T, StateT>& p, int groups) {
+    sycl::queue& queue,
+    const FlashKdaParams<T, StateT>& p,
+    int groups,
+    const FlashKdaConv<T>* conv) {
   namespace syclex = sycl::ext::oneapi::experimental;
   namespace intelex = sycl::ext::intel::experimental;
   sycl::range<3> local(
       1, 1, K2R8Shape<1>::work_group_size + kFusedProducers * kSubGroupSize);
   sycl::range<3> global(1, static_cast<size_t>(groups), 1);
-  struct Kernel {
-    FlashKdaParams<T, StateT> p;
+  auto go = [&](auto conv_tag) {
+    constexpr bool FusedConv = decltype(conv_tag)::value;
+    struct Kernel : FlashKdaConvArg<T, FusedConv> {
+      FlashKdaParams<T, StateT> p;
 
-    auto get(syclex::properties_tag) const {
-      return syclex::properties{
-          syclex::sub_group_size<cute::detail::subgroup_size>,
-          DEEPKLOX_GRF_PROP(GrfSize),
-          syclex::work_group_scratch_size(
-              (kK1SlmFloats * kFusedProducers +
-               kFusedRing * kChunk * kKhPitch) *
-              sizeof(float))};
-    }
+      auto get(syclex::properties_tag) const {
+        return syclex::properties{
+            syclex::sub_group_size<cute::detail::subgroup_size>,
+            DEEPKLOX_GRF_PROP(GrfSize),
+            syclex::work_group_scratch_size(
+                (kK1SlmFloats * kFusedProducers +
+                 kFusedRing * kChunk * kKhPitch) *
+                sizeof(float))};
+      }
 
-    void operator()(sycl::nd_item<3>) const {
-          float* slm = deepklox::scratch_ptr<float>();
-          flashkda_fused_persistent_kernel<T, StateT, Ckpt>(
-              p,
-              reinterpret_cast<uint16_t*>(slm));
+      void operator()(sycl::nd_item<3>) const {
+        float* slm = deepklox::scratch_ptr<float>();
+        flashkda_fused_persistent_kernel<T, StateT, FusedConv, Ckpt>(
+            p, reinterpret_cast<uint16_t*>(slm), this->conv());
+      }
+    };
+    static_assert(FusedConv ||
+                  sizeof(Kernel) == sizeof(FlashKdaParams<T, StateT>));
+    Kernel kernel{};
+    kernel.p = p;
+    if constexpr (FusedConv) {
+      kernel.conv_ = *conv;
     }
+    deepklox::nd_launch<
+        FlashKdaFusedPersistentKernel<T, StateT, FusedConv, Ckpt>>(
+        queue, sycl::nd_range<3>{global * local, local}, kernel);
   };
-  deepklox::nd_launch<FlashKdaFusedPersistentKernel<T, StateT, Ckpt>>(
-      queue, sycl::nd_range<3>{global * local, local}, Kernel{p});
+  // The host never sets both conv and checkpoints (flash_kda_xe3 checks).
+  if constexpr (!Ckpt) {
+    if (conv != nullptr) {
+      go(std::true_type{});
+      return;
+    }
+  }
+  go(std::false_type{});
 }
 
 // Work-groups per head for the R8x K2': see kK2R8QuarterMaxHeads.
@@ -2720,29 +2916,51 @@ inline int k1_load_ahead(int batch_size, int num_heads) {
 }
 
 template <int GrfSize, int K1Grf, int LoadAhead, typename T, typename StateT>
-void launch_k1_grf(sycl::queue& queue, const FlashKdaParams<T, StateT>& p) {
+void launch_k1_grf(
+    sycl::queue& queue,
+    const FlashKdaParams<T, StateT>& p,
+    const FlashKdaConv<T>* conv) {
   namespace syclex = sycl::ext::oneapi::experimental;
   namespace intelex = sycl::ext::intel::experimental;
   const int tile_groups = std::min(p.tile_end - p.tile_begin, kK1MaxTileGroups);
   sycl::range<3> local(1, 1, kSubGroupSize);
   sycl::range<3> global(1, static_cast<size_t>(tile_groups) * p.num_heads, 1);
-  struct Kernel {
-    FlashKdaParams<T, StateT> p;
+  auto go = [&](auto conv_tag) {
+    constexpr bool FusedConv = decltype(conv_tag)::value;
+    struct Kernel : FlashKdaConvArg<T, FusedConv> {
+      FlashKdaParams<T, StateT> p;
 
-    auto get(syclex::properties_tag) const {
-      return syclex::properties{
-          syclex::sub_group_size<cute::detail::subgroup_size>,
-          DEEPKLOX_GRF_PROP(K1Grf),
-          syclex::work_group_scratch_size(kK1SlmFloats * sizeof(float))};
-    }
+      auto get(syclex::properties_tag) const {
+        return syclex::properties{
+            syclex::sub_group_size<cute::detail::subgroup_size>,
+            DEEPKLOX_GRF_PROP(K1Grf),
+            syclex::work_group_scratch_size(
+                kK1SlmFloats * (FusedConv ? 3 : 1) * sizeof(float))};
+      }
 
-    void operator()(sycl::nd_item<3>) const {
-          float* slm = deepklox::scratch_ptr<float>();
-          flashkda_k1_kernel<T, StateT, LoadAhead>(slm, p);
+      void operator()(sycl::nd_item<3>) const {
+        float* slm = deepklox::scratch_ptr<float>();
+        flashkda_k1_kernel<T, StateT, LoadAhead, FusedConv>(slm, p,
+                                                            this->conv());
+      }
+    };
+    static_assert(FusedConv ||
+                  sizeof(Kernel) == sizeof(FlashKdaParams<T, StateT>));
+    Kernel kernel{};
+    kernel.p = p;
+    if constexpr (FusedConv) {
+      kernel.conv_ = *conv;
     }
+    deepklox::nd_launch<FlashKdaK1Kernel<T, StateT, K1Grf, LoadAhead, FusedConv>>(
+        queue, sycl::nd_range<3>{global * local, local}, kernel);
   };
-  deepklox::nd_launch<FlashKdaK1Kernel<T, StateT, K1Grf, LoadAhead>>(
-      queue, sycl::nd_range<3>{global * local, local}, Kernel{p});
+  // The fused q/k conv is a separate instantiation so the plain K1' keeps
+  // its registers.
+  if (conv != nullptr) {
+    go(std::true_type{});
+  } else {
+    go(std::false_type{});
+  }
 }
 
 // K1' fits in 256 registers, which doubles its threads per XVE; `k1_grf`
@@ -2750,26 +2968,32 @@ void launch_k1_grf(sycl::queue& queue, const FlashKdaParams<T, StateT>& p) {
 // slower than 512 (more instructions outweigh the occupancy, 2026-09).
 template <int GrfSize, int LoadAhead, typename T, typename StateT>
 void launch_k1_ahead(
-    sycl::queue& queue, const FlashKdaParams<T, StateT>& p, int k1_grf) {
+    sycl::queue& queue,
+    const FlashKdaParams<T, StateT>& p,
+    int k1_grf,
+    const FlashKdaConv<T>* conv) {
   if constexpr (GrfSize > kK1GrfSize) {
     if (k1_grf == kK1GrfSize) {
-      launch_k1_grf<GrfSize, kK1GrfSize, LoadAhead>(queue, p);
+      launch_k1_grf<GrfSize, kK1GrfSize, LoadAhead>(queue, p, conv);
       return;
     }
   }
-  launch_k1_grf<GrfSize, GrfSize, LoadAhead>(queue, p);
+  launch_k1_grf<GrfSize, GrfSize, LoadAhead>(queue, p, conv);
 }
 
 template <int GrfSize, typename T, typename StateT>
 void launch_k1(
-    sycl::queue& queue, const FlashKdaParams<T, StateT>& p, int k1_grf) {
+    sycl::queue& queue,
+    const FlashKdaParams<T, StateT>& p,
+    int k1_grf,
+    const FlashKdaConv<T>* conv) {
   const int load_ahead = k1_load_ahead(p.batch_size, p.num_heads);
   if (load_ahead == 4) {
-    launch_k1_ahead<GrfSize, 4>(queue, p, k1_grf);
+    launch_k1_ahead<GrfSize, 4>(queue, p, k1_grf, conv);
   } else if (load_ahead == 2) {
-    launch_k1_ahead<GrfSize, 2>(queue, p, k1_grf);
+    launch_k1_ahead<GrfSize, 2>(queue, p, k1_grf, conv);
   } else {
-    launch_k1_ahead<GrfSize, 1>(queue, p, k1_grf);
+    launch_k1_ahead<GrfSize, 1>(queue, p, k1_grf, conv);
   }
 }
 // K2' for a call that runs in one pass. The 16-row K2' has no tile range, so
@@ -2841,7 +3065,8 @@ void flash_kda_launch_impl(
     const FlashKdaParams<T, StateT>& p,
     int k1_grf,
     bool fused,
-    int persistent_groups) {
+    int persistent_groups,
+    const FlashKdaConv<T>* conv) {
   static_assert(
       cute::detail::subgroup_size == kSubGroupSize,
       "FlashKDA kernels assume 16-lane sub-groups");
@@ -2853,7 +3078,7 @@ void flash_kda_launch_impl(
   }
 
   if (fused && persistent_groups > 0) {
-    launch_fused_persistent<GrfSize, Ckpt>(queue, p, persistent_groups);
+    launch_fused_persistent<GrfSize, Ckpt>(queue, p, persistent_groups, conv);
     return;
   }
 
@@ -2878,7 +3103,7 @@ void flash_kda_launch_impl(
   if (p.segment_tiles <= 0 || p.segment_tiles >= p.tile_bound) {
     pass.tile_begin = 0;
     pass.tile_end = p.tile_bound;
-    launch_k1<GrfSize>(queue, pass, k1_grf);
+    launch_k1<GrfSize>(queue, pass, k1_grf, conv);
     launch_k2_one_pass<GrfSize, Ckpt>(queue, pass);
     return;
   }
@@ -2887,7 +3112,7 @@ void flash_kda_launch_impl(
     pass.tile_end = p.tile_bound - begin > p.segment_tiles
                         ? begin + p.segment_tiles
                         : p.tile_bound;
-    launch_k1<GrfSize>(queue, pass, k1_grf);
+    launch_k1<GrfSize>(queue, pass, k1_grf, conv);
     launch_k2_r8x<GrfSize, Ckpt, T, StateT>(queue, pass);
   }
 }
@@ -2900,13 +3125,14 @@ void flash_kda_launch(
     const FlashKdaParams<T, StateT>& p,
     int k1_grf = GrfSize,
     bool fused = false,
-    int persistent_groups = 0) {
+    int persistent_groups = 0,
+    const FlashKdaConv<T>* conv = nullptr) {
   if (p.checkpoint_every > 0) {
     flash_kda_launch_impl<GrfSize, true>(
-        queue, p, k1_grf, fused, persistent_groups);
+        queue, p, k1_grf, fused, persistent_groups, conv);
   } else {
     flash_kda_launch_impl<GrfSize, false>(
-        queue, p, k1_grf, fused, persistent_groups);
+        queue, p, k1_grf, fused, persistent_groups, conv);
   }
 }
 

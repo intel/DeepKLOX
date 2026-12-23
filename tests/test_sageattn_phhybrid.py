@@ -418,7 +418,14 @@ def _check_fallback(q, k, v, layout, method, selected, **options):
         smooth_v=options.get("fallback_smooth_v", True),
     )
     gathered = actual.index_select(head_axis, index)
-    assert torch.equal(gathered, expected)
+    # Mapped and standalone V2 calls can use different normalization denominators.
+    # Compare with mixed tolerances; retain the FP32 accuracy gates below.
+    torch.testing.assert_close(
+        _hnd(gathered, layout).float(),
+        _hnd(expected, layout).float(),
+        rtol=0.02,
+        atol=0.01,
+    )
     reference = _reference(*[_hnd(t, layout).cpu() for t in compact])
     output = _hnd(gathered, layout).cpu().float()
     relative_l2 = (output - reference).flatten(2).norm(dim=-1) / reference.flatten(

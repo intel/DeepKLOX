@@ -77,6 +77,10 @@ def pack_moe_scales_xe3(
       * B surface: per-expert stripe of ``padded_scale_n * scale_k_store``;
         element (col, ks) sits at ``col + ks * padded_scale_n``.
 
+    fp8_block (float32, group_k == group_n == XE3_FP8_BLOCK_GROUP) is not
+    packed: the logical grids come back contiguous, [total_m, ceil(K/128)]
+    and [E, ceil(N/128), ceil(K/128)], the layout moe_gemm reads for it.
+
     Tensor path (fp8 per-token A / per-expert B): scale_k_store == 2 with the
     single scale duplicated across both K slots, padded_scale_n == 64 with the
     per-expert scale broadcast across the whole stripe. The packed A surface is
@@ -207,6 +211,11 @@ def pack_moe_scales_xe3(
         if gate_up:
             b_logical = _interleave_gate_up(b_logical)
         b_u8 = _as_store(b_logical)
+
+    if (not is_tensor and scale_dtype == torch.float32
+            and group_k == XE3_FP8_BLOCK_GROUP and group_n == XE3_FP8_BLOCK_GROUP):
+        # fp8_block: moe_gemm reads the logical row-major layout as is.
+        return a_u8, b_u8
 
     # --- A surface -----------------------------------------------------------
     a_blocks = []

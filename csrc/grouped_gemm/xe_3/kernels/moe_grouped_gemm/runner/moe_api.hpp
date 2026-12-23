@@ -65,8 +65,8 @@ namespace deepklox::moe {
 // What the host selection reads from the per-expert row counts, in one scan (moe_row_stats).
 // Null counts: uniform M 0, kPlanUnknownRows for the rest (keeps the plan and handout off).
 constexpr int kPlanUnknownRows = std::numeric_limits<int>::max();
-// A dynamic-M launch with no expert above this many rows is a decode launch (is_decode_launch).
-constexpr int kDecodePlanMaxRows = 128;
+// The most rows an expert (or a launch) holds in decode (is_decode_launch, moe_decode_choice).
+constexpr int kDecodeMaxRows = 128;
 
 struct MoeRowStats {
   static constexpr int kTileRows = 256;
