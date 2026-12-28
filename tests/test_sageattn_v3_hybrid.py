@@ -1036,5 +1036,6 @@ def test_hybrid_rectangular_rejects_oversized_kv(head_dim):
     with pytest.raises(ValueError, match="Skv=.*past the longest sequence"):
         sageattn_v3_hybrid(q, kv, kv)
     with pytest.raises(RuntimeError, match="longest sequence"):
-        _si._C.sageattn_v3_hybrid(q, kv, kv, torch.empty_like(q), False,
-                                 torch.empty(0, device=q.device), -1)
+        torch.ops.deepklox.sageattn_v3_hybrid(
+            q, kv, kv, torch.empty_like(q), False,
+            torch.empty(0, device=q.device), -1)

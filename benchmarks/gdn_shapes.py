@@ -5,11 +5,15 @@
   set      Hk  Hv          prefill B x S        decode B x T          gating
   tp4       4  12          1 x 4096             1, 64, 256 x 1        fused
   tp2       8  24          1 x 32768            10 x 4                fused
+  qwen38    8  24          1 x 8192, 32768      2-20 x 1              fused
+  qwen38-mtp 8 24          none                 2-32 x 4              fused
   fused    16  32/48/128   1-64 x 1-32768 (*)   1-1024 x 1 (*)        fused
 
 (*) every power of two in the range.
 
-tp4 and tp2 are Qwen3.8-Flash-Next on one card at TP4 and TP2. fused is
+tp4 and tp2 are Qwen3.8-Flash-Next on one card at TP4 and TP2. qwen38 and
+qwen38-mtp are the batch sizes of its model profile (decode steps; MTP steps of
+4 tokens per sequence), for the benchmark's "stream" op. fused is
 benchmark_op_gdn.py's --sweep grid, which the op benchmark still keeps as its
 own constants until it reads them here
 (tests/gdn/test_gdn_shapes.py holds the two equal). K = V = 128 and conv width 4
@@ -44,6 +48,26 @@ SHAPE_SETS = {
     for s in (
         ShapeSet("tp4", 4, (12,), (1,), (4096,), (1, 64, 256), (1,), "fused"),
         ShapeSet("tp2", 8, (24,), (1,), (32768,), (10,), (4,), "fused"),
+        ShapeSet(
+            "qwen38",
+            8,
+            (24,),
+            (1,),
+            (8192, 32768),
+            (2, 3, 8, 13, 14, 16, 20),
+            (1,),
+            "fused",
+        ),
+        ShapeSet(
+            "qwen38-mtp",
+            8,
+            (24,),
+            (),
+            (),
+            (2, 4, 5, 12, 16, 19, 20, 22, 24, 28, 30, 32),
+            (4,),
+            "fused",
+        ),
         # B 1-64, S 1-32768, decode B 1-1024.
         ShapeSet(
             "fused", 16, (32, 48, 128), _POW2[:7], _POW2, _POW2[:11], (1,), "fused"

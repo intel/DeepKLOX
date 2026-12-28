@@ -269,54 +269,35 @@ echo "[PYTEST_PLAN_SUMMARY] main_existing=${main_file_count} pr_added=${pr_file_
 
 runnable_files=()
 collected_nodes=0
-file_index=0
+collect_log="${LOG_ROOT}/ci_ut_collect_raw.txt"
+echo "[INFO][COLLECT_START] mode=all files=${file_total} log=${collect_log}"
+collect_rc=0
+timeout --signal=TERM --kill-after=8s "${COLLECTION_TIMEOUT_SECONDS}s" \
+    "${PYTHON_BIN}" -P -m pytest --import-mode=append --collect-only -x -q -s --color=no \
+    "${test_files[@]}" > "${collect_log}" 2>&1 || collect_rc=$?
+if (( collect_rc != 0 )); then
+    if (( collect_rc == 124 || collect_rc == 137 )); then
+        file_status=COLLECT_TIMEOUT
+        file_collect_timeout=1
+    else
+        file_status=COLLECT_FAIL
+        file_collect_fail=1
+    fi
+    printf '%s\t%s\t0\t0\t0\t%s\n' "${TESTS_ROOT}" "${file_status}" "${collect_rc}" >> "${LOG_ROOT}/ut_file_status.tsv"
+    echo "[ERROR][COLLECT_ERROR] status=${file_status} rc=${collect_rc} log=${collect_log}" | tee -a "${LOG_ROOT}/ut.log"
+    tail -n 40 "${collect_log}"
+    test_files=()
+fi
+
 for test_file in "${test_files[@]}"; do
-    file_index=$((file_index + 1))
-    echo "[INFO][COLLECT_START] index=${file_index}/${file_total} file=${test_file}"
-    collect_log="${LOG_ROOT}/collect_by_file/${test_file}.log"
-    mkdir -p "$(dirname "${collect_log}")"
-    : > "${collect_log}"
-
-    set +e
-    timeout --signal=TERM --kill-after=8s "${COLLECTION_TIMEOUT_SECONDS}s" \
-        "${PYTHON_BIN}" -P -m pytest --import-mode=append --collect-only -q -s --color=no \
-        "${test_file}" > "${collect_log}" 2>&1
-    collect_rc=${PIPESTATUS[0]}
-    set -e
-    printf '\n[INFO][COLLECT_LOG] file=%s\n' "${test_file}" >> "${LOG_ROOT}/ci_ut_collect_raw.txt"
-    cat "${collect_log}" >> "${LOG_ROOT}/ci_ut_collect_raw.txt"
-
-    nodeids=()
-    while IFS= read -r nodeid; do
-        [[ -n "${nodeid}" ]] && nodeids+=("${nodeid}")
-    done < <(awk -v prefix="${test_file}::" 'index($0, prefix) == 1 { print }' "${collect_log}")
+    file_prefix="${LOG_ROOT}/collect_by_file/${test_file}"
+    mkdir -p "$(dirname "${file_prefix}")"
+    mapfile -t nodeids < <(awk -v prefix="${test_file}::" 'index($0, prefix) == 1' "${collect_log}")
     for nodeid in "${nodeids[@]}"; do
         printf '%s\n' "${nodeid}" >> "${LOG_ROOT}/ci_ut_list.txt"
     done
     collected_nodes=$((collected_nodes + ${#nodeids[@]}))
-    printf '[INFO][COLLECT_FILE] file=%s nodes=%s rc=%s log=%s\n' "${test_file}" "${#nodeids[@]}" "${collect_rc}" "${collect_log}" | tee -a "${LOG_ROOT}/ut.log"
-
-    if [[ "${collect_rc}" -eq 124 || "${collect_rc}" -eq 137 ]]; then
-        file_status=COLLECT_TIMEOUT
-        file_collect_timeout=$((file_collect_timeout + 1))
-        for nodeid in "${nodeids[@]}"; do record_case "${nodeid}" NOT_RUN 0 125 "${test_file}"; done
-        file_row="${test_file}\t${file_status}\t${#nodeids[@]}\t0\t0\t${collect_rc}"
-        printf '%b\n' "${file_row}" >> "${LOG_ROOT}/ut_file_status.tsv"
-        echo "[INFO][COLLECT_ERROR] status=${file_status} file=${test_file} log=${collect_log}" | tee -a "${LOG_ROOT}/ut.log"
-        tail -n 40 "${collect_log}"
-        write_summary
-        continue
-    elif [[ "${collect_rc}" -ne 0 && "${collect_rc}" -ne 5 ]]; then
-        file_status=COLLECT_FAIL
-        file_collect_fail=$((file_collect_fail + 1))
-        for nodeid in "${nodeids[@]}"; do record_case "${nodeid}" NOT_RUN 0 125 "${test_file}"; done
-        file_row="${test_file}\t${file_status}\t${#nodeids[@]}\t0\t0\t${collect_rc}"
-        printf '%b\n' "${file_row}" >> "${LOG_ROOT}/ut_file_status.tsv"
-        echo "[INFO][COLLECT_ERROR] status=${file_status} file=${test_file} log=${collect_log}" | tee -a "${LOG_ROOT}/ut.log"
-        tail -n 40 "${collect_log}"
-        write_summary
-        continue
-    elif (( ${#nodeids[@]} == 0 )); then
+    if (( ${#nodeids[@]} == 0 )); then
         file_status=NO_TESTS
         file_skip=$((file_skip + 1))
         file_row="${test_file}\t${file_status}\t0\t0\t0\t${collect_rc}"
@@ -328,8 +309,8 @@ for test_file in "${test_files[@]}"; do
 
     runnable_nodeids=()
     deselect_args=()
-    runnable_list="${collect_log%.log}.runnable"
-    deselect_list="${collect_log%.log}.deselect"
+    runnable_list="${file_prefix}.runnable"
+    deselect_list="${file_prefix}.deselect"
     : > "${runnable_list}"
     : > "${deselect_list}"
     known_in_file=0
@@ -370,7 +351,7 @@ for test_file in "${test_files[@]}"; do
     write_summary
 done
 
-echo "[INFO][COLLECT_SUMMARY] mode=per_file files=${file_total} collected_nodes=${collected_nodes} runnable_files=${#runnable_files[@]} known_issue_skipped=${ut_known_issue_skip} collect_timeout=${file_collect_timeout} collect_fail=${file_collect_fail} selected_file_missing=${missing_selected_files} list=${LOG_ROOT}/ci_ut_list.txt" | tee -a "${LOG_ROOT}/ut.log"
+echo "[INFO][COLLECT_SUMMARY] mode=all files=${file_total} collected_nodes=${collected_nodes} runnable_files=${#runnable_files[@]} known_issue_skipped=${ut_known_issue_skip} collect_timeout=${file_collect_timeout} collect_fail=${file_collect_fail} selected_file_missing=${missing_selected_files} list=${LOG_ROOT}/ci_ut_list.txt" | tee -a "${LOG_ROOT}/ut.log"
 
 file_index=0
 for test_file in "${runnable_files[@]}"; do
@@ -493,7 +474,7 @@ result_skip=$((ut_skip + ut_xfailed + ut_known_issue_skip))
 missing_summaries=$((file_collect_timeout + file_collect_fail + file_timeout + files_with_missing_results))
 printf '\n======================================\nSUMMARY\n======================================\n' | tee -a "${LOG_ROOT}/ut.log"
 grep -F '[INFO][FILE_RESULT]' "${LOG_ROOT}/ut.log" || true
-echo "[INFO][COLLECT_SUMMARY] mode=per_file files=${file_total} collected_nodes=${collected_nodes} runnable_files=${#runnable_files[@]} known_issue_skipped=${ut_known_issue_skip} collect_timeout=${file_collect_timeout} collect_fail=${file_collect_fail} list=${LOG_ROOT}/ci_ut_list.txt" | tee -a "${LOG_ROOT}/ut.log"
+echo "[INFO][COLLECT_SUMMARY] mode=all files=${file_total} collected_nodes=${collected_nodes} runnable_files=${#runnable_files[@]} known_issue_skipped=${ut_known_issue_skip} collect_timeout=${file_collect_timeout} collect_fail=${file_collect_fail} list=${LOG_ROOT}/ci_ut_list.txt" | tee -a "${LOG_ROOT}/ut.log"
 printf '[INFO][CI_RESULT] total=%d pass=%d fail=%d skip=%d timeout=%d not_run=%d missing_summaries=%d known_issue_skip=%d selected_file_missing=%d files=%d file_pass=%d file_fail=%d\n' \
     "${result_total}" "${result_pass}" "${result_fail}" "${result_skip}" "${ut_timeout}" "${ut_not_run}" "${missing_summaries}" "${ut_known_issue_skip}" "${missing_selected_files}" "${file_total}" "${file_pass}" "${file_fail}" | tee -a "${LOG_ROOT}/ut.log"
 "${PYTHON_BIN}" - "${LOG_ROOT}" "${COLLECTION_TIMEOUT_SECONDS}" <<'PY' | tee "${LOG_ROOT}/fail.log" | tee -a "${LOG_ROOT}/ut.log"
@@ -532,7 +513,7 @@ for row in (root / "ut_file_status.tsv").read_text().splitlines():
     columns = row.split("\t")
     filename, status = columns[:2]
     if status in {"COLLECT_FAIL", "COLLECT_TIMEOUT"}:
-        log = root / "collect_by_file" / f"{filename}.log"
+        log = root / "ci_ut_collect_raw.txt"
         reason = (
             f"collection timeout {collect_timeout}s"
             if status == "COLLECT_TIMEOUT"

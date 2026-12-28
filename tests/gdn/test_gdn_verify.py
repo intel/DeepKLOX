@@ -16,7 +16,7 @@ import pytest
 import torch
 
 from ..utils import get_scope_params
-from .reference_delta_rule import qk_l2norm, verify_delta_rule
+from .reference_delta_rule import gdn_gates, qk_l2norm, verify_delta_rule
 from deepklox import _C
 from deepklox.gdn_interface import (
     gated_delta_rule_verify,
@@ -41,6 +41,10 @@ FULL_SCOPE_PARAMS = {
     "test_prepared_verify_tensor_preserves_accepted_state": {"width": [1, 4]},
     "test_verify_chain_matches_sequential_reference": {
         "width": [1, 2, 3, 4, 5, 6, 7, 8],
+        "varlen": [False, True],
+    },
+    "test_precomputed_gates_chain_matches_sequential_reference": {
+        "width": [1, 2, 3, 4, 6, 8],
         "varlen": [False, True],
     },
     "test_verify_chain_shapes": {
@@ -84,6 +88,10 @@ FULL_SCOPE_PARAMS = {
 CI_SCOPE_PARAMS = {
     "test_prepared_verify_tensor_preserves_accepted_state": {"width": [4]},
     "test_verify_chain_matches_sequential_reference": {
+        "width": [4, 8],
+        "varlen": [True],
+    },
+    "test_precomputed_gates_chain_matches_sequential_reference": {
         "width": [4, 8],
         "varlen": [True],
     },
@@ -316,10 +324,15 @@ def run_chain(
     seed=0,
     state_dtype=torch.float32,
     rowwise=False,
+    precomputed_gates=False,
+    gate_edges=False,
 ):
     """Worst output and state error over the chain. By default relative to the
     tensor's largest reference value; ``rowwise`` divides each output element
-    by |S row| * |q| and each state row's L2 error by that row's norm."""
+    by |S row| * |q| and each state row's L2 error by that row's norm.
+    ``precomputed_gates`` passes the op the float32 g and beta of the same raw
+    gates instead of the raw gates; ``gate_edges`` puts raw gates at +-inf, so
+    g and beta are exactly 0 or 1 there, in the reference too."""
     c = Chain(B, width, H, HV, V, seed, state_dtype)
     scale = 1.0 / math.sqrt(K) if l2norm else 0.02
     if inactive:
@@ -339,22 +352,33 @@ def run_chain(
         n = int(cu[-1])
         q, k, v, a, b = c.inputs(n)
         shape = (1, n) if varlen else (B, width)
+        if gate_edges:
+            for x in (a, b):
+                r = torch.rand(x.shape, device="xpu")
+                x[r < 0.25] = float("inf")
+                x[r > 0.75] = float("-inf")
+        if precomputed_gates:
+            gate_a, gate_b = gdn_gates(a, b, c.A_log, c.dt_bias)
+            A_log = dt_bias = None
+        else:
+            gate_a, gate_b, A_log, dt_bias = a, b, c.A_log, c.dt_bias
         out = gated_delta_rule_verify(
             q.view(*shape, H, K),
             k.view(*shape, H, K),
             v.view(*shape, HV, V),
             c.state,
             c.slots,
-            c.A_log,
-            a.view(*shape, HV),
-            c.dt_bias,
-            b.view(*shape, HV),
+            A_log,
+            gate_a.view(*shape, HV),
+            dt_bias,
+            gate_b.view(*shape, HV),
             scale=scale,
             verify_state=c.log,
             log_slots=c.log_slots,
             num_replay=c.replay,
             cu_seqlens=cu if varlen else None,
             use_qk_l2norm=l2norm,
+            use_fused_gdn_gating=not precomputed_gates,
         ).view(n, HV, V)
         # A sequence without tokens this step keeps its pending replay.
         replay = c.replay.cpu().clone()
@@ -429,6 +453,66 @@ def test_verify_chain_matches_sequential_reference(width, varlen, HV):
         inactive=[2],
     )
     # bf16 outputs; fp32 state against fp64.
+    assert worst_o < 1e-2
+    assert worst_s < 1e-5
+
+
+_SP = SCOPE_PARAMS["test_precomputed_gates_chain_matches_sequential_reference"]
+
+
+@pytest.mark.parametrize("width", _SP["width"])
+@pytest.mark.parametrize("varlen", _SP["varlen"])
+@pytest.mark.parametrize("HV", [8, 24])
+@pytest.mark.parametrize(
+    "state_dtype", [torch.float32, torch.bfloat16], ids=["fp32", "bf16"]
+)
+def test_precomputed_gates_chain_matches_sequential_reference(
+    width, varlen, HV, state_dtype
+):
+    """Float32 g and beta in a / b, no A_log and dt_bias: the chains of the fused
+    fp32 and bf16 state tests, on both kernels."""
+    steps = 5
+    bf16_state = state_dtype == torch.bfloat16
+    worst_o, worst_s = run_chain(
+        B=6,
+        width=width,
+        H=8,
+        HV=HV,
+        V=128,
+        steps=steps,
+        varlen=varlen,
+        l2norm=True,
+        inactive=[2],
+        state_dtype=state_dtype,
+        rowwise=bf16_state,
+        precomputed_gates=True,
+    )
+    tol_o, tol_s = bf16_state_chain_tolerance(steps) if bf16_state else (1e-2, 1e-5)
+    assert worst_o < tol_o
+    assert worst_s < tol_s
+
+
+@HV_BOTH_KERNELS_B6
+@pytest.mark.parametrize("l2norm", [True, False])
+@pytest.mark.parametrize("gate_edges", [False, True], ids=["interior", "edges"])
+def test_precomputed_gates_edges_and_no_l2norm(HV, l2norm, gate_edges):
+    """Precomputed g and beta of exactly 0 and 1 among interior ones, and the
+    chain without l2norm."""
+    if gate_edges and not l2norm:
+        pytest.skip("beta = 1 on unnormalized k overflows the chain")
+    worst_o, worst_s = run_chain(
+        B=6,
+        width=4,
+        H=8,
+        HV=HV,
+        V=128,
+        steps=4,
+        varlen=True,
+        l2norm=l2norm,
+        inactive=[],
+        precomputed_gates=True,
+        gate_edges=gate_edges,
+    )
     assert worst_o < 1e-2
     assert worst_s < 1e-5
 
@@ -931,7 +1015,7 @@ def test_rejects_bad_arguments():
 
     with pytest.raises(RuntimeError, match="int32 or int64"):
         gated_delta_rule_verify(**args(state_slots=c.slots.float()))
-    with pytest.raises(RuntimeError, match="float32, float16 or bfloat16"):
+    with pytest.raises(RuntimeError, match="float32, float16, or bfloat16"):
         gated_delta_rule_verify(**args(A_log=c.A_log.long()))
     with pytest.raises(RuntimeError, match="verify_state_size"):
         gated_delta_rule_verify(
@@ -944,6 +1028,28 @@ def test_rejects_bad_arguments():
         gated_delta_rule_verify(**args(verify_state=c.log))
     with pytest.raises(RuntimeError, match="need verify_state"):
         gated_delta_rule_verify(**args(log_slots=c.log_slots))
+    # Gate arguments: fused takes raw bf16 a / b with A_log and dt_bias,
+    # precomputed float32 g / beta without them.
+    g, beta = gdn_gates(args()["a"], args()["b"], c.A_log, c.dt_bias)
+    with pytest.raises(ValueError, match="A_log and dt_bias are required"):
+        gated_delta_rule_verify(**args(A_log=None, dt_bias=None))
+    with pytest.raises(TypeError, match="same dtype as q"):
+        gated_delta_rule_verify(**args(a=g, b=beta))
+    with pytest.raises(ValueError, match="must be None"):
+        gated_delta_rule_verify(**args(a=g, b=beta, use_fused_gdn_gating=False))
+    with pytest.raises(TypeError, match="must be float32"):
+        gated_delta_rule_verify(
+            **args(A_log=None, dt_bias=None, use_fused_gdn_gating=False)
+        )
+    # The op's own checks, past the Python wrapper.
+    raw = list(args().values())
+    tail = [None] * 5 + [0.02, False]
+    with pytest.raises(RuntimeError, match="given together"):
+        _C.gated_delta_rule_verify(*raw[:7], None, raw[8], *tail)
+    with pytest.raises(RuntimeError, match="must be float32"):
+        _C.gated_delta_rule_verify(*raw[:5], None, raw[6], None, raw[8], *tail)
+    with pytest.raises(RuntimeError, match="must be bfloat16"):
+        _C.gated_delta_rule_verify(*raw[:6], g, raw[7], beta, *tail)
 
 
 _SP = SCOPE_PARAMS["test_converted_dtypes_match_native"]

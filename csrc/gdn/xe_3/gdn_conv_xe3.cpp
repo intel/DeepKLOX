@@ -20,6 +20,7 @@
 
 #include "causal_conv1d/causal_conv1d_instances.h"
 #include "gdn_conv_xe3.h"
+#include "gdn/gdn_host_checks.h"
 #include "../common/gdn_seq_offsets.h"
 #include "gdn_instances_xe3.h"
 #include "gdn/kernels/gdn_attention/xe35_causal_conv1d_update_kernels.hpp"
@@ -235,15 +236,18 @@ void causal_conv1d_update_mtp(
     using TS = decltype(tag);
     namespace cc = deepklox::causal_conv1d;
     cc::CausalConv1dUpdateArguments<T, TS> a;
-    a.batch_size = static_cast<int>(x.size(0));
-    a.dim = static_cast<int>(x.size(-1));
-    a.width = static_cast<int>(weight.size(1));
+    a.batch_size = gdn_dim_i32(x.size(0), "x.size(0)");
+    a.dim = gdn_dim_i32(x.size(-1), "x.size(-1)");
+    a.width = gdn_dim_i32(weight.size(1), "weight.size(1)");
     a.x = cc::SegmentList<const T>::single(static_cast<const T*>(x.data_ptr()), a.dim, a.dim);
     if (split) {
       const int64_t cq = nq * dq, ck = nk * dk, cv = nv * dv;
-      a.y.seg[0] = {static_cast<T*>(q.data_ptr()), int(cq), int(cq)};
-      a.y.seg[1] = {static_cast<T*>(k.data_ptr()), int(ck), int(ck)};
-      a.y.seg[2] = {static_cast<T*>(v.data_ptr()), int(cv), int(cv)};
+      const int q_cols = gdn_dim_i32(cq, "nq * dq");
+      const int k_cols = gdn_dim_i32(ck, "nk * dk");
+      const int v_cols = gdn_dim_i32(cv, "nv * dv");
+      a.y.seg[0] = {static_cast<T*>(q.data_ptr()), q_cols, q_cols};
+      a.y.seg[1] = {static_cast<T*>(k.data_ptr()), k_cols, k_cols};
+      a.y.seg[2] = {static_cast<T*>(v.data_ptr()), v_cols, v_cols};
       a.y.count = 3;
     } else {
       a.y = cc::SegmentList<T>::single(static_cast<T*>(q.data_ptr()), a.dim, a.dim);
@@ -252,7 +256,8 @@ void causal_conv1d_update_mtp(
     a.bias = bias ? static_cast<const T*>(bias->data_ptr()) : nullptr;
     a.activation = silu ? cc::Activation::silu : cc::Activation::none;
     a.conv_state = {static_cast<TS*>(state.data_ptr()),
-                    int(state.stride(0)), int(state.stride(2))};
+                    gdn_dim_i32(state.stride(0), "conv_state.stride(0)"),
+                    gdn_dim_i32(state.stride(2), "conv_state.stride(2)")};
     a.conv_state.num_slots = pool_slots(state);
     a.conv_state_indices = state_indices ? state_indices->data_ptr<int>() : nullptr;
     // A conv_state_indices entry of -1 marks a padded sequence, as in the MTP
@@ -281,14 +286,18 @@ void causal_conv1d_update_mtp(
   auto run = [&](auto tag) {
     using TS = decltype(tag);
     deepklox::gdn::GDNConvMTPArguments<T, TS> a;
-    a.batch_size = starts ? starts->numel()-1 : x.size(0);
-    a.total_tokens = x.numel()/x.size(-1);
-    a.tokens_per_sequence = starts ? 0 : x.dim() == 3 ? x.size(1) : 1;
+    a.batch_size = gdn_dim_i32(starts ? starts->numel()-1 : x.size(0), "batch_size");
+    a.total_tokens = gdn_dim_i32(x.numel()/x.size(-1), "total_tokens");
+    a.tokens_per_sequence =
+        starts ? 0 : x.dim() == 3 ? gdn_dim_i32(x.size(1), "x.size(1)") : 1;
     a.num_q_heads = nq; a.num_k_heads = nk; a.num_v_heads = nv;
     a.head_q_dim = dq; a.head_k_dim = dk; a.head_v_dim = dv;
-    a.width = weight.size(1); a.state_columns = state.size(2);
-    a.pool_slots = state.size(0);
-    a.stride_slot = state.stride(0); a.stride_tap = state.stride(2);
+    a.width = gdn_dim_i32(weight.size(1), "weight.size(1)");
+    a.state_columns = gdn_dim_i32(state.size(2), "state.size(2)");
+    a.pool_slots = gdn_dim_i32(state.size(0), "state.size(0)");
+    // int64 fields: the launcher bounds the tap stride and indexes slots in int64.
+    a.stride_slot = state.stride(0);
+    a.stride_tap = state.stride(2);
     a.x = static_cast<const T*>(x.data_ptr());
     a.weight_tap_major = static_cast<const T*>(wt.data_ptr());
     a.bias = bias ? static_cast<const T*>(bias->data_ptr()) : nullptr;
@@ -332,17 +341,17 @@ void causal_conv1d_update_plain(
   if (use_shared_update(x.size(0), x.size(-1))) {
     namespace cc = deepklox::causal_conv1d;
     cc::CausalConv1dUpdateArguments<T, T> a;
-    a.batch_size = static_cast<int>(x.size(0));
-    a.dim = static_cast<int>(x.size(-1));
-    a.width = static_cast<int>(weight.size(1));
+    a.batch_size = gdn_dim_i32(x.size(0), "x.size(0)");
+    a.dim = gdn_dim_i32(x.size(-1), "x.size(-1)");
+    a.width = gdn_dim_i32(weight.size(1), "weight.size(1)");
     a.x = cc::SegmentList<const T>::single(static_cast<const T*>(x.data_ptr()), a.dim, a.dim);
     a.y = cc::SegmentList<T>::single(static_cast<T*>(y.data_ptr()), a.dim, a.dim);
     a.weight_tap_major = static_cast<const T*>(weight_tap_major.data_ptr());
     a.bias = bias.has_value() ? static_cast<const T*>(bias->data_ptr()) : nullptr;
     a.activation = use_silu ? cc::Activation::silu : cc::Activation::none;
     a.conv_state = {static_cast<T*>(conv_state.data_ptr()),
-                    static_cast<int>(conv_state.stride(0)),
-                    static_cast<int>(conv_state.stride(2))};
+                    gdn_dim_i32(conv_state.stride(0), "conv_state.stride(0)"),
+                    gdn_dim_i32(conv_state.stride(2), "conv_state.stride(2)")};
     a.conv_state.num_slots = pool_slots(conv_state);
     a.conv_state_indices = conv_state_indices.has_value()
         ? conv_state_indices->data_ptr<int>() : nullptr;
@@ -356,12 +365,12 @@ void causal_conv1d_update_plain(
   }
 
   deepklox::gdn::GDNConvUpdateArguments args{};
-  args.batch_size = static_cast<int>(x.size(0));
-  args.num_k_heads = static_cast<int>(num_k_heads);
-  args.num_v_heads = static_cast<int>(num_v_heads);
-  args.head_k_dim = static_cast<int>(head_k_dim);
-  args.head_v_dim = static_cast<int>(head_v_dim);
-  args.conv_width = static_cast<int>(weight.size(1));
+  args.batch_size = gdn_dim_i32(x.size(0), "x.size(0)");
+  args.num_k_heads = gdn_dim_i32(num_k_heads, "num_k_heads");
+  args.num_v_heads = gdn_dim_i32(num_v_heads, "num_v_heads");
+  args.head_k_dim = gdn_dim_i32(head_k_dim, "head_k_dim");
+  args.head_v_dim = gdn_dim_i32(head_v_dim, "head_v_dim");
+  args.conv_width = gdn_dim_i32(weight.size(1), "weight.size(1)");
 
   args.x = x.data_ptr();
   args.conv_weight = weight.data_ptr();
@@ -372,9 +381,9 @@ void causal_conv1d_update_plain(
       ? conv_state_indices.value().data_ptr<int>() : nullptr;
 
   args.conv_state = conv_state.data_ptr();
-  args.conv_state_stride_slot = static_cast<int>(conv_state.stride(0));
-  args.conv_state_stride_tap = static_cast<int>(conv_state.stride(2));
-  args.conv_state_stride_chan = static_cast<int>(conv_state.stride(1));
+  args.conv_state_stride_slot = gdn_dim_i32(conv_state.stride(0), "conv_state.stride(0)");
+  args.conv_state_stride_tap = gdn_dim_i32(conv_state.stride(2), "conv_state.stride(2)");
+  args.conv_state_stride_chan = gdn_dim_i32(conv_state.stride(1), "conv_state.stride(1)");
 
   args.y = y.data_ptr();
   args.activation = use_silu ? deepklox::gdn::ConvAct::silu : deepklox::gdn::ConvAct::none;
@@ -428,6 +437,10 @@ bool can_run_causal_conv1d_fn(
     if (width == 8) {
       return false;
     }
+    if (!fits_int((num_v_heads / num_k_heads) * head_v_dim) ||
+        !fits_int(head_k_dim)) {
+      return false;
+    }
     const int v_dim = static_cast<int>((num_v_heads / num_k_heads) * head_v_dim);
     if (static_cast<float>(l2norm_eps) != deepklox::gdn::detail::eps ||
         !deepklox::gdn::detail::conv_fused_norm_ok(static_cast<int>(head_k_dim), v_dim)) {
@@ -449,9 +462,9 @@ bool can_run_causal_conv1d_fn(
   // The tiled kernel, which also serves calls the standalone conv1d declines.
   deepklox::gdn::GDNConvArguments grid{};
   grid.packed_outputs = true;
-  grid.total_seqlen = static_cast<int>(total_tokens);
-  grid.batch_size = static_cast<int>(query_start_loc.numel() - 1);
-  grid.num_k_heads = static_cast<int>(num_k_heads);
+  grid.total_seqlen = gdn_dim_i32(total_tokens, "x.size(1)");
+  grid.batch_size = gdn_dim_i32(query_start_loc.numel() - 1, "query_start_loc.numel() - 1");
+  grid.num_k_heads = gdn_dim_i32(num_k_heads, "num_k_heads");
   grid.fuse_l2norm = apply_l2norm;
   return deepklox::gdn::detail::conv_grid_fits_int(grid) &&
          packed_bounds_ok(query_start_loc, host_offsets, total_tokens);
@@ -483,29 +496,29 @@ bool causal_conv1d_fwd_split(
     const std::optional<at::Tensor>& mixed_ba,
     const std::optional<at::Tensor>& ba) {
   namespace cc = deepklox::causal_conv1d;
-  const int total_tokens = static_cast<int>(x.size(1));
+  const int total_tokens = gdn_dim_i32(x.size(1), "x.size(1)");
   cc::CausalConv1dFwdArguments<T, TS> a;
-  a.batch_size = static_cast<int>(query_start_loc.size(0) - 1);
+  a.batch_size = gdn_dim_i32(query_start_loc.size(0) - 1, "query_start_loc.size(0) - 1");
   a.total_tokens = total_tokens;
-  a.dim = static_cast<int>(x.size(0));
+  a.dim = gdn_dim_i32(x.size(0), "x.size(0)");
   a.width = width;
   a.x = cc::SegmentList<const T>::single(
       static_cast<const T*>(x.data_ptr()), a.dim,
-      static_cast<int>(total_tokens > 1 ? x.stride(1) : x.size(0)));
+      gdn_dim_i32(total_tokens > 1 ? x.stride(1) : x.size(0), "x row pitch"));
   // q, k, v are [total_tokens, heads, head_dim]: one segment each.
   int count = 0;
   for (at::Tensor* out : {&q, &k, &v}) {
     a.y.seg[count++] = {static_cast<T*>(out->data_ptr()),
-                        static_cast<int>(out->size(1) * out->size(2)),
-                        static_cast<int>(out->stride(0))};
+                        gdn_dim_i32(out->size(1) * out->size(2), "q/k/v row width"),
+                        gdn_dim_i32(out->stride(0), "q/k/v stride(0)")};
   }
   a.y.count = count;
   a.weight_tap_major = static_cast<const T*>(weight_tap_major.data_ptr());
   a.bias = bias.has_value() ? static_cast<const T*>(bias->data_ptr()) : nullptr;
   a.activation = use_silu ? cc::Activation::silu : cc::Activation::none;
   a.conv_states = {static_cast<TS*>(conv_states.data_ptr()),
-                   static_cast<int>(conv_states.stride(0)),
-                   static_cast<int>(conv_states.stride(2))};
+                   gdn_dim_i32(conv_states.stride(0), "conv_states.stride(0)"),
+                   gdn_dim_i32(conv_states.stride(2), "conv_states.stride(2)")};
   a.query_start_loc = query_start_loc.data_ptr<int>();
   a.cache_indices =
       cache_indices.has_value() ? cache_indices->data_ptr<int>() : nullptr;
@@ -556,11 +569,11 @@ bool causal_conv1d_fn(
     bool apply_l2norm,
     const std::optional<at::Tensor>& mixed_ba,
     const std::optional<at::Tensor>& ba) {
-  const int num_seqs = static_cast<int>(query_start_loc.size(0) - 1);
-  const int total_tokens = static_cast<int>(x.size(1));
+  const int num_seqs = gdn_dim_i32(query_start_loc.size(0) - 1, "query_start_loc.size(0) - 1");
+  const int total_tokens = gdn_dim_i32(x.size(1), "x.size(1)");
   const at::Tensor weight_tap_major = tap_major_weight(weight, weight_tap_major_in);
   if (!apply_l2norm) {
-    const int width = static_cast<int>(weight.size(1));
+    const int width = gdn_dim_i32(weight.size(1), "weight.size(1)");
     const bool done = conv_states.scalar_type() == at::kFloat
         ? causal_conv1d_fwd_split<float>(
               queue, q, k, v, x, weight_tap_major, width, bias, conv_states,
@@ -579,16 +592,16 @@ bool causal_conv1d_fn(
   args.total_seqlen = total_tokens;
   args.packed_outputs = true;
   args.total_virtual_seqlen = 0;  // packed output sizing uses total_seqlen
-  args.num_k_heads = static_cast<int>(num_k_heads);
-  args.num_v_heads = static_cast<int>(num_v_heads);
-  args.head_k_dim = static_cast<int>(head_k_dim);
-  args.head_v_dim = static_cast<int>(head_v_dim);
-  args.conv_width = static_cast<int>(weight.size(1));
+  args.num_k_heads = gdn_dim_i32(num_k_heads, "num_k_heads");
+  args.num_v_heads = gdn_dim_i32(num_v_heads, "num_v_heads");
+  args.head_k_dim = gdn_dim_i32(head_k_dim, "head_k_dim");
+  args.head_v_dim = gdn_dim_i32(head_v_dim, "head_v_dim");
+  args.conv_width = gdn_dim_i32(weight.size(1), "weight.size(1)");
 
   /* mixed_qkv: pre-split q|k|v, no z, rows x.stride(1) apart. */
   args.mixed_qkvz = x.data_ptr();
   args.mixed_qkvz_row_elems =
-      static_cast<int>(total_tokens > 1 ? x.stride(1) : x.size(0));
+      gdn_dim_i32(total_tokens > 1 ? x.stride(1) : x.size(0), "x row pitch");
   args.reorder_input = true;
   args.mixed_ba = nullptr;
   args.conv_weight = weight.data_ptr();
@@ -603,9 +616,9 @@ bool causal_conv1d_fn(
   args.token_indx = nullptr;
 
   args.conv_state = conv_states.data_ptr();
-  args.conv_state_stride_slot = static_cast<int>(conv_states.stride(0));
-  args.conv_state_stride_tap = static_cast<int>(conv_states.stride(2));
-  args.conv_state_stride_chan = static_cast<int>(conv_states.stride(1));
+  args.conv_state_stride_slot = gdn_dim_i32(conv_states.stride(0), "conv_states.stride(0)");
+  args.conv_state_stride_tap = gdn_dim_i32(conv_states.stride(2), "conv_states.stride(2)");
+  args.conv_state_stride_chan = gdn_dim_i32(conv_states.stride(1), "conv_states.stride(1)");
 
   args.q = q.data_ptr();
   args.k = k.data_ptr();

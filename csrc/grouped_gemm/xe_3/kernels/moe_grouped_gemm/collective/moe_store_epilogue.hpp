@@ -31,6 +31,7 @@
  **************************************************************************************************/
 // The D store of the MoE greedy mainloop:
 //   moe_store_tile               reorder the accumulator into the store fragment, 2D store
+//   moe_store_gate_up_mx         gate/up: MXFP8 / MXFP4 quantized D and its padded scale surface
 //   MoeDeferredStore             park the accumulator; the next tile of the kind stores it
 //   moe_last_ktile_bf16_inplace  mxfp4 / mxfp8: the last K-tile writes bf16 in place and stores D
 //   moe_add_bias                 the optional epilogue bias (moe_bias.hpp), added in fp32
@@ -44,11 +45,15 @@
 #include <sycl/sycl.hpp>
 
 #include <cute/tensor.hpp>
+#include <cute/arch/quantize_xe.hpp>
 #include <cute/arch/xe_util.hpp>
 
 #include "grouped_gemm/xe_3/kernels/moe_grouped_gemm/collective/moe_activation.hpp"
 #include "grouped_gemm/xe_3/kernels/moe_grouped_gemm/collective/moe_bias.hpp"
 #include "grouped_gemm/xe_3/kernels/moe_grouped_gemm/collective/moe_block_2d_payload.hpp"
+#include "grouped_gemm/xe_3/kernels/moe_grouped_gemm/moe_mx_quant.hpp"
+#include "grouped_gemm/xe_3/kernels/moe_grouped_gemm/moe_scale_layout.hpp"
+#include "megamoe/megamoe_helpers.hpp"   // dnscl_bf16x8_to_e2m1
 
 namespace deepklox::moe::kernel {
 
@@ -109,6 +114,21 @@ CUTE_DEVICE void moe_store_tile(TiledCopyD const &tiled_copy_d, Accumulator cons
   copy(tiled_copy_d, tCrD_final, tCgD);
 }
 
+// Activation of the compact (8, M, 2N) gate/up accumulator's atom gate (m + 2n * kAccM) and its
+// up atom (gate + kAccM).
+template <class Activation, class Accumulator>
+CUTE_DEVICE MoeAccumulatorAtom moe_gate_up_atom(Accumulator const &acc, int gate) {
+  constexpr int kAtomValues = 8;
+  constexpr int kAccM = decltype(size<1>(acc.shape()))::value;
+  MoeAccumulatorAtom gate_values, up_values;
+  CUTE_UNROLL
+  for (int v = 0; v < kAtomValues; ++v) {
+    gate_values[v] = acc(gate * kAtomValues + v);
+    up_values[v] = acc((gate + kAccM) * kAtomValues + v);
+  }
+  return Activation{}(gate_values, up_values);
+}
+
 // Gate/up: stored atom (m, n) = activation(acc atom (m, 2n), acc atom (m, 2n + 1)) of the compact
 // (8, M, 2N) accumulator, converted into the bf16 store fragment (its order at half N), then the
 // 2D store.
@@ -125,20 +145,308 @@ CUTE_DEVICE void moe_store_gate_up_tile(TiledCopyD const &tiled_copy_d, Accumula
                 "moe_store_gate_up_tile: a compact (8, M, 2N) accumulator, 2x the store fragment");
   CUTE_UNROLL
   for (int output = 0; output < kAtoms; ++output) {   // stored atom m + n * kAccM
-    const int gate = output + output / kAccM * kAccM;   // acc atom m + 2n * kAccM
-    MoeAccumulatorAtom gate_values, up_values;
-    CUTE_UNROLL
-    for (int v = 0; v < kAtomValues; ++v) {
-      gate_values[v] = acc(gate * kAtomValues + v);
-      up_values[v] = acc((gate + kAccM) * kAtomValues + v);
-    }
-    const MoeAccumulatorAtom out = Activation{}(gate_values, up_values);
+    const MoeAccumulatorAtom out = moe_gate_up_atom<Activation>(acc, output + output / kAccM * kAccM);
     CUTE_UNROLL
     for (int v = 0; v < kAtomValues; ++v) {
       tCrD_final(output * kAtomValues + v) = static_cast<bfloat16_t>(out[v]);
     }
   }
   copy(tiled_copy_d, tCrD_final, tCgD);
+}
+
+// ---------------------------------------------------------------------------
+// Gate/up quantized output (moe_gemm out_scale): D = activation(gate, up), rounded to bf16, then
+// MX quantized per kMxGroup columns of a row: e4m3 bytes [rows, I] or packed e2m1 [rows, I / 2]
+// (low nibble the even column), and the e8m0 scales written into gemm2's padded A-scale
+// surface (moe_a_scale_desc). The format is A's: e4m3 A (MXFP8, W4A8) -> MXFP8, e2m1 -> MXFP4.
+
+// The launch's quantized output (a MoeSiluMxQuantActivation kernel).
+struct MoeGateUpQuantArgs {
+  uint8_t *q = nullptr;            // row 0 of the grouped output
+  uint8_t *scales = nullptr;       // the padded e8m0 surface
+  const int32_t *desc = nullptr;   // int32 [2, E + 1]: row starts, scale block starts
+  bool ocp = false;                // MXFP4: OCP floor scale exponent
+};
+
+// Rows row0 .. row0 + 7 (those < rows) of byte columns x .. x + 15 of a row-major uint8 surface,
+// held per lane as byte column x + lane: row v in byte v % 4 of lo (v < 4) / hi. block_2d: one
+// 8 x 16 block store through payload (a 2D payload over the surface): its registers are row-major (lane l word k =
+// row 4 k + l / 4, columns 4 (l % 4) ..), gathered by 8 shuffles. Otherwise byte stores.
+CUTE_DEVICE void moe_store_u8_rows(bool block_2d, int *payload, uint8_t *q, int64_t pitch, int rows, int x,
+                                   int row0, uint32_t lo, uint32_t hi, int lane) {
+  if (block_2d) {
+#ifdef __SYCL_DEVICE_ONLY__
+    auto sg = sycl::ext::oneapi::this_work_item::get_sub_group();
+    const int shift = 8 * (lane / 4);
+    uint32_t block[2];
+    CUTE_UNROLL
+    for (int k = 0; k < 2; ++k) {
+      uint32_t w = 0;
+      CUTE_UNROLL
+      for (int b = 0; b < 4; ++b) {
+        w |= ((sycl::select_from_group(sg, k == 0 ? lo : hi, 4 * (lane % 4) + b) >> shift) & 0xFFu) << (8 * b);
+      }
+      block[k] = w;
+    }
+    __builtin_IB_subgroup_setBlock2DAddressPayloadBlockX(payload, x);
+    __builtin_IB_subgroup_setBlock2DAddressPayloadBlockY(payload, row0);
+    XE_STORE_2D<8, 8, 16>::copy(payload, block);
+#endif
+  } else {
+    CUTE_UNROLL
+    for (int v = 0; v < 8; ++v) {
+      if (row0 + v < rows) q[(row0 + v) * pitch + x + lane] = uint8_t(((v < 4 ? lo : hi) >> (8 * (v % 4))) & 0xFFu);
+    }
+  }
+}
+
+// One expert's view of MoeGateUpQuantArgs.
+struct MoeGateUpQuant {
+  uint8_t *q = nullptr;        // the expert's first output row
+  uint8_t *scales = nullptr;   // the expert's scale block
+  int32_t block_elems = 0;     // to the next expert's block start
+  float *stage = nullptr;      // SLM, BLK_M x BLK_N floats: moe_store_gate_up_mx_staged only
+  bool ocp = false;            // MoeGateUpQuantArgs::ocp
+
+  // Points q and scales at the expert's rows (from row_offset) and scale block; output_n is the
+  // gate/up output width (N / 2).
+  template <class ElementA>
+  CUTE_DEVICE void select_expert(MoeGateUpQuantArgs const &args, int32_t num_experts, int32_t expert,
+                                 int64_t row_offset, int32_t output_n) {
+    const int32_t *block = args.desc + num_experts + 1 + expert;
+    ocp = args.ocp;
+    q = args.q + row_offset * (cute::is_same_v<ElementA, cutlass::float_e2m1_t> ? output_n / 2 : output_n);
+    scales = args.scales + block[0];
+    block_elems = block[1] - block[0];
+  }
+};
+
+// The expert's last row is in this tile: zero the padding of the tile's groups, and (last N
+// tile) the block's tail.
+template <class Tile>
+CUTE_DEVICE void moe_zero_gate_up_mx_padding(MoeGateUpQuant const &quant, int rows, int cols, int m_off,
+                                             int wg_n, int local_id) {
+  constexpr int kThreads = Tile::SG_NUMS_M * Tile::SG_NUMS_N * intel::_SGSize::value;
+  if (rows - 1 < m_off + Tile::BLK_M) {
+    const int ld = ScaleABlock::rows(rows);
+    const int groups = cols / kMxGroup;
+    const int first = wg_n * (Tile::BLK_N / 2) / kMxGroup;
+    const int tile_groups = cute::min(Tile::BLK_N / 2 / kMxGroup, groups - first);
+    const int64_t offset = int64_t(first) * ld;
+    zero_scale_a_padding(quant.scales + offset, rows,
+                         first + tile_groups == groups ? quant.block_elems - offset : 0, tile_groups, local_id,
+                         kThreads);
+  }
+}
+
+// acc: the compact (8, M, 2N) gate/up accumulator (overwritten); tCcO: the output TiledMMA's
+// partition_C of the tile's D coordinates (expert-local row, column); rows / cols: D's extent
+// (cols % kMxGroup == 0). Each subgroup holds whole groups (SG_N / 2 a multiple of kMxGroup).
+// The tile holding the expert's last row zeroes its groups' padding rows, and the last N tile
+// the block's tail. kOcp: the MXFP4 OCP scale rule (MoeGateUpQuant::ocp, chosen once per tile).
+template <class QElem, class Activation, class Tile, bool kOcp, class Accumulator, class CoordTensor>
+CUTE_DEVICE void moe_store_gate_up_mx(Accumulator &acc, CoordTensor const &tCcO,
+                                      MoeGateUpQuant const &quant, int rows, int cols, int m_off,
+                                      int wg_n, int local_id) {
+  constexpr int kAtomValues = 8;
+  constexpr int kAccM = decltype(size<1>(acc.shape()))::value;
+  constexpr int kAtomsN = decltype(size<2>(tCcO.shape()))::value;   // 16-column output blocks
+  constexpr bool kFp4 = cute::is_same_v<QElem, cutlass::float_e2m1_t>;
+  static_assert(decltype(size<1>(tCcO.shape()))::value == kAccM &&
+                    decltype(size(acc.shape()))::value == 2 * kAccM * kAtomsN * kAtomValues,
+                "moe_store_gate_up_mx: (8, M, 2N) accumulator, (8, M, N) output");
+  static_assert(cute::is_same_v<QElem, cutlass::float_e4m3_t> || kFp4, "moe_store_gate_up_mx: e4m3 or e2m1 A");
+  static_assert(kAtomsN % 2 == 0, "moe_store_gate_up_mx: whole kMxGroup columns per subgroup (SG_8x4 at 256 wide)");
+  auto sg = sycl::ext::oneapi::this_work_item::get_sub_group();
+  const int lane = int(sg.get_local_linear_id());
+  const int ld = ScaleABlock::rows(rows);
+  const int64_t q_pitch = kFp4 ? cols / 2 : cols;
+  // 2D block stores need a 64 B aligned base and pitch; otherwise byte stores. The payload is
+  // created unconditionally: the store's asm needs it to come from one create call.
+  const bool block_2d = (reinterpret_cast<uintptr_t>(quant.q) | uintptr_t(q_pitch)) % 64 == 0;
+  int *payload = nullptr;
+#ifdef __SYCL_DEVICE_ONLY__
+  payload = moe_block_2d_payload(quant.q, int(q_pitch), rows, int(q_pitch), /*block_width=*/16,
+                                 /*block_height=*/8);
+#endif
+
+  // activation -> bf16, over the gate atoms
+  CUTE_UNROLL
+  for (int m = 0; m < kAccM; ++m) {
+    CUTE_UNROLL
+    for (int n = 0; n < kAtomsN; ++n) {
+      const int gate = m + 2 * n * kAccM;
+      const MoeAccumulatorAtom out = moe_gate_up_atom<Activation>(acc, gate);
+      CUTE_UNROLL
+      for (int v = 0; v < kAtomValues; ++v) {
+        acc(gate * kAtomValues + v) = float(static_cast<bfloat16_t>(out[v]));
+      }
+    }
+  }
+  auto value = [&](int m, int n, int v) -> float & { return acc((m + 2 * n * kAccM) * kAtomValues + v); };
+
+  // Per (m, group): the 8 rows' |value| max, reduce-scattered (lanes 2 r, 2 r + 1 end with row r's),
+  // its scale, then the 2 x 16 columns quantized and stored as one 16 x 8 byte block.
+  static_assert(intel::_SGSize::value == 2 * kAtomValues, "moe_store_gate_up_mx: SIMD16");
+  constexpr int kGroupsN = kAtomsN / 2;
+  CUTE_UNROLL
+  for (int m = 0; m < kAccM; ++m) {
+    const int row0 = int(get<0>(tCcO(0, m, 0)));
+    CUTE_UNROLL
+    for (int j = 0; j < kGroupsN; ++j) {
+      const int n0 = 2 * j;
+      const int col0 = sycl::select_from_group(sg, int(get<1>(tCcO(0, m, n0))), 0);   // group start
+      if (col0 >= cols) continue;
+      MoeAccumulatorAtom a;   // a vector: the lane-dependent picks below index it in registers
+      CUTE_UNROLL
+      for (int v = 0; v < kAtomValues; ++v) {
+        a[v] = sycl::fmax(sycl::fabs(value(m, n0, v)), sycl::fabs(value(m, n0 + 1, v)));
+      }
+      CUTE_UNROLL
+      for (int w = kAtomValues / 2; w >= 1; w /= 2) {   // keep half the rows, take lane ^ 2 w's max of them
+        const bool upper = (lane & (2 * w)) != 0;
+        CUTE_UNROLL
+        for (int k = 0; k < w; ++k) {
+          const float send = upper ? a[k] : a[k + w];
+          a[k] = sycl::fmax(upper ? a[k + w] : a[k], sycl::permute_group_by_xor(sg, send, 2 * w));
+        }
+      }
+      const float row_max = sycl::fmax(a[0], sycl::permute_group_by_xor(sg, a[0], 1));
+      const uint8_t e8m0 = kFp4 ? mxfp4_scale_e8m0(row_max, kOcp) : mxfp8_scale_e8m0(row_max);
+      if (lane % 2 == 0 && row0 + lane / 2 < rows) {
+        quant.scales[int64_t(col0 / kMxGroup) * ld + row0 + lane / 2] = e8m0;
+      }
+      const float lane_inv = mxfp8_inverse_scale(e8m0);
+      float inv[kAtomValues];
+      CUTE_UNROLL
+      for (int v = 0; v < kAtomValues; ++v) inv[v] = sycl::select_from_group(sg, lane_inv, 2 * v);
+
+      if constexpr (kFp4) {
+        // value * inv is exact in bf16, |.| <= 6 (OCP: clamped). Lane pair (2 p, 2 p + 1) packs columns 2 p, 2 p + 1:
+        // the even lane rows 0 .. 3, the odd lane rows 4 .. 7, one byte per row.
+        const bool odd = lane % 2 != 0;
+        uint32_t packed[2];
+        CUTE_UNROLL
+        for (int h = 0; h < 2; ++h) {
+          intel::vector_t<uint32_t, kAtomValues> own;   // a vector, as a above
+          CUTE_UNROLL
+          for (int v = 0; v < kAtomValues; ++v) {
+            own[v] = sycl::bit_cast<uint32_t>(mxfp4_scaled(value(m, n0 + h, v), inv[v], kOcp)) >> 16;
+          }
+          uint32_t theirs[2];   // the partner's rows of this lane's half, two per word
+          CUTE_UNROLL
+          for (int k = 0; k < 2; ++k) {
+            const uint32_t send = odd ? (own[2 * k] | own[2 * k + 1] << 16) : (own[4 + 2 * k] | own[5 + 2 * k] << 16);
+            theirs[k] = sycl::permute_group_by_xor(sg, send, 1);
+          }
+          uint32_t pair[4];   // row k of the half: even column | odd column << 16
+          CUTE_UNROLL
+          for (int k = 0; k < 4; ++k) {
+            const uint32_t mine = odd ? own[4 + k] : own[k];
+            const uint32_t other = (theirs[k / 2] >> (16 * (k % 2))) & 0xFFFFu;
+            pair[k] = odd ? (other | mine << 16) : (mine | other << 16);
+          }
+          packed[h] = megamoe::mxfp4::dnscl_bf16x8_to_e2m1(pair[0], pair[1], pair[2], pair[3]);
+        }
+        // byte column lane: half lane / 8, lanes 2 (lane % 8) (rows 0 .. 3) and + 1 (rows 4 .. 7)
+        const int src = 2 * (lane % 8);
+        const uint32_t lo0 = sycl::select_from_group(sg, packed[0], src);
+        const uint32_t lo1 = sycl::select_from_group(sg, packed[1], src);
+        const uint32_t hi0 = sycl::select_from_group(sg, packed[0], src + 1);
+        const uint32_t hi1 = sycl::select_from_group(sg, packed[1], src + 1);
+        moe_store_u8_rows(block_2d, payload, quant.q, q_pitch, rows, col0 / 2, row0, lane < 8 ? lo0 : lo1,
+                          lane < 8 ? hi0 : hi1, lane);
+      } else {
+        CUTE_UNROLL
+        for (int h = 0; h < 2; ++h) {
+          uint32_t word[2];   // rows 4 k .. 4 k + 3 of column col0 + 16 h + lane, one byte each
+          CUTE_UNROLL
+          for (int k = 0; k < 2; ++k) {
+            const intel::float4 x{value(m, n0 + h, 4 * k), value(m, n0 + h, 4 * k + 1),
+                                  value(m, n0 + h, 4 * k + 2), value(m, n0 + h, 4 * k + 3)};
+            const intel::float4 s{inv[4 * k], inv[4 * k + 1], inv[4 * k + 2], inv[4 * k + 3]};
+            intel::uchar4 q;
+            Xe_Quantize_Optimized<float, cutlass::float_e4m3_t>::quantize(&x, &q, s);
+            word[k] = uint32_t(q[0]) | uint32_t(q[1]) << 8 | uint32_t(q[2]) << 16 | uint32_t(q[3]) << 24;
+          }
+          moe_store_u8_rows(block_2d, payload, quant.q, q_pitch, rows, col0 + 16 * h, row0, word[0], word[1], lane);
+        }
+      }
+    }
+  }
+
+  moe_zero_gate_up_mx_padding<Tile>(quant, rows, cols, m_off, wg_n, local_id);
+}
+
+// moe_store_gate_up_mx for subgroups narrower than one MX group's gate and up columns (SG_N < 64):
+// the tile goes through quant.stage, then each subgroup quantizes whole (row, group) pairs, two
+// columns a lane. acc / tCcD: the accumulator and its partition_C coordinates (row, GEMM column).
+template <class QElem, class Activation, class Tile, bool kOcp, class Accumulator, class CoordTensor>
+CUTE_DEVICE void moe_store_gate_up_mx_staged(Accumulator const &acc, CoordTensor const &tCcD,
+                                             MoeGateUpQuant const &quant, int rows, int cols, int m_off,
+                                             int wg_n, int local_id) {
+  constexpr bool kFp4 = cute::is_same_v<QElem, cutlass::float_e2m1_t>;
+  constexpr int kSubgroups = Tile::SG_NUMS_M * Tile::SG_NUMS_N;
+  constexpr int kGroups = Tile::BLK_N / 2 / kMxGroup;
+  static_assert(cute::is_same_v<QElem, cutlass::float_e4m3_t> || kFp4, "moe_store_gate_up_mx_staged: e4m3 or e2m1 A");
+  static_assert(intel::_SGSize::value * 2 == kMxGroup, "moe_store_gate_up_mx_staged: SIMD16, two columns a lane");
+  auto item = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
+  auto sg = item.get_sub_group();
+  const int lane = int(sg.get_local_linear_id());
+  const int sg_id = int(sg.get_group_linear_id());
+  const int ld = ScaleABlock::rows(rows);
+  const int64_t q_pitch = kFp4 ? cols / 2 : cols;
+
+  sycl::group_barrier(item.get_group());   // the previous tile's reads of the stage
+  constexpr int kAccValues = decltype(cute::size(acc.shape()))::value;
+  CUTE_UNROLL
+  for (int i = 0; i < kAccValues; ++i) {
+    const int r = int(get<0>(tCcD(i))) - m_off;
+    const int c = int(get<1>(tCcD(i))) - wg_n * Tile::BLK_N;
+    quant.stage[r * Tile::BLK_N + c] = acc(i);
+  }
+  sycl::group_barrier(item.get_group());
+
+  const int row_end = cute::min(Tile::BLK_M, rows - m_off);
+  for (int unit = sg_id; unit < row_end * kGroups; unit += kSubgroups) {
+    const int r = unit / kGroups;
+    const int g = unit % kGroups;
+    const int col0 = wg_n * (Tile::BLK_N / 2) + g * kMxGroup;   // the group's first output column
+    if (col0 >= cols) continue;
+    // Output column o of the tile is GEMM column 32 (o / 16) + o % 16 (gate), + 16 (up).
+    MoeAccumulatorAtom gate{}, up{};
+    CUTE_UNROLL
+    for (int h = 0; h < 2; ++h) {
+      const int o = g * kMxGroup + 2 * lane + h;
+      const int c = 32 * (o / 16) + o % 16;
+      gate[h] = quant.stage[r * Tile::BLK_N + c];
+      up[h] = quant.stage[r * Tile::BLK_N + c + 16];
+    }
+    const MoeAccumulatorAtom out = Activation{}(gate, up);
+    const float v0 = float(static_cast<bfloat16_t>(out[0]));
+    const float v1 = float(static_cast<bfloat16_t>(out[1]));
+    const float amax = sycl::reduce_over_group(sg, sycl::fmax(sycl::fabs(v0), sycl::fabs(v1)), sycl::maximum<float>());
+    const uint8_t e8m0 = kFp4 ? mxfp4_scale_e8m0(amax, kOcp) : mxfp8_scale_e8m0(amax);
+    const int row = m_off + r;
+    if (lane == 0) {
+      quant.scales[int64_t(col0 / kMxGroup) * ld + row] = e8m0;
+    }
+    const float inv = mxfp8_inverse_scale(e8m0);
+    uint8_t *q = quant.q + int64_t(row) * q_pitch;
+    if constexpr (kFp4) {
+      // value * inv is exact in bf16; the even column in the low nibble.
+      const uint32_t pair = (sycl::bit_cast<uint32_t>(mxfp4_scaled(v0, inv, kOcp)) >> 16) |
+                            (sycl::bit_cast<uint32_t>(mxfp4_scaled(v1, inv, kOcp)) & 0xFFFF0000u);
+      q[col0 / 2 + lane] = uint8_t(megamoe::mxfp4::dnscl_bf16x8_to_e2m1(pair, 0u, 0u, 0u) & 0xFFu);
+    } else {
+      const intel::float4 x{v0, v1, 0.f, 0.f};
+      const intel::float4 s{inv, inv, inv, inv};
+      intel::uchar4 b;
+      Xe_Quantize_Optimized<float, cutlass::float_e4m3_t>::quantize(&x, &b, s);
+      *reinterpret_cast<uint16_t *>(q + col0 + 2 * lane) = uint16_t(b[0]) | uint16_t(b[1]) << 8;
+    }
+  }
+  moe_zero_gate_up_mx_padding<Tile>(quant, rows, cols, m_off, wg_n, local_id);
 }
 
 // Multiply the accumulator by one scalar: a narrow B's dequantize_b bit placement undone, or an

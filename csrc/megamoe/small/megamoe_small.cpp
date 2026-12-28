@@ -9,13 +9,19 @@
 namespace megamoe_small {
 
 using Instance = Qwen38Mxfp4<8>;
+using Instance256 = SoftmaxRouter256<Qwen38Mxfp4<8>>;
 
-void launch(sycl::queue &queue, const megamoe::Args &args, int64_t workers) {
-  launch_instance<Instance>(queue, args, workers);
+void launch(sycl::queue &queue, const megamoe::Args &args, int64_t workers,
+            bool softmax256) {
+  if (softmax256)
+    launch_instance<Instance256>(queue, args, workers);
+  else
+    launch_instance<Instance>(queue, args, workers);
 }
 
 void check(sycl::queue &queue, std::vector<megamoe::KernelCheck> &out) {
   check_instance<Instance>(queue, out, "mxfp4_small_8");
+  check_instance<Instance256>(queue, out, "mxfp4_small_256_8");
   check_ids(queue, out);
 }
 

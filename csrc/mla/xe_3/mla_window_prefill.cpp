@@ -9,7 +9,7 @@
 // scales are applied to the QK partial scores and to P.
 
 #include <ATen/xpu/XPUContext.h>
-#include <torch/extension.h>
+#include <torch/types.h>
 
 #include <cute/algorithm/subgroup_algorithms.hpp>
 #include <cute/atom/copy_traits_xe_2d.hpp>

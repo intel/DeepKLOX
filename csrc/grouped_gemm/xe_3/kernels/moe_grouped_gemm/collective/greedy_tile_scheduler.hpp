@@ -280,11 +280,11 @@ struct GreedyTileScheduler {
   }
 
   CUTE_DEVICE GreedyTileScheduler(const int32_t *M_per_expert, int32_t num_experts, int32_t N,
-                                  int32_t K, int32_t uniform_m, MidMask const &mid_mask,
+                                  int32_t K, int32_t uniform_m, int32_t mid_max_m,
                                   bool use_decode_plan, int32_t *scratch,
                                   GreedyDivmods const &host_divmods, GreedySchedule const &schedule,
                                   deepklox::moe::ScaleABlock scale_a_block)
-      : grid_(num_experts, N, K, mid_mask),
+      : grid_(num_experts, N, K, mid_max_m),
         normal_n_divmod_(build_n_divmod<kKeepsNormalNDivmod>(host_divmods.normal_n_tiles, grid_.normal_n_tiles)),
         mid_n_divmod_(build_n_divmod<kKeepsMidNDivmod>(host_divmods.mid_n_tiles, grid_.mid_n_tiles)),
         tiny_n_divmod_(build_n_divmod<kKeepsTinyNDivmod>(host_divmods.tiny_n_tiles, grid_.tiny_n_tiles)),
@@ -407,12 +407,12 @@ struct GreedyTileScheduler {
           GreedyMPlan m_plan;
           grid_.unpack_m_plan(decode_plan_.kind_plan[work.expert], kind, m_plan);
           expert_ = grid_.tiles_from_plan(kind, m_plan);
+          n_divmod_ = n_divmod_for(expert_.kind);
         } else {
           // The scan path only kept the tile count (scan_to_expert, see its doc comment):
           // recompute the buckets here rather than caching the plan too.
-          expert_ = grid_.expert_tiles(rows_);
+          land_scanned_expert();
         }
-        n_divmod_ = n_divmod_for(expert_.kind);
       }
     }
     current_expert_ = work.expert;
@@ -450,6 +450,12 @@ struct GreedyTileScheduler {
       }
       return normal_n_divmod_;
     }
+  }
+
+  // The scan path's landed expert (rows_ > 0): its tiles and its kind's N divmod.
+  CUTE_DEVICE void land_scanned_expert() {
+    expert_ = grid_.expert_tiles(rows_);
+    n_divmod_ = n_divmod_for(expert_.kind);
   }
 
   // A NORMAL expert's floor tile starts on its first tiny-width N sub-tile; the sub-tiles past

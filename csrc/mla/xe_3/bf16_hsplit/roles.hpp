@@ -350,7 +350,7 @@ HSPLIT_INLINE void qk_chunk(QkThread<Chunks> &t, uint32_t kbase,
 
 // V3.2 QK over 18 chunks: 4 FP8 scale groups of 4 chunks (128 D each) scaled
 // in FP32 via XE_SCALE_ACC_ROW_F32x8, followed by 2 unscaled BF16 RoPE chunks.
-template <int C = 0>
+template <int C = 0, bool PreloadScale = false>
 HSPLIT_INLINE void qk_chunk_v32(QkThread<kChunks576> &t, f32x8 (&tmp)[4],
                                 uint32_t kbase_p, uint32_t kscale_p,
                                 const Bf16x16 &k0, const Bf16x16 &k1,
@@ -365,14 +365,17 @@ HSPLIT_INLINE void qk_chunk_v32(QkThread<kChunks576> &t, f32x8 (&tmp)[4],
   fence_sw();
   if constexpr (C < 16) {
     constexpr int kLocal = C & 3;
+    constexpr int G = C >> 2;
+    u32x4 sc{};
+    if constexpr (kLocal == 3 && PreloadScale)
+      XE_SLM_LOAD_BLOCK<256, G * 256>::copy(kscale_p, sc);
     qk_block<kLocal>(tmp[0], t.q[2 * C], t.q[2 * C + 1], k0);
     qk_block<kLocal>(tmp[1], t.q[2 * C], t.q[2 * C + 1], k1);
     qk_block<kLocal>(tmp[2], t.q[2 * C], t.q[2 * C + 1], k2);
     qk_block<kLocal>(tmp[3], t.q[2 * C], t.q[2 * C + 1], k3);
     if constexpr (kLocal == 3) {
-      constexpr int G = C >> 2;
-      u32x4 sc{};
-      XE_SLM_LOAD_BLOCK<256, G * 256>::copy(kscale_p, sc);
+      if constexpr (!PreloadScale)
+        XE_SLM_LOAD_BLOCK<256, G * 256>::copy(kscale_p, sc);
       XE_SCALE_ACC_ROW_F32x8<G == 0, 0>::apply(t.s[0], tmp[0], sc);
       XE_SCALE_ACC_ROW_F32x8<G == 0, 1>::apply(t.s[1], tmp[1], sc);
       XE_SCALE_ACC_ROW_F32x8<G == 0, 2>::apply(t.s[2], tmp[2], sc);
@@ -385,7 +388,8 @@ HSPLIT_INLINE void qk_chunk_v32(QkThread<kChunks576> &t, f32x8 (&tmp)[4],
     qk_block<1>(t.s[3], t.q[2 * C], t.q[2 * C + 1], k3);
   }
   if constexpr (C + 1 < int(kChunks576))
-    qk_chunk_v32<C + 1>(t, tmp, kbase_p, kscale_p, n0, n1, n2, n3);
+    qk_chunk_v32<C + 1, PreloadScale>(t, tmp, kbase_p, kscale_p, n0, n1, n2,
+                                      n3);
 }
 
 // Compute 32-key binary-tree max first, then publish S and softmax metadata.
@@ -449,7 +453,7 @@ HSPLIT_INLINE void pv_softmax(float &l, float sm2, bool last, uint32_t pbase,
 // V3.2 PV softmax: computes unscaled row sums `l`, then writes 4 scale-group
 // copies of P (each multiplied in FP32 by the group's per-key scale before
 // packing to BF16) using compact Heads-sized copy strides.
-template <uint32_t Heads>
+template <uint32_t Heads, bool PreloadScales = false>
 HSPLIT_INLINE void pv_softmax_v32(float &l, float sm2, bool last,
                                   uint32_t pbase, uint32_t pmeta,
                                   uint32_t ksc_base, uint32_t i, uint32_t lane,
@@ -465,6 +469,16 @@ HSPLIT_INLINE void pv_softmax_v32(float &l, float sm2, bool last,
   float nref, fac;
   XE_SLM_LOAD_BLOCK<64>::copy(pmeta + kRefOff + j * 64u, nref);
   XE_SLM_LOAD_BLOCK<64>::copy(pmeta + kFacOff + j * 64u, fac);
+  float sc0[4], sc1[4];
+  const auto load_scales = [&](uint32_t g) {
+    XE_SLM_LOAD_BLOCK<64>::copy(ksc_base + g * 256u + kh * 128u, sc0[g]);
+    XE_SLM_LOAD_BLOCK<64>::copy(ksc_base + g * 256u + kh * 128u + 64u, sc1[g]);
+  };
+  if constexpr (PreloadScales) {
+    CUTE_UNROLL
+    for (uint32_t g = 0u; g < 4u; ++g)
+      load_scales(g);
+  }
   float p[16];
   float a0 = 0.0f;
   float a1 = 0.0f;
@@ -479,14 +493,13 @@ HSPLIT_INLINE void pv_softmax_v32(float &l, float sm2, bool last,
     XE_SLM_STORE_BLOCK<64>::copy(l, pmeta + kInvOff + i * 64u);
   CUTE_UNROLL
   for (uint32_t g = 0u; g < 4u; ++g) {
-    float sc0, sc1;
-    XE_SLM_LOAD_BLOCK<64>::copy(ksc_base + g * 256u + kh * 128u, sc0);
-    XE_SLM_LOAD_BLOCK<64>::copy(ksc_base + g * 256u + kh * 128u + 64u, sc1);
+    if constexpr (!PreloadScales)
+      load_scales(g);
     float ps[16];
     CUTE_UNROLL
     for (int e = 0; e < 8; ++e) {
-      ps[e] = p[e] * sycl::select_from_group(sub, sc0, uint32_t(e));
-      ps[8 + e] = p[8 + e] * sycl::select_from_group(sub, sc1, uint32_t(e));
+      ps[e] = p[e] * sycl::select_from_group(sub, sc0[g], uint32_t(e));
+      ps[8 + e] = p[8 + e] * sycl::select_from_group(sub, sc1[g], uint32_t(e));
     }
     u32x8 pk;
     XE_PACK_F32x16_TO_BF16_VNNI::copy(ps, pk);
@@ -578,28 +591,26 @@ HSPLIT_INLINE void pv_rescale(PvThread &t, const u32x8 &fb) {
     pv_rescale<N + 1>(t, fb);
 }
 
-// Direct 2D block O store for head-group Hg using embedded (XImm, YImm) offsets
-// (2 x 32x8 BF16 stores with L1 bypass / L2 write-back).
-template <int Hg>
+// Direct 2D block O store for head-group Hg using embedded (XImm, YImm)
+// offsets.
+template <int Hg, bool Bypass = false>
 HSPLIT_INLINE void pv_finish_b2d_one(PvThread &t, const f32x4 &inv,
                                      const StoreO2DTraits &o_tr) {
+  constexpr auto policy =
+      Bypass ? cute::XeStoreCachePolicy::kUC_UC_UC : StoreO2D::StoreCachePolicy;
   XE_MUL_ROW_SCALE_F32x8<Hg>::apply(t.o[Hg * 4 + 0], inv);
   XE_MUL_ROW_SCALE_F32x8<Hg>::apply(t.o[Hg * 4 + 1], inv);
   Bf16x16 tl{};
   XE_PACK_2xF32x8_TO_BF16_8x32::copy(t.o[Hg * 4 + 0], t.o[Hg * 4 + 1], tl);
-  XE_STORE_2D_EXT<16, 8, 32, cute::XeStoreCachePolicy::kUC_WB_UC, 0,
-                  Hg * 8>::copy(o_tr.payload,
-                                reinterpret_cast<const cutlass::bfloat16_t *>(
-                                    &tl));
+  XE_STORE_2D_EXT<16, 8, 32, policy, 0, Hg * 8>::copy(
+      o_tr.payload, reinterpret_cast<const cutlass::bfloat16_t *>(&tl));
 
   XE_MUL_ROW_SCALE_F32x8<Hg>::apply(t.o[Hg * 4 + 2], inv);
   XE_MUL_ROW_SCALE_F32x8<Hg>::apply(t.o[Hg * 4 + 3], inv);
   Bf16x16 tr{};
   XE_PACK_2xF32x8_TO_BF16_8x32::copy(t.o[Hg * 4 + 2], t.o[Hg * 4 + 3], tr);
-  XE_STORE_2D_EXT<16, 8, 32, cute::XeStoreCachePolicy::kUC_WB_UC, 32,
-                  Hg * 8>::copy(o_tr.payload,
-                                reinterpret_cast<const cutlass::bfloat16_t *>(
-                                    &tr));
+  XE_STORE_2D_EXT<16, 8, 32, policy, 32, Hg * 8>::copy(
+      o_tr.payload, reinterpret_cast<const cutlass::bfloat16_t *>(&tr));
 }
 
 template <uint32_t Heads = kHeads>
@@ -630,21 +641,22 @@ HSPLIT_INLINE void pv_finish_b2d(PvThread &t, const f32x4 &inv,
 // 1-group software-pipelined last-tile PV + O epilogue: runs DPAS(Hg+1) before
 // scaling/converting/storing Hg, hiding both DPAS->mul RAW latency and 7/8 of
 // the 2D block O stores behind the final tile's PV DPAS stream.
-template <int Hg = 0>
+template <int Hg, bool Bypass>
 HSPLIT_INLINE void pv_all_and_finish_b2d_step(PvThread &t, const f32x4 &inv,
                                               const StoreO2DTraits &o_tr) {
   pv_hg<Hg + 1>(t);
-  pv_finish_b2d_one<Hg>(t, inv, o_tr);
+  pv_finish_b2d_one<Hg, Bypass>(t, inv, o_tr);
   if constexpr (Hg + 1 < 7)
-    pv_all_and_finish_b2d_step<Hg + 1>(t, inv, o_tr);
+    pv_all_and_finish_b2d_step<Hg + 1, Bypass>(t, inv, o_tr);
 }
 
+template <bool Bypass>
 HSPLIT_INLINE void pv_all_and_finish_b2d(PvThread &t, const f32x4 &inv,
                                          uint64_t tok_obase, uint32_t col_x) {
   const StoreO2DTraits o_tr = make_o_store_traits(tok_obase, col_x);
   pv_hg<0>(t);
-  pv_all_and_finish_b2d_step<0>(t, inv, o_tr);
-  pv_finish_b2d_one<7>(t, inv, o_tr);
+  pv_all_and_finish_b2d_step<0, Bypass>(t, inv, o_tr);
+  pv_finish_b2d_one<7, Bypass>(t, inv, o_tr);
 }
 
 template <int N = 0>

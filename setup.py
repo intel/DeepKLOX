@@ -10,13 +10,20 @@ import ast
 import glob
 import shlex
 import shutil
-import sysconfig
 from pathlib import Path
 import platform
 from datetime import datetime, timezone
 
 from setuptools import Extension, setup, find_packages
 from setuptools.command.build_ext import build_ext
+
+try:
+    from setuptools.command.bdist_wheel import bdist_wheel as _bdist_wheel
+except ImportError:
+    try:
+        from wheel.bdist_wheel import bdist_wheel as _bdist_wheel
+    except ImportError:
+        _bdist_wheel = None
 import subprocess
 
 import torch
@@ -260,8 +267,25 @@ FORCE_BUILD = os.getenv("DEEPKLOX_FORCE_BUILD", "FALSE") == "TRUE"
 FORCE_CXX11_ABI = os.getenv("DEEPKLOX_FORCE_CXX11_ABI", "FALSE") == "TRUE"
 DEFAULT_MAX_JOBS = 64
 DEFAULT_LINK_JOBS = 64
+DEFAULT_HEAVY_JOBS = 1
 # Per MHA job: one light (< 6 GB) plus half a heavy (< 10 GB) compile job.
 MHA_COMPILE_GB_PER_JOB = 11
+
+DEEPKLOX_HEAVY_COMPILE_SOURCES = frozenset(
+    {
+        "csrc/gdn/xe_3/gdn_decode_xe3.cpp",
+        "csrc/gdn/xe_3/instances/gdn_chunk_conv_state_bf16.cpp",
+        "csrc/gdn/xe_3/instances/gdn_chunk_conv_state_f32.cpp",
+        "csrc/gdn/xe_3/instances/gdn_chunk_conv_state_f32_blocked.cpp",
+        "csrc/gdn/xe_3/instances/gdn_conv_mtp_state_bf16.cpp",
+        "csrc/gdn/xe_3/instances/gdn_conv_mtp_state_f32.cpp",
+        "csrc/sageattn/v2/instantiations/sageattn_v2_mxfp8_k128_bf16.cpp",
+        "csrc/sageattn/v2/instantiations/sageattn_v2_mxfp8_k128_fp16.cpp",
+        "csrc/sageattn/v2/instantiations/sageattn_v2_mxfp8_k256_bf16.cpp",
+        "csrc/sageattn/v2/instantiations/sageattn_v2_mxfp8_k256_fp16.cpp",
+        "csrc/sageattn/v3_pure/sageattn_v3_pure_fwd.cpp",
+    }
+)
 
 
 def get_positive_int_env(name, default):
@@ -818,6 +842,16 @@ def classify_cmake_family(source):
     return "core"
 
 
+def _repo_relative_source(source):
+    path = Path(source)
+    if path.is_absolute():
+        try:
+            return path.relative_to(this_dir).as_posix()
+        except ValueError:
+            return path.as_posix()
+    return source
+
+
 def write_cmake_source_manifest(sycl_sources, host_sources, compile_macros):
     """Write stable CMake source lists after all generators have run."""
     global DEEPKLOX_ENABLED_CMAKE_FAMILIES, DEEPKLOX_MHA_COMPILE_TIERS
@@ -843,8 +877,13 @@ def write_cmake_source_manifest(sycl_sources, host_sources, compile_macros):
         )
 
     families = {name: [] for name in DEEPKLOX_CMAKE_FAMILIES}
+    heavy_families = {name: [] for name in DEEPKLOX_CMAKE_FAMILIES}
     for source in normalized_sycl:
-        families[classify_cmake_family(source)].append(source)
+        family = classify_cmake_family(source)
+        if _repo_relative_source(source) in DEEPKLOX_HEAVY_COMPILE_SOURCES:
+            heavy_families[family].append(source)
+        else:
+            families[family].append(source)
 
     # mqa_logits_interface.cpp is intentionally host-only today. Keep that
     # property after its device implementation moves into deepklox_core.
@@ -854,7 +893,7 @@ def write_cmake_source_manifest(sycl_sources, host_sources, compile_macros):
     DEEPKLOX_ENABLED_CMAKE_FAMILIES = tuple(
         family
         for family in DEEPKLOX_CMAKE_FAMILIES
-        if families[family] or host_families[family]
+        if families[family] or heavy_families[family] or host_families[family]
     )
 
     # MHA kernels compile in two job pools by compile memory, before the other families.
@@ -884,6 +923,11 @@ def write_cmake_source_manifest(sycl_sources, host_sources, compile_macros):
         cmake_name = family.upper()
         content.append(
             emit_list(f"DEEPKLOX_{cmake_name}_SYCL_SOURCES", families[family])
+        )
+        content.append(
+            emit_list(
+                f"DEEPKLOX_{cmake_name}_HEAVY_SYCL_SOURCES", heavy_families[family]
+            )
         )
         content.append(
             emit_list(f"DEEPKLOX_{cmake_name}_HOST_SOURCES", host_families[family])
@@ -1233,11 +1277,13 @@ if IS_XPU:
             "csrc/mla/instantiations/sparse_mla_prefill_v4_fp8_v32.cpp",
             "csrc/mla/instantiations/sparse_mla_prefill_v4_bf16_576.cpp",
             "csrc/mla/instantiations/sparse_mla_prefill_v4_v41_h32.cpp",
+            "csrc/mla/instantiations/sparse_mla_prefill_v4_v41_mxfp4_h32.cpp",
             "csrc/mla/instantiations/sparse_mla_prefill_v4_raw512_h32.cpp",
             "csrc/mla/instantiations/sparse_mla_prefill_v4_bf16_h32.cpp",
             "csrc/mla/instantiations/sparse_mla_prefill_v4_fp8_v32_h32.cpp",
             "csrc/mla/instantiations/sparse_mla_prefill_v4_bf16_576_h32.cpp",
             "csrc/mla/instantiations/sparse_mla_prefill_v4_v41_h16.cpp",
+            "csrc/mla/instantiations/sparse_mla_prefill_v4_v41_mxfp4_h16.cpp",
             "csrc/mla/instantiations/sparse_mla_prefill_v4_raw512_h16.cpp",
             "csrc/mla/instantiations/sparse_mla_prefill_v4_bf16_h16.cpp",
             "csrc/mla/instantiations/sparse_mla_prefill_v4_fp8_v32_h16.cpp",
@@ -1482,6 +1528,7 @@ if IS_XPU:
             "csrc/megamoe/megamoe_one.cpp",
             "csrc/megamoe/megamoe_sigmoid.cpp",
             "csrc/megamoe/megamoe_sqrtsoftplus.cpp",
+            "csrc/megamoe/megamoe_softmax256.cpp",
             "csrc/megamoe/megamoe_sigmoid_mx8.cpp",
             "csrc/megamoe/small/megamoe_small.cpp",
             "csrc/megamoe/small/megamoe_small_ids.cpp",
@@ -1547,6 +1594,9 @@ if IS_XPU:
         # Thin adapters over the sycl-tla GDN kernels.
         interface_sources += [
             "csrc/gdn/xe_3/gdn_prefill_xe3.cpp",
+            # Own TU so the SmallBatch Stage-2 checkpoint instances compile in
+            # a separate IGC device module from the plain v2 prefill kernels.
+            "csrc/gdn/xe_3/gdn_prefill_smallbatch_ckpt_xe3.cpp",
             "csrc/gdn/xe_3/gdn_prefill_single_launch_xe3.cpp",
             # Not merged into the plain unit (checkpoint, bf16-row checkpoint,
             # kL1 instances): IGC compiles a TU's kernels as one module, and
@@ -1611,7 +1661,11 @@ if IS_XPU:
         )
 
     if xpu_hc_enabled:
-        interface_sources += ["csrc/hc/hc_ops.cpp", "csrc/hc/hc_up_gate_mix.cpp"]
+        interface_sources += [
+            "csrc/hc/hc_ops.cpp",
+            "csrc/hc/hc_combine_down.cpp",
+            "csrc/hc/hc_up_gate_mix.cpp",
+        ]
     if xpu_ple_enabled:
         interface_sources += ["csrc/ple/ple_gate.cpp"]
 
@@ -1704,7 +1758,7 @@ if IS_XPU:
                 BINARY_NAME,
                 sources=[
                     "CMakeLists.txt",
-                    "csrc/flash_api.cpp",
+                    "csrc/torch_bindings.cpp",
                     *sycl_sources,
                     *host_sources,
                 ],
@@ -1713,7 +1767,11 @@ if IS_XPU:
         print(f"Using CMake split-library build manifest: {source_manifest}")
     else:
         rename_cpp_to_sycl(sycl_sources)
-        renamed_sources = ["csrc/flash_api.cpp", *host_sources]
+        renamed_sources = [
+            "csrc/flash_api.cpp",
+            "csrc/torch_bindings.cpp",
+            *host_sources,
+        ]
         renamed_sources += [os.path.splitext(src)[0] + ".sycl" for src in sycl_sources]
 
         # Common to every extension; restored after each build_extension().
@@ -1916,13 +1974,39 @@ class NinjaBuildExtension(BuildExtension):
                 subprocess.run([ccache, "--show-log-stats"], check=False)
 
 
+def check_dispatcher_loader(package_dir, *, clean_build=False):
+    # Python imports a native extension before the dispatcher loader _C.py.
+    for pattern in ("_C.so", "_C.*.so"):
+        for stale in package_dir.glob(pattern):
+            if not clean_build:
+                raise RuntimeError(
+                    f"Remove {stale}; it shadows the dispatcher loader _C.py"
+                )
+            stale.unlink()
+
+
 class CMakeBuildExtension(build_ext):
     _built = False
+
+    def get_ext_filename(self, fullname):
+        if fullname == BINARY_NAME:
+            return os.path.join("deepklox", "libdeepklox_ops.so")
+        if fullname == BINARY_NAME.rsplit(".", 1)[-1]:
+            return "libdeepklox_ops.so"
+        return super().get_ext_filename(fullname)
 
     def build_extension(self, ext):
         if CMakeBuildExtension._built:
             return
         max_jobs = ensure_max_jobs()
+        heavy_compile_jobs = (
+            0
+            if max_jobs == 1
+            else min(
+                max_jobs,
+                get_positive_int_env("DEEPKLOX_HEAVY_JOBS", DEFAULT_HEAVY_JOBS),
+            )
+        )
         requested_parallel_links = get_positive_int_env("DEEPKLOX_PARALLEL_LINKS", 2)
         enabled_family_count = len(DEEPKLOX_ENABLED_CMAKE_FAMILIES)
         if enabled_family_count == 0:
@@ -1931,6 +2015,10 @@ class CMakeBuildExtension(build_ext):
         per_link_jobs = max(1, LINK_JOBS // parallel_links)
         output_dir = Path(self.get_ext_fullpath(ext.name)).parent.absolute()
         output_dir.mkdir(parents=True, exist_ok=True)
+        source_dir = (Path(this_dir) / "deepklox").resolve()
+        check_dispatcher_loader(
+            output_dir, clean_build=output_dir.resolve() != source_dir
+        )
         for family in DEEPKLOX_CMAKE_FAMILIES:
             if family not in DEEPKLOX_ENABLED_CMAKE_FAMILIES:
                 (output_dir / f"libdeepklox_{family}.so").unlink(missing_ok=True)
@@ -1940,15 +2028,6 @@ class CMakeBuildExtension(build_ext):
         torch_root = Path(torch.__file__).parent
         torch_lib_dir = torch_root / "lib"
         torch_include_dirs = torch.utils.cpp_extension.include_paths(device_type="xpu")
-        python_include_dirs = []
-        for key in ("include", "platinclude"):
-            include_dir = sysconfig.get_path(key)
-            if include_dir:
-                python_include_dirs.append(include_dir)
-        python_include_dirs.append(os.fspath(Path(sys.prefix) / "include"))
-        python_include_dirs = [
-            path for path in dict.fromkeys(python_include_dirs) if os.path.isdir(path)
-        ]
         library_dirs = torch.utils.cpp_extension.library_paths(device_type="xpu")
         compiler = shutil.which("icpx")
         if compiler is None:
@@ -1968,9 +2047,6 @@ class CMakeBuildExtension(build_ext):
             f"-DDEEPKLOX_OUTPUT_DIR={output_dir}",
             "-DDEEPKLOX_SOURCE_MANIFEST="
             f"{Path(this_dir) / 'build' / 'generated' / 'deepklox_sources.cmake'}",
-            f"-DDEEPKLOX_PYTHON_EXECUTABLE={sys.executable}",
-            f"-DDEEPKLOX_PYTHON_INCLUDE_DIRS={';'.join(python_include_dirs)}",
-            f"-DDEEPKLOX_EXTENSION_SUFFIX={sysconfig.get_config_var('EXT_SUFFIX')}",
             f"-DDEEPKLOX_TORCH_LIB_DIR={torch_lib_dir}",
             f"-DDEEPKLOX_TORCH_INCLUDE_DIRS={';'.join(torch_include_dirs)}",
             f"-DDEEPKLOX_LIBRARY_DIRS={';'.join(library_dirs)}",
@@ -1979,6 +2055,7 @@ class CMakeBuildExtension(build_ext):
             f"-DDEEPKLOX_AOT_DEVICE={arch_str}",
             f"-DDEEPKLOX_CXX11_ABI={int(torch._C._GLIBCXX_USE_CXX11_ABI)}",
             f"-DDEEPKLOX_COMPILE_JOBS={max_jobs}",
+            f"-DDEEPKLOX_HEAVY_COMPILE_JOBS={heavy_compile_jobs}",
             f"-DDEEPKLOX_PARALLEL_LINKS={parallel_links}",
             f"-DDEEPKLOX_LINK_JOBS={per_link_jobs}",
             "-DDEEPKLOX_GRF_SIZE=512",
@@ -2061,6 +2138,9 @@ class CMakeBuildExtension(build_ext):
                     self.copy_file(os.fspath(src), os.fspath(dst), level=self.verbose)
 
     def run(self):
+        if self.inplace and self.extensions:
+            build_py = self.get_finalized_command("build_py")
+            check_dispatcher_loader(Path(build_py.get_package_dir("deepklox")))
         super().run()
         # Unlike the legacy .sycl-copy path, CMake consumes generated .cpp
         # files directly. Preserve them and their mtimes so Ninja can perform a
@@ -2071,6 +2151,26 @@ class CMakeBuildExtension(build_ext):
         if ccache and stats_log and Path(stats_log).is_file():
             print("ccache statistics for this build:", flush=True)
             subprocess.run([ccache, "--show-log-stats"], check=False)
+
+
+_cmdclass = {
+    "build_ext": (
+        CMakeBuildExtension if BUILD_BACKEND == "cmake" else NinjaBuildExtension
+    )
+}
+if BUILD_BACKEND == "cmake" and _bdist_wheel is not None:
+
+    class CrossPythonBdistWheel(_bdist_wheel):
+        def get_tag(self):
+            _, _, plat = super().get_tag()
+            return ("cp310", "abi3", plat)
+
+        def write_wheelfile(self, *args, **kwargs):
+            # Runs after install has populated bdist_dir and before it is packed.
+            check_dispatcher_loader(Path(self.bdist_dir) / "deepklox")
+            super().write_wheelfile(*args, **kwargs)
+
+    _cmdclass["bdist_wheel"] = CrossPythonBdistWheel
 
 
 setup(
@@ -2099,12 +2199,8 @@ setup(
         "Operating System :: Unix",
     ],
     ext_modules=ext_modules,
-    cmdclass={
-        "build_ext": (
-            CMakeBuildExtension if BUILD_BACKEND == "cmake" else NinjaBuildExtension
-        )
-    },
-    python_requires=">=3.9",
+    cmdclass=_cmdclass,
+    python_requires=">=3.10",
     install_requires=[
         "torch",
     ],

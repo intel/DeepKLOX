@@ -5,6 +5,9 @@
 Cases (per-rank shapes):
   qwen38_block     Qwen3.8-Flash-Next tp2: E 512, top-10, H 2560, I 320; in-kernel router, BF16 shared Is 320
                    with sigmoid gate (row-major and N-contiguous shared down).
+  qwen4_routed     Qwen4-35B-A3B tp1: E 256, top-8, H 2048, I 512; in-kernel router, no shared expert.
+  qwen36_block     Qwen3.6-35B-A3B tp1: E 256, top-8, H 2048, I 512; in-kernel router, BF16 shared Is 512
+                   with sigmoid gate.
   qwen38_experts   same routed experts, caller top-k and caller-quantized MXFP4 x.
   glm53_routed     GLM-5.3-Flash tp4: E 288, top-8, H 4096, I 512; caller top-k, swiglu_limit 10.
   glm53_block      glm53_routed + ungated MXFP8 (W8A8) shared expert Is 512, vLLM's K-major scales.
@@ -91,6 +94,21 @@ except ImportError:
     XpuFusedMoe = None
 
 DEV = "xpu"
+# Xe-cores (subslices) the persistent kernel fills one work-group each; the
+# task layout (OneUnitTasks vs TailSplit) is chosen from this count.
+_WORKERS = None
+
+
+def workers():
+    global _WORKERS
+    if _WORKERS is None:
+        try:
+            _WORKERS = torch.xpu.get_device_properties(DEV).gpu_subslice_count
+        except (AttributeError, RuntimeError):
+            _WORKERS = 0
+    return _WORKERS
+
+
 SYNC_COUNTERS = 6 + 2 * 16  # claim .. sh2_claim, ready[16], done[16]
 L2_BYTES = None  # set in main(): --l2-mb or the device's last-level cache
 TABLE = slice(4096, 4096 + 16 + 1024)  # rt_done, expert masks
@@ -107,6 +125,10 @@ CASES = {
         router=True,
         shared="bf16_gated",
         down_nk=True,
+    ),
+    "qwen4_routed": dict(E=256, K=8, H=2048, I=512, Is=0, router=True),
+    "qwen36_block": dict(
+        E=256, K=8, H=2048, I=512, Is=512, router=True, shared="bf16_gated"
     ),
     "qwen38_experts": dict(E=512, K=10, H=2560, I=320, Is=0, given_x=True),
     "glm53_routed": dict(E=288, K=8, H=4096, I=512, Is=0, limit=10.0),
@@ -339,6 +361,12 @@ def make_set(c, seed):
     def bf16(*shape, s):
         return (torch.randn(*shape, device=DEV, generator=g) * s).to(torch.bfloat16)
 
+    def make_moe(**kw):
+        moe = XpuFusedMoe(**kw)
+        if hasattr(moe, "prepack_weights"):
+            moe.prepack_weights()
+        return moe
+
     st = {}
     if c.get("w16"):
         # XpuFusedMoe prepacks the checkpoint-layout weights for the Xe3 grouped GEMM.
@@ -348,7 +376,7 @@ def make_set(c, seed):
         def w(*shape):
             return torch.randn(*shape, device=DEV, generator=g, dtype=dt).mul_(0.03)
 
-        moe = XpuFusedMoe(
+        moe = make_moe(
             w13=p(w(E, 2 * inter, H)),
             w13_scales=None,
             w13_bias=None,
@@ -378,7 +406,7 @@ def make_set(c, seed):
         else:
             # MegaMOE reads the tensors XpuFusedMoe rewrites in place, as in vLLM.
             p = lambda t: torch.nn.Parameter(t.contiguous(), requires_grad=False)  # noqa: E731
-            moe = XpuFusedMoe(
+            moe = make_moe(
                 w13=p(w13),
                 w13_scales=p(s13),
                 w13_bias=None,
@@ -423,7 +451,7 @@ def make_set(c, seed):
         )
         if XpuFusedMoe is not None:
             p = lambda t, d: torch.nn.Parameter(t.view(d), requires_grad=False)  # noqa: E731
-            st["moe"] = XpuFusedMoe(
+            st["moe"] = make_moe(
                 w13=p(w13[:E].contiguous(), torch.float4_e2m1fn_x2),
                 w13_scales=p(s13[:E].contiguous(), torch.float8_e8m0fnu),
                 w13_bias=None,
@@ -442,7 +470,7 @@ def make_set(c, seed):
         return st
     if XpuFusedMoe is not None:
         p = lambda t, d: torch.nn.Parameter(t.view(d), requires_grad=False)  # noqa: E731
-        moe = XpuFusedMoe(
+        moe = make_moe(
             w13=p(w13, torch.float4_e2m1fn_x2),
             w13_scales=p(s13, torch.float8_e8m0fnu),
             w13_bias=None,
@@ -718,6 +746,16 @@ def graph_time(fn, sets, args, reps):
     return statistics.median(ms) * 1e3 / len(order), outs[0]
 
 
+def task_mode(pairs, intermediate, slice_, workers, max_mode, more):
+    """Task layout of megamoe_config.hpp::task_mode."""
+    tasks = (pairs * (intermediate // slice_) + 1) // 2
+    if tasks > workers:
+        return 1 if more and tasks <= workers + workers // 2 else 0
+    if 2 * tasks > workers:
+        return 0
+    return 2 if max_mode >= 2 and 4 * tasks <= workers else 1
+
+
 def variant(c, m):
     """Kernel instance the call dispatches to."""
     if c.get("w16"):
@@ -726,6 +764,27 @@ def variant(c, m):
         return f"SharedApart<SwigluClamp<SigmoidBiasRouter<RoutedMxfp8<{8 if m <= 8 else 16}>>>>"
     if c.get("sigmoid"):
         return f"GivenX<SigmoidBiasRouter<Mxfp4Moe<{8 if m <= 8 else 16}>>>"
+    if c.get("router") and c["E"] == 256:
+        if m <= 4 and c.get("shared") != "mxfp8" and not c.get("limit"):
+            return "megamoe_small::SoftmaxRouter256<8>"
+        base = f"SoftmaxRouter256<Mxfp4Moe<{8 if m <= 8 else 16}>>"
+        # megamoe.cpp: with M <= 8, no shared expert and no bias, the main
+        # kernel takes task_mode(pairs, I, 64, workers, 1, false); clamp
+        # calls force mode 0 (TailSplit + SwigluClamp).
+        mode = 0
+        if m <= 8 and not c.get("shared") and not c.get("limit"):
+            mode = task_mode(m * c["K"], c["I"], 64, workers(), 1, False)
+        if c.get("shared") == "mxfp8":
+            base = f"SharedMxfp8<TailSplit<{base}>>"
+            if c.get("limit"):
+                base = f"SwigluClamp<{base}>"
+        elif c.get("limit"):
+            base = f"SwigluClamp<TailSplit<{base}>>"
+        elif mode == 1:
+            base = f"OneUnitTasks<{base}>"
+        else:
+            base = f"TailSplit<{base}>"
+        return base
     name = (
         "GivenX"
         if c.get("given_x")

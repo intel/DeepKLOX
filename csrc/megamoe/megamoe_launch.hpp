@@ -184,6 +184,11 @@ void launch_sqrtsoftplus(sycl::queue &queue, const Args &a, int64_t workers,
                          int64_t n_experts);
 void check_sqrtsoftplus(sycl::queue &queue, std::vector<KernelCheck> &out);
 
+// 256-expert top-8 softmax router instances (megamoe_softmax256.cpp).
+void launch_softmax256(sycl::queue &queue, const Args &a, int64_t workers,
+                       bool small, bool clamp, bool shared_mx8, bool one_unit);
+void check_softmax256(sycl::queue &queue, std::vector<KernelCheck> &out);
+
 // Sigmoid + bias router with MXFP8 routed experts, optionally the packed MXFP8
 // shared expert (megamoe_sigmoid_mx8.cpp).
 void launch_sigmoid_mx8(sycl::queue &queue, const Args &a, int64_t workers,

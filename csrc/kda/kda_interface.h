@@ -125,7 +125,11 @@ at::Tensor kda_prefill_with_conv(
     const at::Tensor& state_indices,
     double lower_bound,
     const c10::optional<at::Tensor>& v_conv_weight_tap_major,
-    const c10::optional<at::Tensor>& out);
+    const c10::optional<at::Tensor>& out,
+    const c10::optional<at::Tensor>& checkpoint_state,
+    const c10::optional<at::Tensor>& checkpoint_cu_starts,
+    const c10::optional<at::Tensor>& checkpoint_indices,
+    int64_t checkpoint_every_n_tokens);
 
 at::Tensor kda_decode(
     const at::Tensor& q,

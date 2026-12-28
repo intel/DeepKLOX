@@ -6,8 +6,9 @@
  ******************************************************************************/
 
 #include <ATen/xpu/XPUContext.h>
-#include <torch/extension.h>
+#include <torch/types.h>
 
+#include "gdn_host_checks.h"
 #include "gdn_interface.h"
 #include "../../flash_common_xpu.hpp"
 #include "../../namespace_config.h"
@@ -111,14 +112,8 @@ fused_gdn_gating(
     // A_log / dt_bias are tiny per-head vectors ([num_heads]); accept float32,
     // float16 or bfloat16 and upcast to float32 internally so the caller does
     // not have to pre-cast them every step.
-    TORCH_CHECK(A_log.scalar_type() == at::kFloat ||
-                    A_log.scalar_type() == at::kHalf ||
-                    A_log.scalar_type() == at::kBFloat16,
-                "A_log must be float32, float16, or bfloat16");
-    TORCH_CHECK(dt_bias.scalar_type() == at::kFloat ||
-                    dt_bias.scalar_type() == at::kHalf ||
-                    dt_bias.scalar_type() == at::kBFloat16,
-                "dt_bias must be float32, float16, or bfloat16");
+    check_gate_param_dtype(A_log, "A_log");
+    check_gate_param_dtype(dt_bias, "dt_bias");
     TORCH_CHECK(a.scalar_type() == at::kFloat ||
                     a.scalar_type() == at::kHalf ||
                     a.scalar_type() == at::kBFloat16,

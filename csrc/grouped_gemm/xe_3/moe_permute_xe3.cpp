@@ -13,7 +13,7 @@
 #include <ATen/core/Tensor.h>
 #include <ATen/MemoryOverlap.h>
 
-#include <torch/extension.h>
+#include <torch/types.h>
 #include <c10/xpu/XPUStream.h>
 #include <c10/core/DeviceGuard.h>
 

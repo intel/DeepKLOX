@@ -29,7 +29,7 @@
 /csrc/gated_mla/ @wuxun-zhang @YangQun1 @mingfeima @xinyu-intel
 /csrc/mqa_logits/ @wuxun-zhang @YangQun1 @mingfeima @xinyu-intel
 /csrc/kpool/ @wuxun-zhang @YangQun1 @mingfeima @xinyu-intel
-/csrc/qsa/ @wuxun-zhang @YangQun1 @mingfeima @xinyu-intel
+/csrc/qsa/ @wuxun-zhang @YangQun1 @mingfeima @xinyu-intel @airMeng
 
 # linear attention
 /csrc/gdn/ @Elyasafb @YangQun1 @jzhoulon @gadmolkho
@@ -37,7 +37,7 @@
 /csrc/kda/ @YangQun1 @jzhoulon @Elyasafb @gadmolkho 
 
 # bsa
-/csrc/bsa/ @hshen14 @jianan-gu
+/csrc/bsa/ @hshen14 @jianan-gu @yiliu30
 
 # sage attention
-/csrc/sageattn/ @hshen14 @jianan-gu
+/csrc/sageattn/ @hshen14 @jianan-gu @luoyu-intel

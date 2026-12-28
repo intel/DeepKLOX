@@ -35,7 +35,14 @@ torch::Tensor moe_gemm(
     int64_t activation,   // 0 = none, 1 = silu(gate) * up (gate/up GEMM: bf16, mxfp8, fp8 tensor-scaled,
                           // mxfp4, W4A8 or INT4 x INT8, not fp8_block; output N/2 wide)
     int64_t num_tokens,   // tokens routed into A (speed only), or -1
-    int64_t decode);  // decode hint (speed only): -1 none, 0 prefill, 1 decode
+    int64_t decode,  // decode hint (speed only): -1 none, 0 prefill, 1 decode
+    // Gate/up MX only: output MX quantized in A's format (e4m3 [Total_M, N/2] or packed e2m1
+    // [Total_M, N/4]) and its e8m0 scales written to out_scale, laid out by out_scale_desc
+    // (moe_a_scale_desc of m_counts, scale_k N/64); both or neither.
+    const c10::optional<at::Tensor>& out_scale,
+    const c10::optional<at::Tensor>& out_scale_desc,
+    // MXFP4 out_scale exponent: 0 ceil(log2(amax / 6)), 1 OCP floor(log2(amax)) - 2.
+    int64_t out_scale_rule);
 
 // The kernel's own device B prepack.
 torch::Tensor moe_prepack_b(torch::Tensor b, bool e4m3_activations, bool int8_activations,

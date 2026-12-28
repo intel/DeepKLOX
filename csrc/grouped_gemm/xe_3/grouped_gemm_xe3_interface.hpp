@@ -62,8 +62,8 @@
 
     options (deepklox::moe::MoeOptions, moe_api.hpp) carries the internal
     probing knobs, forwarded verbatim into moe_prepare_kernel: force_mid
-    widens the mid window, force_no_mid disables mid tiling and wins over
-    force_mid, memory_config overrides the detected memory configuration.
+    runs Mid where the K rule gives none, force_no_mid disables mid tiling
+    and wins over force_mid, memory_config overrides the detected memory configuration.
 
     Supported paths: bf16 (no scales); fp8 e4m3 with per-token/per-expert
     (tensor, E8M0), per-tensor/per-expert (tensor, FP32), MX block, or 128x128
@@ -89,6 +89,7 @@
     used as given.
  */
 #include <torch/all.h>
+#include <ATen/MemoryOverlap.h>
 #include <ATen/xpu/XPUContext.h>
 #include <c10/xpu/XPUFunctions.h>
 #include <c10/xpu/XPUStream.h>
@@ -110,6 +111,7 @@
 // moe_prepare_kernel / moe_launch_kernel; moe_setup_inputs.hpp the per-dtype
 // Configs, ScaleKind and VendorTensorMapping.
 #include "grouped_gemm/grouped_gemm_interface.h"  // kBlock2dMaxExtent
+#include "grouped_gemm/xe_3/kernels/moe_grouped_gemm/moe_mx_quant.hpp"  // kMxGroup
 #include "grouped_gemm/xe_3/kernels/moe_grouped_gemm/runner/moe_api.hpp"
 #include "grouped_gemm/xe_3/kernels/moe_grouped_gemm/runner/moe_setup_inputs.hpp"
 #include "grouped_gemm/xe_3/kernels/moe_grouped_gemm/mxfp4_down/mxfp4_down.h"
@@ -127,8 +129,8 @@ static_assert(MOE_PREPACKED_B_LOAD_MXFP4 && MOE_PREPACKED_B_LOAD_FP8 &&
               "xe3 moe_gemm: deepklox prepacks B for every dtype; build with the "
               "MOE_PREPACKED_B_LOAD_* gates on (the MoE code's default). Plain "
               "(non-prepacked) B needs these flags = 0.");
-static_assert(MOE_PREPACKED_B_ATOM_GROUP_BF16 == 2 && MOE_PREPACKED_B_ATOM_GROUP_FP8 == 2,
-              "xe3 moe_gemm: deepklox.moe_weights packs bf16 and fp8 with K-atom group 2");
+static_assert(MOE_PREPACKED_B_ATOM_GROUP_BF16 == 2 && MOE_PREPACKED_B_ATOM_GROUP_FP8 == 1,
+              "xe3 moe_gemm: deepklox.moe_weights packs bf16 with K-atom group 2, fp8 with 1");
 
 #pragma clang diagnostic ignored "-Wpass-failed"
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
@@ -221,7 +223,10 @@ inline void run_selected_tile(
     int64_t num_tokens,
     int64_t decode,
     deepklox::moe::MoeOptions const& options,
-    bool fp16_scales) {
+    bool fp16_scales,
+    const c10::optional<at::Tensor>& out_scale,
+    const c10::optional<at::Tensor>& out_scale_desc,
+    bool out_scale_ocp) {
   using namespace deepklox::moe;
 
   const int64_t device_index = A.device().index();
@@ -275,6 +280,12 @@ inline void run_selected_tile(
   tm.experts_token_count_device = counts_dev.data_ptr<int32_t>();
   tm.fp16_scales = fp16_scales;  // INT4 x INT8 only
   if (bias.has_value()) tm.bias = moe_bias_view(*bias, N);  // [num_experts, N]
+  if (out_scale.has_value()) {  // output holds the quantized D (grouped_gemm_impl)
+    tm.quant_out = output.data_ptr();
+    tm.quant_out_scale = out_scale->data_ptr();
+    tm.quant_out_scale_desc = out_scale_desc->data_ptr<int32_t>();
+    tm.quant_out_scale_ocp = out_scale_ocp;
+  }
 
   std::string error;
   MoePreparedKernel prepared{};
@@ -455,7 +466,10 @@ inline at::Tensor grouped_gemm_impl(
     int64_t num_tokens,
     int64_t decode,
     deepklox::moe::MoeOptions const& options,
-    int64_t activation) {
+    int64_t activation,
+    const c10::optional<at::Tensor>& out_scale,
+    const c10::optional<at::Tensor>& out_scale_desc,
+    bool out_scale_ocp) {
   const auto A_dtype = A.scalar_type();
   const auto B_dtype = B.scalar_type();
   // 4-bit operands arrive packed two-per-byte as uint8, so the stored inner
@@ -472,9 +486,41 @@ inline at::Tensor grouped_gemm_impl(
   // The kernels write bf16 straight into output's storage: a dtype mismatch or
   // a non-contiguous output (which would be silently written through a copy
   // the caller never sees) is rejected rather than produce garbage.
-  TORCH_CHECK(
-      output.scalar_type() == at::kBFloat16,
-      "xe3 moe_gemm writes bf16 output; got out dtype ", output.scalar_type());
+  // With out_scale the gate/up output is MX quantized in A's format (../grouped_gemm.cpp has
+  // checked activation 1 with an MX-capable dtype pair and the output shape).
+  const bool quant_out = out_scale.has_value();
+  if (quant_out) {
+    const at::ScalarType q_type = is_mxfp4 ? at::kByte : at::kFloat8_e4m3fn;
+    TORCH_CHECK(
+        output.scalar_type() == q_type, "xe3 moe_gemm: a quantized ",
+        is_mxfp4 ? "MXFP4 output is uint8 (packed e2m1)" : "MXFP8 output is float8_e4m3fn",
+        "; got out dtype ", output.scalar_type());
+    TORCH_CHECK(
+        (out_scale->scalar_type() == at::kFloat8_e8m0fnu || out_scale->scalar_type() == at::kByte) &&
+            out_scale->is_contiguous() && out_scale->device() == A.device(),
+        "xe3 moe_gemm: out_scale must be a contiguous float8_e8m0fnu (or uint8) tensor on A's device");
+    // [1, n], as gemm2 reads it: a 1D E8M0 a_scale is a tensor scale.
+    TORCH_CHECK(out_scale->dim() == 2 && out_scale->size(0) == 1,
+                "xe3 moe_gemm: out_scale must be [1, N], the padded MX surface; got ", out_scale->sizes());
+    const int64_t scale_k = N / 2 / deepklox::moe::kMxGroup;
+    const int64_t max_elems = deepklox::moe::ScaleABlock(static_cast<int>(scale_k), 1)
+                                  .max_elems<int64_t>(A.size(0), num_experts);
+    TORCH_CHECK(
+        max_elems <= std::numeric_limits<int32_t>::max() && out_scale->numel() == max_elems,
+        "xe3 moe_gemm: out_scale needs ", max_elems, " elements (the padded A-scale surface of ",
+        A.size(0), " rows, ", num_experts, " experts, scale_k ", scale_k, "), got ",
+        out_scale->numel());
+    TORCH_CHECK(
+        out_scale_desc->scalar_type() == at::kInt && out_scale_desc->is_contiguous() &&
+            out_scale_desc->dim() == 2 && out_scale_desc->size(0) == 2 &&
+            out_scale_desc->size(1) == num_experts + 1 && out_scale_desc->device() == A.device(),
+        "xe3 moe_gemm: out_scale_desc must be a contiguous int32 [2, num_experts + 1] tensor on "
+        "A's device (moe_a_scale_desc)");
+  } else {
+    TORCH_CHECK(
+        output.scalar_type() == at::kBFloat16,
+        "xe3 moe_gemm writes bf16 output; got out dtype ", output.scalar_type());
+  }
   // B's K as stored: the prepacked image's padded K (prepacked_b_bytes depends
   // only on the B width).
   const int64_t B_bytes_per_expert =
@@ -517,6 +563,17 @@ inline at::Tensor grouped_gemm_impl(
       "halved for packed 4-bit) ", B_K_stored, " for K=", K, ", got ", B_K,
       " (deepklox.prepack_moe_weights_xe3)");
   const at::Tensor& counts_dev = m_counts;
+  // The quantized store writes output and out_scale while other work-groups still read the inputs.
+  if (quant_out) {
+    at::assert_no_overlap(output, *out_scale);
+    for (const at::Tensor* written : {static_cast<const at::Tensor*>(&output), &*out_scale}) {
+      for (const c10::optional<at::Tensor>& read :
+           {c10::optional<at::Tensor>(A), c10::optional<at::Tensor>(B), a_scale, b_scale,
+            c10::optional<at::Tensor>(m_counts), out_scale_desc}) {
+        if (read.has_value()) at::assert_no_overlap(*written, *read);
+      }
+    }
+  }
 
   // --- Map the operand dtypes to the benchmark's dtype tag ------------------
   using namespace deepklox::moe;
@@ -569,6 +626,7 @@ inline at::Tensor grouped_gemm_impl(
       // gate/up flavor (../grouped_gemm.cpp has already checked a_scale/b_scale are present
       // and N even); the per-expert B scale has nothing to interleave (one value, not one
       // per N row), so pack_moe_scales_xe3(gate_up=True, is_tensor=True) is a no-op there.
+      TORCH_CHECK(!quant_out, "xe3 moe_gemm: a quantized output needs MX scales, not fp8 tensor scales");
       dtype = activation == 1 ? "fp8_tensor_moe_gate_up" : "fp8_tensor_moe";
       geom = detail::scale_geom<Fp8TensorE4m3Config>(N, K);
     } else {
@@ -625,11 +683,11 @@ inline at::Tensor grouped_gemm_impl(
         m_counts, A_total_M, uniform_m,
         a_block.scale_k > 0 ? a_scale : c10::optional<at::Tensor>{}, a_block);
 
-  // mxfp4 down (no activation, no bias) on the mxfp4_down kernels, unless a probing
-  // option or the decode hint is set: those only the main path honours.
+  // mxfp4 down (no activation, no bias) with dynamic M on the mxfp4_down kernels, unless a
+  // probing option or the decode hint is set: those only the main path honours.
   const bool overridden =
       options.force_mid || options.force_no_mid || options.memory_config != deepklox::moe::kMemoryConfigDetect || decode >= 0;
-  if (is_mxfp4 && activation == 0 && !bias.has_value() && !overridden &&
+  if (is_mxfp4 && activation == 0 && !bias.has_value() && !overridden && uniform_m < 0 &&
       mxfp4_down::run(detail::moe_setup_for_queue(
                           at::xpu::getCurrentXPUStream(A.device().index()).queue(),
                           A.device().index())
@@ -638,9 +696,14 @@ inline at::Tensor grouped_gemm_impl(
                       num_tokens, mxfp4_down_sb_pitch))
     return output;
 
+  // No rows: nothing to quantize (the empty output has no data pointer to store to).
+  if (quant_out && A_total_M == 0) return output;
+  // A quantized output runs the dtype's gate/up_quant flavor (its own tiles and store).
+  const std::string flavor_dtype = quant_out ? std::string(dtype) + "_quant" : std::string(dtype);
   detail::run_selected_tile(
-      dtype, A, B, a_scale, b_scale, bias, output, counts_dev, N, K, num_experts,
-      uniform_m, num_tokens, decode, options, fp16_scales);
+      flavor_dtype.c_str(), A, B, a_scale, b_scale, bias, output, counts_dev, N, K, num_experts,
+      uniform_m, num_tokens, decode, options, fp16_scales, out_scale, out_scale_desc,
+      out_scale_ocp);
   return output;
 }
 

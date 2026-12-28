@@ -99,6 +99,7 @@ FULL_SCOPE_PARAMS = {
     "test_decode_precomputed_gates": {
         "batch_size": [1, 33],
         "H, HV": [(16, 32), (8, 24)],
+        "head_size": [128, 64, 32],
         "state_mode": ["direct", "pool"],
         "state_dtype": ["float32", "bfloat16"],
         "use_qk_l2norm": [True, False],
@@ -125,9 +126,11 @@ CI_SCOPE_PARAMS = {
         "batch_size": [1],
         "state_dtype": ["float32"],
     },
+    # B 43 at Hv 24 (1032 heads) below head_size 128: the 8-row tile's row sums.
     "test_decode_precomputed_gates": {
-        "batch_size": [33],
+        "batch_size": [43],
         "H, HV": [(8, 24)],
+        "head_size": [128, 64],
         "state_mode": ["pool"],
         "state_dtype": ["float32"],
         "use_qk_l2norm": [False],
@@ -1210,18 +1213,21 @@ _SP = SCOPE_PARAMS["test_decode_precomputed_gates"]
 @pytest.mark.parametrize("use_qk_l2norm", _SP["use_qk_l2norm"])
 @pytest.mark.parametrize("state_dtype", _SP["state_dtype"])
 @pytest.mark.parametrize("state_mode", _SP["state_mode"])
+@pytest.mark.parametrize("head_size", _SP["head_size"])
 @pytest.mark.parametrize("H, HV", _SP["H, HV"])
 @pytest.mark.parametrize("batch_size", _SP["batch_size"])
-def test_decode_precomputed_gates(batch_size, H, HV, state_mode, state_dtype, use_qk_l2norm):
+def test_decode_precomputed_gates(batch_size, H, HV, head_size, state_mode, state_dtype,
+                                  use_qk_l2norm):
     """use_fused_gdn_gating=False: a and b carry the float32 g (exp space) and
     beta, A_log and dt_bias are None, and the kernel runs the recurrence alone.
     Output and final state match the reference, which forms the same gates from
-    the raw projections."""
+    the raw projections. B 33 at Hv 32 below head_size 128 runs the plain path's
+    8-row tile, whose rows are summed together."""
     _skip_if_no_xpu()
     torch.manual_seed(11)
     device = torch.device("xpu")
     dtype, sdtype = torch.bfloat16, getattr(torch, state_dtype)
-    K = V = 128
+    K, V = head_size, 128
     q = torch.randn(batch_size, 1, H, K, dtype=dtype, device=device)
     k = torch.randn(batch_size, 1, H, K, dtype=dtype, device=device)
     if not use_qk_l2norm:                   # the caller normalizes q/k
@@ -1502,11 +1508,13 @@ def test_decode_large_launch_with_padded_slot_stride_matches_reference(
 
 
 # bf16 decode tile choice: one wave is gpu_subslice_count * 64 sub-groups of the eight-row
-# tile (one per 8 value rows); the four-row tile runs up to half a wave and past one wave up
-# to 1.5 waves, the eight-row tile otherwise.
+# tile (one per 8 value rows); the four-row tile runs up to half a wave, past one wave up to
+# 1.5 waves the sixteen-row tile, the eight-row tile otherwise.
 _BF16_DECODE_SUBGROUPS_PER_XE_CORE = 64
 _BF16_DECODE_EIGHT_ROW_V_ROWS = 8
 _DECODE_TILE_BF16 = (128, 8, 128, 3)
+_DECODE_TILE_BF16_ROWS16 = (128, 16, 128, 3)
+_BF16_DECODE_ROWS16_GROUP_V_ROWS = 128
 _BF16_GQA_NUM_K_HEADS = 16
 # bf16 decode on 64 B aligned slots stores the state L2 write-back up to this many heads
 # (B * Hv), L2-uncached above. StateMsg values, without and with the lookahead.
@@ -1531,6 +1539,9 @@ if get_test_scope() == "ci":
     _BF16_GQA_CASES = [
         (16, 0.5, 0), (16, 1.0, 0), (16, 1.5, 0), (48, None, 2), (48, None, 3),
     ]
+# (num_v_heads, wave fraction, extra batch, V): a thin second wave at a head_v_dim that fills
+# only part of a sixteen-row work-group (4 and 6 of 8 sub-groups) keeps the other kernels.
+_BF16_GQA_CASES = [c + (128,) for c in _BF16_GQA_CASES] + [(16, 1.5, 0, 64), (16, 1.5, 0, 96)]
 
 
 def _bf16_decode_wave_subgroups():
@@ -1540,10 +1551,14 @@ def _bf16_decode_wave_subgroups():
 
 
 def _expected_bf16_decode_tile(heads, value_size):
-    """The tile of a single-token decode over an aligned bf16 pool at K = 128."""
+    """The tile of a single-token decode over an aligned bf16 pool at K = 128, when
+    GdnDecodeSlmRmwKernel does not take it. The sixteen-row tile runs ahead of that kernel."""
     wave = _bf16_decode_wave_subgroups()
     subgroups = heads * -(-value_size // _BF16_DECODE_EIGHT_ROW_V_ROWS)
-    if 2 * subgroups <= wave or (subgroups > wave and 2 * subgroups <= 3 * wave):
+    thin = subgroups > wave and 2 * subgroups <= 3 * wave
+    if thin and value_size % _BF16_DECODE_ROWS16_GROUP_V_ROWS == 0:
+        return _DECODE_TILE_BF16_ROWS16
+    if thin or 2 * subgroups <= wave:
         return DECODE_TILE_SMALL
     return _DECODE_TILE_BF16
 
@@ -1572,13 +1587,16 @@ def _decode_slm_floor():
 
 
 @pytest.mark.parametrize("layout", ["aligned", "misaligned_qkv", "pool_off_64b"])
-@pytest.mark.parametrize("num_v_heads, wave_fraction, batch", _BF16_GQA_CASES)
-def test_decode_bf16_state_gqa_matches_reference(num_v_heads, wave_fraction, batch, layout):
-    """K=V=128 decode over a bf16 pool with 16 key heads (GQA 1, 3), against the
+@pytest.mark.parametrize("num_v_heads, wave_fraction, batch, value_size", _BF16_GQA_CASES)
+def test_decode_bf16_state_gqa_matches_reference(
+    num_v_heads, wave_fraction, batch, value_size, layout
+):
+    """K=128 decode over a bf16 pool with 16 key heads (GQA 1, 3), against the
     reference, at head counts on both sides of each tile and store limit of this
     device. q, k and v are 16 B aligned, or each starts one element into its
     storage (2 B aligned); the pool is on 64 B lines, or starts 16 B into its
-    storage. Aligned calls from the head floor run GdnDecodeSlmRmwKernel; the rest
+    storage. A thin second wave at V a multiple of 128 runs the sixteen-row tile;
+    other aligned calls from the head floor run GdnDecodeSlmRmwKernel; the rest
     take the tile the wave rule names and the state stores the head count names
     (write-back off 64 B lines). Unread slots stay untouched."""
     _skip_if_no_xpu()
@@ -1587,12 +1605,12 @@ def test_decode_bf16_state_gqa_matches_reference(num_v_heads, wave_fraction, bat
     torch.manual_seed(31)
     device = torch.device("xpu")
     dtype = torch.bfloat16
-    K = 128
+    K, V = 128, value_size
     H, HV = _BF16_GQA_NUM_K_HEADS, num_v_heads
     if wave_fraction is None:
         B = batch
     else:
-        wave_heads = _bf16_decode_wave_subgroups() // (K // _BF16_DECODE_EIGHT_ROW_V_ROWS)
+        wave_heads = _bf16_decode_wave_subgroups() // -(-V // _BF16_DECODE_EIGHT_ROW_V_ROWS)
         B = max(1, int(wave_fraction * wave_heads) // HV) + batch
     offset = 1 if layout == "misaligned_qkv" else 0
 
@@ -1600,7 +1618,7 @@ def test_decode_bf16_state_gqa_matches_reference(num_v_heads, wave_fraction, bat
         n = math.prod(shape)
         return torch.randn(n + offset, dtype=dtype, device=device)[offset:].view(*shape)
 
-    q, k, v = activation(B, 1, H, K), activation(B, 1, H, K), activation(B, 1, HV, K)
+    q, k, v = activation(B, 1, H, K), activation(B, 1, H, K), activation(B, 1, HV, V)
     assert (q.data_ptr() % 16 != 0) == (layout == "misaligned_qkv")
     a = torch.randn(B, 1, HV, dtype=dtype, device=device) * 0.1
     b = torch.randn(B, 1, HV, dtype=dtype, device=device)
@@ -1608,7 +1626,7 @@ def test_decode_bf16_state_gqa_matches_reference(num_v_heads, wave_fraction, bat
     dt_bias = torch.randn(HV, device=device) * 0.1
     slots = 2 * B
     base_pad = 8 if layout == "pool_off_64b" else 0
-    _, pool = _strided_pool(slots, HV, K, K, torch.bfloat16, 0, device, base_pad=base_pad)
+    _, pool = _strided_pool(slots, HV, V, K, torch.bfloat16, 0, device, base_pad=base_pad)
     before = pool.clone()
     read = torch.randperm(slots, device=device)[:B].to(torch.int32)
     scale = K ** -0.5
@@ -1619,10 +1637,11 @@ def test_decode_bf16_state_gqa_matches_reference(num_v_heads, wave_fraction, bat
     ))
     # A build whose profiler records no XPU kernel names checks the results only.
     if tiles is not None:
-        slm = layout == "aligned" and B * HV >= _decode_slm_floor()
+        slm = (layout == "aligned" and B * HV >= _decode_slm_floor()
+               and _expected_bf16_decode_tile(B * HV, V) != _DECODE_TILE_BF16_ROWS16)
         assert (tiles == "slm") == slm, f"B * Hv {B * HV}: GdnDecodeSlmRmwKernel {tiles == 'slm'}"
     if tiles not in (None, "slm"):
-        assert tiles == {_expected_bf16_decode_tile(B * HV, K)}, f"B * Hv {B * HV}: tiles {tiles}"
+        assert tiles == {_expected_bf16_decode_tile(B * HV, V)}, f"B * Hv {B * HV}: tiles {tiles}"
         stores = (_STATE_MSG_L2_WRITE_BACK
                   if B * HV <= _BF16_L2_WRITE_BACK_MAX_HEADS or layout == "pool_off_64b"
                   else _STATE_MSG_L2_UNCACHED)

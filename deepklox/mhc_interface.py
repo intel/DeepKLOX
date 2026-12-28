@@ -4,7 +4,6 @@ from typing import Optional, Tuple
 
 import torch
 
-from . import _C
 
 
 def mhc_pre(
@@ -21,7 +20,7 @@ def mhc_pre(
     norm_eps: float = 1e-6,
     fn_split: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    return _C.mhc_pre(
+    return torch.ops.deepklox.mhc_pre(
         residual,
         fn,
         hc_scale,
@@ -59,7 +58,7 @@ def mhc_pre_delayed(
     ``pre_mix`` is None (model entry). ``next_pre_mix`` is this block's own
     pre-mix; ``post_mix`` and ``comb_mix`` match :func:`mhc_pre`.
     """
-    return _C.mhc_pre_delayed(
+    return torch.ops.deepklox.mhc_pre_delayed(
         residual,
         fn,
         hc_scale,
@@ -91,7 +90,7 @@ def mhc_pre_gemm(
     main-branch-aligned ``"tf32"`` baseline. Passing preallocated ``c`` and
     ``sqrsum`` avoids output allocation in benchmarks.
     """
-    return _C.mhc_pre_gemm(residual, fn, n_splits, c, sqrsum, algo)
+    return torch.ops.deepklox.mhc_pre_gemm(residual, fn, n_splits, c, sqrsum, algo)
 
 
 def mhc_post(
@@ -100,7 +99,7 @@ def mhc_post(
     post_mix: torch.Tensor,
     comb_mix: torch.Tensor,
 ) -> torch.Tensor:
-    return _C.mhc_post(x, residual, post_mix, comb_mix)
+    return torch.ops.deepklox.mhc_post(x, residual, post_mix, comb_mix)
 
 
 def hc_head_fused(
@@ -112,7 +111,7 @@ def hc_head_fused(
     rms_eps: float,
     hc_eps: float,
 ) -> None:
-    _C.hc_head_fused(hs_flat, fn, hc_scale, hc_base, out, rms_eps, hc_eps)
+    torch.ops.deepklox.hc_head_fused(hs_flat, fn, hc_scale, hc_base, out, rms_eps, hc_eps)
 
 
 def mhc_prepare_fn(fn: torch.Tensor) -> torch.Tensor:
@@ -121,7 +120,7 @@ def mhc_prepare_fn(fn: torch.Tensor) -> torch.Tensor:
     Pass the result as ``fn_split`` to ``mhc_pre`` / ``mhc_fused_post_pre`` to
     skip the per-call split. Recompute it after any update to ``fn``.
     """
-    return _C.mhc_prepare_fn(fn)
+    return torch.ops.deepklox.mhc_prepare_fn(fn)
 
 
 def mhc_fused_post_pre(
@@ -141,7 +140,7 @@ def mhc_fused_post_pre(
     norm_eps: float = 1e-6,
     fn_split: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    return _C.mhc_fused_post_pre(
+    return torch.ops.deepklox.mhc_fused_post_pre(
         x,
         residual,
         post_layer_mix,
@@ -183,7 +182,7 @@ def mhc_fused_post_pre_delayed(
     ``pre_mix`` follows :func:`mhc_pre_delayed`. Only implemented on Xe3P;
     raises ``NotImplementedError`` on other devices.
     """
-    return _C.mhc_fused_post_pre_delayed(
+    return torch.ops.deepklox.mhc_fused_post_pre_delayed(
         x,
         residual,
         post_layer_mix,

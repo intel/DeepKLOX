@@ -4,15 +4,21 @@
 
 import pytest
 import torch
+import torch.nn.functional as F
 
 from deepklox import (
     _C,
     causal_conv1d_prepare_weight,
     causal_conv1d_varlen,
     causal_conv1d_varlen_update,
+    kda_causal_conv1d,
     kda_decode,
     kda_prefill,
 )
+
+# The causal_conv1d suite's shared bf16 output tolerance (derivation in
+# test_kda_longer_query_start_loc).
+from .test_causal_conv1d import ATOL, RTOL
 
 pytestmark = pytest.mark.skipif(
     not (torch.xpu.is_available() and hasattr(_C, "is_xe3p") and _C.is_xe3p()),
@@ -157,3 +163,110 @@ class TestCausalConv1d:
         )
         with pytest.raises(RuntimeError, match="pad_slot_id must fit in int32"):
             causal_conv1d_varlen_update(x, state, self._w(), pad_slot_id=-(1 << 40))
+
+    def test_tap_stride_out_of_int32(self):
+        # Width 2 has one tap, so the view needs only dim elements of storage.
+        w = causal_conv1d_prepare_weight(
+            torch.randn(self.dim, 2, dtype=torch.bfloat16, device=DEV)
+        )
+        x = torch.randn(8, self.dim, dtype=torch.bfloat16, device=DEV)
+        qsl = torch.tensor([0, 8], dtype=torch.int32, device=DEV)
+        slots = torch.zeros(1, dtype=torch.int32, device=DEV)
+        state = torch.zeros(self.dim, dtype=torch.bfloat16, device=DEV).as_strided(
+            (1, 1, self.dim), (self.dim, (1 << 32) + self.dim, 1)
+        )
+        with pytest.raises(
+            RuntimeError,
+            match=f"slot stride must be a multiple.*{(1 << 32) + self.dim}",
+        ):
+            causal_conv1d_varlen(x, w, qsl, conv_states=state, cache_indices=slots)
+        with pytest.raises(
+            RuntimeError,
+            match=f"slot stride must be a multiple.*{(1 << 32) + self.dim}",
+        ):
+            causal_conv1d_varlen_update(x[:1], state, w, conv_state_indices=slots)
+
+    def _kda_xw(self):
+        g = torch.Generator(device="cpu").manual_seed(0)
+        x = (torch.randn(8, self.dim, generator=g) * 0.5).to(torch.bfloat16).to(DEV)
+        w = (
+            (torch.randn(self.dim, self.width, generator=g) * 0.4)
+            .to(torch.bfloat16)
+            .to(DEV)
+        )
+        return x, w
+
+    def _kda(self, num_prefills, num_decodes, qsl, tokens, num_spec_decodes=0):
+        """Runs kda_causal_conv1d on _kda_xw() as q, k and v; returns (outputs, state)."""
+        x, w = self._kda_xw()
+        # q, k and v are one conv of 3 * dim channels, so the state holds 3 * dim.
+        state = torch.zeros(
+            2, self.width - 1, 3 * self.dim, dtype=torch.bfloat16, device=DEV
+        )
+        slots = torch.arange(2, dtype=torch.int32, device=DEV)
+        out = kda_causal_conv1d(
+            x,
+            x,
+            x,
+            state,
+            w,
+            w,
+            w,
+            num_prefills,
+            num_decodes,
+            num_spec_decodes,
+            None,
+            qsl,
+            None,
+            slots,
+            None,
+            None,
+            None,
+            None,
+            tokens,
+        )
+        return out, state
+
+    def test_kda_empty_batch(self):
+        qsl = torch.zeros(1, dtype=torch.int32, device=DEV)
+        out, _ = self._kda(0, 0, qsl, 0)
+        assert [tuple(t.shape) for t in out] == [(0, self.dim)] * 3
+
+    def test_kda_longer_query_start_loc(self):
+        # Entries past num_prefills + num_decodes + 1 are ignored.
+        qsl = torch.tensor([0, 4, 8, 8, 8], dtype=torch.int32, device=DEV)
+        out, state = self._kda(2, 0, qsl, 8)
+        torch.xpu.synchronize()
+        x, w = self._kda_xw()
+        x, w, taps = x.float(), w.float(), self.width - 1
+        for b in range(2):
+            # No initial state: each sequence starts from zero history.
+            xx = torch.cat([x.new_zeros(taps, self.dim), x[4 * b : 4 * b + 4]])
+            ref = F.silu(sum(xx[k : k + 4] * w[:, k] for k in range(self.width)))
+            # The reference is fp32 math on the same bf16 inputs, so the error is
+            # the kernel's own: 4 fp32 products (~4 * 2^-24 relative) and one bf16
+            # rounding of the SiLU output (<= 2^-8 * |y|, about 3.9e-3 * |y|).
+            # A boundary or tap bug moves outputs by about one x * w product
+            # (0.2 here), far above ATOL + RTOL * |y|.
+            for y in out:
+                torch.testing.assert_close(
+                    y[4 * b : 4 * b + 4].float(), ref, atol=ATOL, rtol=RTOL
+                )
+            assert torch.equal(state[b], xx[-taps:].repeat(1, 3).to(state.dtype))
+
+    def test_kda_bad_counts(self):
+        qsl = torch.tensor([0, 8], dtype=torch.int32, device=DEV)
+        with pytest.raises(ValueError, match="must be >= 0"):
+            self._kda(-1, 1, qsl, 8)
+        with pytest.raises(ValueError, match="must be >= 0"):
+            self._kda(1, -1, qsl, 8)
+        with pytest.raises(ValueError, match="must be >= 0"):
+            self._kda(1, 0, qsl, 8, num_spec_decodes=-1)
+        with pytest.raises(ValueError, match="must be >= 0"):
+            self._kda(1, 0, qsl, -1)
+        # Tokens with no sequence would return outputs that were never written.
+        with pytest.raises(ValueError, match="num_prefills \\+ num_decodes = 0"):
+            self._kda(0, 0, qsl, 8)
+        # A short query_start_loc must not silently shorten the batch.
+        with pytest.raises(ValueError, match="needs at least 3 entries"):
+            self._kda(2, 0, qsl, 8)

@@ -12,11 +12,6 @@
 
 #include "../../namespace_config.h"
 
-#ifdef __SYCL_DEVICE_ONLY__
-// SPV_INTEL_sigmoid: what Triton emits on Xe for 1 / (1 + exp(-x)).
-extern SYCL_EXTERNAL float __spirv_FSigmoidINTEL(float);
-#endif
-
 namespace FLASH_NAMESPACE {
 
 namespace qsa_attn {
@@ -25,10 +20,9 @@ namespace qsa_attn {
 // bf16 attention output and gating it in a separate bf16 kernel.
 inline uint16_t rounded_gate_bf16(float out, uint16_t gate) {
   using bf16 = sycl::ext::oneapi::bfloat16;
-  float sig = 0.f;
-#ifdef __SYCL_DEVICE_ONLY__
-  sig = float(bf16(__spirv_FSigmoidINTEL(float(sycl::bit_cast<bf16>(gate)))));
-#endif
+  constexpr float kNegLog2E = -1.4426950408889634f; // -log2(e) (0xbfb8aa3b)
+  const float g = float(sycl::bit_cast<bf16>(gate));
+  const float sig = float(bf16(1.0f / (1.0f + sycl::native::exp2(g * kNegLog2E))));
   return sycl::bit_cast<uint16_t>(bf16(float(bf16(out)) * sig));
 }
 

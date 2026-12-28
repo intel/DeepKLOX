@@ -20,7 +20,7 @@
  *      (the log ends at the first negative log slot): tokens 1..num_replay[s]
  *      the previous verify of s recorded there. With num_replay = accepted - 1
  *      of that verify, S becomes the state after its accepted prefix.
- *   3. The tokens run the gated delta rule (fused gates, optional q/k L2 norm)
+ *   3. The tokens run the gated delta rule (either gate form, optional L2 norm)
  *      and write every output. The state after token 0 is written back to
  *      state_slots[s, 0]; for t >= 1 it is written to state_slots[s, t] when
  *      that slot is >= 0 (optional checkpoints); token t >= 1 is recorded in
@@ -35,8 +35,9 @@
  *
  *   q, k       [tokens, H, K] bf16, K = 128.
  *   v          [tokens, HV, V] bf16, V in {64, 128, 256}.
- *   a, b       [tokens, HV] bf16 raw gate logits.
- *   A_log, dt_bias  [HV] fp32.
+ *   a, b       [tokens, HV] bf16 raw gate logits; with undefined A_log and
+ *              dt_bias, the fp32 decay g (exp space) and post-sigmoid beta.
+ *   A_log, dt_bias  [HV] fp32, or both undefined (precomputed gates).
  *   state      [pool, HV, V, K] fp32 or bf16, slot-strided, row-major within a
  *              slot. The recurrence runs in fp32 either way; a bf16 pool only
  *              rounds the state on every store.

@@ -170,6 +170,19 @@ public:
         return status;
       }
     }
+    bool const heads_first = DecodeVarLen || (CollectiveMainloop::BlhdGqa && args.num_heads_kv > 0 &&
+        MHA_NAMESPACE::kernel::fmha_blhd_gqa_heads_first(args.num_heads_q / args.num_heads_kv, args.seq_len_qo));
+    auto valid_pitch = [](FmhaFwdStride const& stride, int bits, bool use_head) {
+      int64_t const pitch = use_head ? stride.head : stride.seq;
+      return pitch > 0 && pitch <= kFmhaMaxBlock2DRows * 8 / bits &&
+             stride.seq >= 0 && stride.head >= 0 && stride.batch >= 0;
+    };
+    if (!valid_pitch(args.stride_q, sizeof_bits_v<ElementQ>, heads_first) ||
+        !valid_pitch(args.stride_o, sizeof_bits_v<ElementO>, heads_first) ||
+        !valid_pitch(args.stride_k, sizeof_bits_v<ElementK>, false) ||
+        !valid_pitch(args.stride_v, sizeof_bits_v<ElementV>, false)) {
+      return fmha_reject(args, "Invalid tensor stride or block-2D pitch");
+    }
     queue_ = args.queue;
 
     ProblemShapeType shape;
@@ -276,9 +289,9 @@ public:
       int const scale_groups_qk = cute::ceil_div(args.head_size_qk, kFmhaBlockScaleGroupSize);
       int const scale_rows_kv = cutlass::round_up(kv_rows, MHA_NAMESPACE::kernel::kBlockScaleRowAlign);
       int const scale_groups_v = cute::ceil_div(scale_rows_kv, kFmhaBlockScaleGroupSize);
-      stride_SK = cutlass::make_cute_packed_stride(StrideScaleK{},
+      stride_SK = MHA_NAMESPACE::kernel::fmha_packed_stride(StrideScaleK{},
           cute::make_shape(scale_rows_kv, scale_groups_qk, args.num_heads_kv, scale_batch));
-      stride_SV = cutlass::make_cute_packed_stride(StrideScaleV{},
+      stride_SV = MHA_NAMESPACE::kernel::fmha_packed_stride(StrideScaleV{},
           cute::make_shape(args.head_size_vo, scale_groups_v, args.num_heads_kv, scale_batch));
       if (pooled_scales) {
         // A zero batch stride also tells the kernel to size the scale surfaces by the pool.
@@ -292,7 +305,7 @@ public:
       int const heads_q = PacksGqa ? args.num_heads_kv : args.num_heads_q;
       auto const shape_scale_Q = cute::make_shape(rows_q, scale_groups_qk, heads_q,
                                                   DecodeVarLen ? args.batch : scale_batch);
-      stride_SQ = cutlass::make_cute_packed_stride(StrideScaleQ{}, shape_scale_Q);
+      stride_SQ = MHA_NAMESPACE::kernel::fmha_packed_stride(StrideScaleQ{}, shape_scale_Q);
     }
 
     // Shape-driven default saturation core count, threaded into the kernel
@@ -308,7 +321,8 @@ public:
         saturation_cores_hint = MHA_NAMESPACE::kernel::estimate_saturation_cores_for_shape(
             shape.batch, shape.num_heads_kv, shape.seq_len_qo,
             shape.seq_len_kv, shape.seq_len_kv_cache, qk_kv_tile_size,
-            shape.num_heads_q);
+            shape.num_heads_q,
+            /*allow_small_grid_1k_split=*/BlockScale || F8kvF16mma);
       }
     }
 

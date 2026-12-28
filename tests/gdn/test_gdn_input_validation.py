@@ -14,6 +14,8 @@ from deepklox.gdn_interface import (
     gated_delta_rule_verify_state_size,
 )
 
+from ..utils import get_test_scope
+
 pytestmark = [
     pytest.mark.skipif(
         not hasattr(_C, "gated_delta_rule_decode"),
@@ -213,6 +215,22 @@ def test_prefill_rejects_bad_cu_seqlens_cpu(bounds, dtype, device):
         _C.chunk_gated_delta_rule(*args)
 
 
+@pytest.mark.parametrize("param", [17, 18], ids=["A_log", "dt_bias"])
+def test_prefill_fused_gating_rejects_a_gate_parameter_of_another_dtype(param):
+    a = torch.zeros(4, 2, device="xpu", dtype=torch.float32)
+    args = _prefill_args(g=a)
+    args[5] = a.clone()
+    args[16] = True
+    args[17] = torch.zeros(2, device="xpu", dtype=torch.float32)
+    args[18] = torch.zeros(2, device="xpu", dtype=torch.float32)
+    args[param] = torch.zeros(2, device="xpu", dtype=torch.int64)
+    name = "A_log" if param == 17 else "dt_bias"
+    with pytest.raises(
+        RuntimeError, match=f"{name} must be float32, float16, or bfloat16"
+    ):
+        _C.chunk_gated_delta_rule(*args)
+
+
 def test_prefill_rejects_cross_device_optional():
     g = torch.zeros(4, 2, dtype=torch.float32)
     with pytest.raises(RuntimeError, match="all tensors must be on q's device"):
@@ -385,6 +403,13 @@ def test_mtp_op_rejects_state_int32_overflow(operand, shape, dimension):
         _C.gated_delta_rule_mtp(*args)
 
 
+def test_mtp_op_rejects_empty_cu_seqlens():
+    args = _mtp_args()
+    args[13] = torch.empty(0, device="xpu", dtype=torch.int32)
+    with pytest.raises(RuntimeError, match=r"cu_seqlens must be 1D \[num_seqs \+ 1\]"):
+        _C.gated_delta_rule_mtp(*args)
+
+
 def _conv_shape_tensors():
     dim = 96
     x = torch.zeros(dim, 4, device="xpu", dtype=BF16)
@@ -450,6 +475,35 @@ def test_conv_update_rejects_cross_device_optional():
         )
 
 
+def test_conv_update_rejects_channel_count_int32_overflow():
+    # 2**30 value heads of 8 channels: v_size is formed in int by the kernels.
+    dim = 96
+    x = torch.zeros(1, dim, device="xpu", dtype=BF16)
+    w = torch.zeros(dim, 4, device="xpu", dtype=BF16)
+    state = torch.zeros(1, dim, 3, device="xpu", dtype=BF16)
+    with pytest.raises(RuntimeError, match="gdn: v_size = .* exceeds int32 range"):
+        _C.causal_conv1d_update(
+            x,
+            state,
+            w,
+            None,
+            "",
+            None,
+            None,
+            None,
+            False,
+            1,
+            1,
+            1 << 30,
+            32,
+            32,
+            8,
+            False,
+            1e-6,
+            None,
+        )
+
+
 def test_conv_update_rejects_total_groups_int32_overflow():
     batch = 32769
     hq = hk = 32768
@@ -461,9 +515,7 @@ def test_conv_update_rejects_total_groups_int32_overflow():
     idx = torch.zeros(batch, device="xpu", dtype=torch.int32)
     accepted = torch.zeros(batch, device="xpu", dtype=torch.int32)
     qsl = torch.zeros(batch + 1, device="xpu", dtype=torch.int32)
-    with pytest.raises(
-        RuntimeError, match="gdn_conv: total_groups exceeds int32 range"
-    ):
+    with pytest.raises(RuntimeError, match="gdn: total_groups exceeds int32 range"):
         _C.causal_conv1d_update(
             x,
             state,
@@ -494,7 +546,7 @@ def test_conv_update_rejects_required_state_len_int32_overflow():
     state = torch.zeros(1, dim, 3, device="xpu", dtype=BF16)
     accepted = torch.empty(0, device="xpu", dtype=torch.int32)
     with pytest.raises(
-        RuntimeError, match="gdn_conv: required_state_len exceeds int32 range"
+        RuntimeError, match="gdn: required_state_len exceeds int32 range"
     ):
         _C.causal_conv1d_update(
             x,
@@ -516,3 +568,67 @@ def test_conv_update_rejects_required_state_len_int32_overflow():
             1e-6,
             None,
         )
+
+
+def _native_spec_update(x, state):
+    # FP16 x is declined by the MTP kernel, so a speculative varlen call runs
+    # the native kernel.
+    dim = x.size(-1)
+    w = torch.zeros(dim, 4, device="xpu", dtype=x.dtype)
+    qsl = torch.tensor([0, x.size(0)], device="xpu", dtype=torch.int32)
+    accepted = torch.ones(1, device="xpu", dtype=torch.int32)
+    return _C.causal_conv1d_update(
+        x,
+        state,
+        w,
+        None,
+        "",
+        None,
+        accepted,
+        qsl,
+        False,
+        1,
+        1,
+        1,
+        32,
+        32,
+        32,
+        False,
+        1e-6,
+        None,
+    )
+
+
+def test_conv_update_rejects_conv_state_len_int32_overflow():
+    dim = 96
+    x = torch.zeros(4, dim, device="xpu", dtype=torch.float16)
+    # Tap stride 0 keeps the 2**31-column view on dim elements of storage.
+    state = torch.zeros(dim, device="xpu", dtype=torch.float16).as_strided(
+        (1, dim, INT32_OVERFLOW), (dim, 1, 0)
+    )
+    with pytest.raises(RuntimeError, match="gdn: conv_state_len exceeds int32 range"):
+        _native_spec_update(x, state)
+
+
+def test_conv_update_rejects_native_x_numel_int32_overflow():
+    dim = 96
+    tokens = INT32_OVERFLOW // dim + 1
+    x_bytes = tokens * dim * 2
+    if get_test_scope() != "full":
+        pytest.skip("allocates a 2**31-element x; full scope only")
+    free_bytes, _ = torch.xpu.mem_get_info()
+    if free_bytes < 2 * x_bytes:
+        pytest.skip("needs free device memory for a 2**31-element x")
+    try:
+        x = torch.empty(tokens, dim, device="xpu", dtype=torch.float16)
+    except torch.OutOfMemoryError:
+        pytest.skip("could not allocate a 2**31-element x")
+    state = torch.zeros(1, dim, 3, device="xpu", dtype=torch.float16)
+    torch.xpu.reset_peak_memory_stats()
+    base = torch.xpu.memory_allocated()
+    with pytest.raises(
+        RuntimeError, match=r"gdn: x.numel\(\) = .* exceeds int32 range"
+    ):
+        _native_spec_update(x, state)
+    # Rejected before the outputs (as large as x) are allocated.
+    assert torch.xpu.max_memory_allocated() - base < x_bytes

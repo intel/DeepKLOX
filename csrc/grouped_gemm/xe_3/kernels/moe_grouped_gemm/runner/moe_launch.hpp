@@ -83,9 +83,9 @@ class GreedyWorkStealingKind;
 // the same kind.
 template <class KindTag>
 class GreedyBiasKind;
-// Kernel-name tag of a gate/up (activation) kernel, so it gets a name apart from the plain
-// kernel of the same kind (same Config, different TiledMMA / store width).
-template <class KindTag>
+// Kernel-name tag of a gate/up kernel, per Activation, so it gets a name apart from the plain
+// kernel and from the other activation's kernel of the same Config (different store and arguments).
+template <class KindTag, class Activation>
 class GreedyGateUpKind;
 
 // D-store cache policy override for the greedy epilogue, every dtype. Policy name is the
@@ -139,6 +139,7 @@ struct PreparedKernel {
   GreedyKernel kernel;
   deepklox::moe::kernel::GreedyDivmods divmods;
   deepklox::moe::kernel::MoeBias bias{};   // device [num_experts, N]; null data: no bias
+  deepklox::moe::kernel::MoeGateUpQuantArgs quant{};   // MoeSiluMxQuantActivation: the quantized D
 };
 
 namespace detail {
@@ -149,8 +150,8 @@ namespace detail {
 template <class Config>
 struct GreedyKernelArguments : GreedyArguments<Config> {
   bool is_dynamic_m = false;   // not read by the kernel
-  deepklox::moe::kernel::MidMask mid_mask;
   bool use_decode_plan = false;
+  int16_t mid_max_m = 0;       // GreedyKernel::mid_max_m
   int sm_count = 0;
   MemoryConfig memory_config = MemoryConfig::kLarge;   // not read by the kernel
   deepklox::moe::kernel::GreedyDivmods divmods{};
@@ -172,6 +173,19 @@ template <class Base>
 struct GreedyBiasKernelArguments : Base {
   deepklox::moe::kernel::MoeBias bias{};
 };
+
+// A quantized-output gate/up kernel's capture: its no-bias capture plus the quantized output, last.
+template <class Base>
+struct GreedyQuantOutKernelArguments : Base {
+  deepklox::moe::kernel::MoeGateUpQuantArgs quant{};
+};
+
+template <class Args>
+inline deepklox::moe::kernel::MoeGateUpQuantArgs greedy_quant_of(Args const &) { return {}; }
+template <class Base>
+inline deepklox::moe::kernel::MoeGateUpQuantArgs greedy_quant_of(GreedyQuantOutKernelArguments<Base> const &args) {
+  return args.quant;
+}
 
 template <class Args>
 inline deepklox::moe::kernel::MoeBias greedy_bias_of(Args const &) { return {}; }
@@ -210,8 +224,8 @@ int32_t greedy_store_spins(MemoryConfig memory_config) {
 
 // The kernel's FastDivmods, built on the host from the kernel's own grid.
 template <deepklox::moe::kernel::GreedyKind KKind, class Tiles, class Config>
-deepklox::moe::kernel::GreedyDivmods greedy_divmods(GreedyArguments<Config> const &a, deepklox::moe::kernel::MidMask mid_mask) {
-  const GreedyGridFor<KKind, Tiles, Config> grid(a.num_experts, a.N, a.K, mid_mask);
+deepklox::moe::kernel::GreedyDivmods greedy_divmods(GreedyArguments<Config> const &a, int32_t mid_max_m) {
+  const GreedyGridFor<KKind, Tiles, Config> grid(a.num_experts, a.N, a.K, mid_max_m);
   const int32_t tiles_per_expert = static_cast<int32_t>(grid.expert_tiles(a.uniform_m).tiles());
   return {cutlass::FastDivmod(grid.normal_n_tiles), cutlass::FastDivmod(grid.mid_n_tiles),
           cutlass::FastDivmod(grid.tiny_n_tiles),
@@ -250,6 +264,7 @@ void launch_kernel_kind(sycl::queue &queue, PreparedKernel<Config> const &prepar
   // Whether this is Config's small-M ladder's Tiny kernel: kernel_compiled's `ladder`.
   constexpr bool kLadder = !cute::is_same_v<TinyTiles, Config>;
   constexpr bool kGateUp = deepklox::moe::kernel::kMoeGateUp<Activation>;
+  constexpr bool kQuantOut = deepklox::moe::kernel::kMoeQuantOut<Activation>;
   // kernel_compiled's `bias`: a bias or gate/up kernel, compiled at store policy 0 only.
   constexpr bool kPolicyZeroTwin = kBias || kGateUp;
 
@@ -259,14 +274,16 @@ void launch_kernel_kind(sycl::queue &queue, PreparedKernel<Config> const &prepar
   static_assert(!WorkStealing || KKind == deepklox::moe::kernel::GreedyKind::All, "the tile handout is dynamic-M only");
   using NoBiasKernelArguments = std::conditional_t<WorkStealing, GreedyWorkStealingKernelArguments<Config>,
                                                    GreedyKernelArguments<Config>>;
-  std::conditional_t<kBias, GreedyBiasKernelArguments<NoBiasKernelArguments>, NoBiasKernelArguments>
+  std::conditional_t<kBias, GreedyBiasKernelArguments<NoBiasKernelArguments>,
+                     std::conditional_t<kQuantOut, GreedyQuantOutKernelArguments<NoBiasKernelArguments>,
+                                        NoBiasKernelArguments>>
       kernel_args{};
   static_cast<GreedyArguments<Config> &>(kernel_args) = args;
   if constexpr (kBias) {
     kernel_args.bias = prepared.bias;
   }
   kernel_args.is_dynamic_m = KKind == deepklox::moe::kernel::GreedyKind::All;
-  kernel_args.mid_mask = kernel.mid_mask;
+  kernel_args.mid_max_m = static_cast<int16_t>(kernel.mid_max_m);
   kernel_args.use_decode_plan = KKind == deepklox::moe::kernel::GreedyKind::All && kernel.use_decode_plan;
   kernel_args.sm_count = kernel.device.sm_count;
   kernel_args.memory_config = kernel.device.memory_config;
@@ -278,10 +295,14 @@ void launch_kernel_kind(sycl::queue &queue, PreparedKernel<Config> const &prepar
   if constexpr (WorkStealing) {
     kernel_args.schedule = kernel.schedule;
   }
-  const size_t scratch_words =
-      (kernel_args.use_decode_plan ? deepklox::moe::kernel::greedy_decode_plan_words(kernel_args.num_experts) : 1) +
-      (kernel_args.mix_hot_rows > 0 ? deepklox::moe::kernel::greedy_mix_plan_words(kernel_args.num_experts) : 0) +
-      (WorkStealing ? deepklox::moe::kernel::kGreedyClaimWords : 0);
+  if constexpr (kQuantOut) {
+    kernel_args.quant = prepared.quant;
+  }
+  const int32_t plan_words = deepklox::moe::kernel::greedy_scratch_words(
+      kernel_args.num_experts, kernel_args.use_decode_plan, kernel_args.mix_hot_rows > 0, WorkStealing);
+  const size_t scratch_words = kQuantOut && Tiles::kQuantStageWords > 0
+                                   ? deepklox::moe::kernel::greedy_quant_stage_offset(plan_words) + Tiles::kQuantStageWords
+                                   : plan_words;
 
   // A core holds 512 threads of these kernels: half-width tiles (256 threads) run two workgroups a core.
   const size_t threads_per_workgroup = Tiles::kThreads;
@@ -301,7 +322,7 @@ void launch_kernel_kind(sycl::queue &queue, PreparedKernel<Config> const &prepar
   using NoBiasKindTag = std::conditional_t<WorkStealing, GreedyWorkStealingKind<KKind>,
                                            std::integral_constant<deepklox::moe::kernel::GreedyKind, KKind>>;
   using BiasKindTag = std::conditional_t<kBias, GreedyBiasKind<NoBiasKindTag>, NoBiasKindTag>;
-  using KindTag = std::conditional_t<kGateUp, GreedyGateUpKind<BiasKindTag>, BiasKindTag>;
+  using KindTag = std::conditional_t<kGateUp, GreedyGateUpKind<BiasKindTag, Activation>, BiasKindTag>;
   const int32_t weights_k = deepklox::moe::kernel::stored_b_k<ElementB>(args.K);
   if constexpr (!kIsScaled<Config>) {
     if constexpr (kernel_compiled<Config>(KKind, kLadder, BigKPrefetchDistance, WorkStealing,
@@ -310,17 +331,17 @@ void launch_kernel_kind(sycl::queue &queue, PreparedKernel<Config> const &prepar
           GemmCuteName<ElementA, ElementA, ElementD, LayoutA, LayoutB, LargeBucketTile, TinyTiles,
                        KindTag>>(
           sycl::nd_range<3>(global_range, local_range), kernel_props, [=](auto) {
-            deepklox::moe::kernel::MoEGEMMGreedy<KKind, Config::no_mid, WorkStealing, kBias, deepklox::moe::kernel::MoePlainMainloop<>, MoeDeferStoreOff,
+            deepklox::moe::kernel::MoEGEMMGreedy<KKind, Config::no_mid, kGreedyTallMidMFor<Config>, WorkStealing, kBias, deepklox::moe::kernel::MoePlainMainloop<>, MoeDeferStoreOff,
                                void, void, GreedyDStoreFor<Config, kGateUp, ElementA>,
                                LayoutA, LayoutB, LayoutD, Tiles, Activation>(
                 kernel_args.activations, kernel_args.weights, kernel_args.scales_a,
                 kernel_args.scales_b, kernel_args.outputs, kernel_args.expert_rows,
                 kernel_args.num_experts, kernel_args.N, kernel_args.K, weights_k,
-                /*GroupN=*/0, /*GroupK=*/0, kernel_args.uniform_m, kernel_args.mid_mask,
+                /*GroupN=*/0, /*GroupK=*/0, kernel_args.uniform_m, kernel_args.mid_max_m,
                 kernel_args.use_decode_plan,
                 static_cast<int32_t *>(syclex::get_work_group_scratch_memory()),
                 kernel_args.divmods, greedy_schedule_of(kernel_args), /*fp16_scales=*/false,
-                greedy_bias_of(kernel_args));
+                greedy_bias_of(kernel_args), greedy_quant_of(kernel_args));
           });
     }
   } else {
@@ -341,17 +362,17 @@ void launch_kernel_kind(sycl::queue &queue, PreparedKernel<Config> const &prepar
             GemmCuteName<ElementA, ElementB, ElementD, LayoutA, LayoutB, LargeBucketTile, TinyTiles,
                          KindTag, DistanceTag>>(
             sycl::nd_range<3>(global_range, local_range), kernel_props, [=](auto) {
-              deepklox::moe::kernel::MoEGEMMGreedy<KKind, Config::no_mid, WorkStealing, kBias, Mainloop, Store0,
+              deepklox::moe::kernel::MoEGEMMGreedy<KKind, Config::no_mid, kGreedyTallMidMFor<Config>, WorkStealing, kBias, Mainloop, Store0,
                                  void, void, GreedyDStoreFor<Config, kGateUp, ElementA>,
                                  LayoutA, LayoutB, LayoutD, Tiles, Activation>(
                   kernel_args.activations, kernel_args.weights, kernel_args.scales_a,
                   kernel_args.scales_b, kernel_args.outputs, kernel_args.expert_rows,
                   kernel_args.num_experts, kernel_args.N, kernel_args.K, weights_k,
                   Config::group_n, Config::group_k, kernel_args.uniform_m,
-                  kernel_args.mid_mask, kernel_args.use_decode_plan,
+                  kernel_args.mid_max_m, kernel_args.use_decode_plan,
                   static_cast<int32_t *>(syclex::get_work_group_scratch_memory()),
                   kernel_args.divmods, greedy_schedule_of(kernel_args), fp16_scales,
-                  greedy_bias_of(kernel_args));
+                  greedy_bias_of(kernel_args), greedy_quant_of(kernel_args));
             });
       }
       return;  // exactly one of this function's kernel variants runs per call
@@ -374,17 +395,17 @@ void launch_kernel_kind(sycl::queue &queue, PreparedKernel<Config> const &prepar
                 GemmCuteName<ElementA, ElementB, ElementD, LayoutA, LayoutB, LargeBucketTile,
                              TinyTiles, std::pair<KindTag, Policy>, DistanceTag>>(
                 sycl::nd_range<3>(global_range, local_range), kernel_props, [=](auto) {
-                  deepklox::moe::kernel::MoEGEMMGreedy<KKind, Config::no_mid, WorkStealing, kBias, Mainloop, Policy,
+                  deepklox::moe::kernel::MoEGEMMGreedy<KKind, Config::no_mid, kGreedyTallMidMFor<Config>, WorkStealing, kBias, Mainloop, Policy,
                                      void, void, GreedyDStoreFor<Config, kGateUp, ElementA>,
                                      LayoutA, LayoutB, LayoutD, Tiles>(
                       kernel_args.activations, kernel_args.weights, kernel_args.scales_a,
                       kernel_args.scales_b, kernel_args.outputs, kernel_args.expert_rows,
                       kernel_args.num_experts, kernel_args.N, kernel_args.K, weights_k,
                       Config::group_n, Config::group_k, kernel_args.uniform_m,
-                      kernel_args.mid_mask, kernel_args.use_decode_plan,
+                      kernel_args.mid_max_m, kernel_args.use_decode_plan,
                       static_cast<int32_t *>(syclex::get_work_group_scratch_memory()),
                       kernel_args.divmods, greedy_schedule_of(kernel_args), fp16_scales,
-                      greedy_bias_of(kernel_args));
+                      greedy_bias_of(kernel_args), greedy_quant_of(kernel_args));
                 });
           }
         }
@@ -401,17 +422,17 @@ void launch_kernel_kind(sycl::queue &queue, PreparedKernel<Config> const &prepar
           GemmCuteName<ElementA, ElementB, ElementD, LayoutA, LayoutB, LargeBucketTile, TinyTiles,
                        deepklox::moe::kernel::MoeNoKloopBarrier<KindTag>, DistanceTag>>(
           sycl::nd_range<3>(global_range, local_range), kernel_props, [=](auto) {
-            deepklox::moe::kernel::MoEGEMMGreedy<KKind, Config::no_mid, WorkStealing, kBias, Mainloop, Store0,
+            deepklox::moe::kernel::MoEGEMMGreedy<KKind, Config::no_mid, kGreedyTallMidMFor<Config>, WorkStealing, kBias, Mainloop, Store0,
                                void, void, GreedyDStoreFor<Config, kGateUp, ElementA>,
                                LayoutA, LayoutB, LayoutD, NoKloopBarrierTiles, Activation>(
                 kernel_args.activations, kernel_args.weights, kernel_args.scales_a,
                 kernel_args.scales_b, kernel_args.outputs, kernel_args.expert_rows,
                 kernel_args.num_experts, kernel_args.N, kernel_args.K, weights_k,
                 Config::group_n, Config::group_k, kernel_args.uniform_m,
-                kernel_args.mid_mask, kernel_args.use_decode_plan,
+                kernel_args.mid_max_m, kernel_args.use_decode_plan,
                 static_cast<int32_t *>(syclex::get_work_group_scratch_memory()),
                 kernel_args.divmods, greedy_schedule_of(kernel_args), fp16_scales,
-                greedy_bias_of(kernel_args));
+                greedy_bias_of(kernel_args), greedy_quant_of(kernel_args));
           });
     }
     return;  // prepare_kernel rejects any GreedyKernel kernel_compiled would reject here
@@ -516,6 +537,13 @@ void launch_prepared(sycl::queue &queue, MoePreparedKernel const &prepared) {
       });
 }
 
+// The tensor mapping's quantized gate/up output (VendorTensorMapping::quant_out*).
+template <class TensorMapping>
+deepklox::moe::kernel::MoeGateUpQuantArgs moe_gate_up_quant_args(TensorMapping const &tm) {
+  return {reinterpret_cast<uint8_t *>(tm.quant_out), reinterpret_cast<uint8_t *>(tm.quant_out_scale),
+          tm.quant_out_scale_desc, tm.quant_out_scale_ocp};
+}
+
 // Prepares Config's kernel for this problem (select_flavor's choice): greedy_arguments
 // builds its launch arguments, and the fp16-scales check and pointer swap (INT4 x INT8
 // only) runs once here rather than on every launch. Divmods are computed for the same
@@ -555,6 +583,12 @@ bool prepare_kernel(MoeSetup const &setup, const void *vendor_tm, MoeRowStats co
     payload.kernel = kernel;
     payload.args = greedy_arguments<Config>(tm, rows.uniform_m);
     payload.kernel.schedule.a_rows = greedy_full_tile_a_rows<Config>(tm.num_experts, tm.K, rows);
+    if constexpr (deepklox::moe::kernel::kMoeQuantOut<Activation>) {
+      payload.quant = moe_gate_up_quant_args(tm);
+    }
+    if (deepklox::moe::kernel::kMoeQuantOut<Activation> != (tm.quant_out != nullptr)) {
+      throw std::invalid_argument("a quantized output runs exactly the gate/up_quant kernels");
+    }
     if (payload.kernel.schedule.work_stealing) {
       payload.kernel.schedule.tile_counter = setup.tile_counter;
     }
@@ -578,7 +612,7 @@ bool prepare_kernel(MoeSetup const &setup, const void *vendor_tm, MoeRowStats co
           using Choice = decltype(choice);
           using Tiles = GreedyTilesFor<Config, typename Choice::Tiny>;
           payload.divmods =
-              detail::greedy_divmods<Choice::kKind, Tiles>(payload.args, payload.kernel.mid_mask);
+              detail::greedy_divmods<Choice::kKind, Tiles>(payload.args, payload.kernel.mid_max_m);
         });
 
     static_assert(sizeof(PreparedKernel<Config>) <= kMoePreparedKernelBytes,
@@ -621,14 +655,19 @@ constexpr MoeDecodeTraits decode_traits_for() {
 }
 
 // The decode tiles of width N: 8 / 16 / 32 / 64 / 128 rows, one subgroup in M, Config's tiny tile
-// K; KGroups subgroup groups of N / 16 subgroups each, splitting the K loop.
-template <class Config, int N, int KGroups = 1>
+// K; KGroups subgroup groups of N / 16 subgroups each, splitting the K loop. Activation
+// MoeSiluMxQuantActivation: row tiles 8 / 32, the tile staged in SLM for the quantized store.
+template <class Config, int N, int KGroups = 1, class Activation = kernel::MoeNoActivation>
 struct DecodeTilesFor {
+  static constexpr bool kQuantOut = kernel::kMoeQuantOut<Activation>;
   static constexpr int kN = N;
   static constexpr int kKGroups = KGroups;
   static constexpr int kThreads = N * KGroups;   // N / 16 subgroups of 16 a group
   // SLM floats of the other groups' sums at the 16-row tile.
   static constexpr int kPartialWords = (KGroups - 1) * 16 * N;
+  static constexpr int kRowStep = kQuantOut ? 32 : kernel::kDecodeMaxRowTile;   // the largest row tile
+  static constexpr int kStageWords = kQuantOut ? kRowStep * N : 0;
+  static_assert(!kQuantOut || KGroups == 1, "the quantized output runs without the K split");
   using SubgroupLayout = Layout<Shape<_1, cute::Int<N / 16>, _1>, Stride<cute::Int<N / 16>, _1, _0>>;
   using TileK = decltype(cute::get<2>(typename Config::TinyExpertLargeBucketTile{}));
   template <int M>
@@ -638,7 +677,7 @@ struct DecodeTilesFor {
   using Mma32 = MmaOf<32>;
   using Mma64 = MmaOf<64>;
   using Mma128 = MmaOf<kernel::kDecodeMaxRowTile>;
-  using ScaleMma = Mma128;
+  using ScaleMma = MmaOf<kRowStep>;
   static constexpr int kChunkRows = 0;
   static constexpr int kMaxRows = 0;
 };
@@ -653,6 +692,7 @@ struct DecodeChunkTilesFor {
   static constexpr int kMaxRows = kMoeDecodeChunkRows;
   static constexpr int kKGroups = 1;
   static constexpr int kPartialWords = 0;
+  static constexpr int kStageWords = 0;
   using SubgroupLayout = Layout<Shape<_1, cute::Int<kMoeDecodeChunkSubgroups>, _1>,
                                 Stride<cute::Int<kMoeDecodeChunkSubgroups>, _1, _0>>;
   using TileK = decltype(cute::get<2>(typename Config::TinyExpertLargeBucketTile{}));
@@ -673,6 +713,7 @@ struct DecodeWideTilesFor {
   static constexpr int kMaxRows = kMoeDecodeWideMaxRows;
   static constexpr int kKGroups = 1;
   static constexpr int kPartialWords = 0;
+  static constexpr int kStageWords = 0;
   using SubgroupLayout = Layout<Shape<_1, cute::Int<kMoeDecodeWideSubgroups>, _1>,
                                 Stride<cute::Int<kMoeDecodeWideSubgroups>, _1, _0>>;
   using TileK = decltype(cute::get<2>(typename Config::TinyExpertLargeBucketTile{}));
@@ -715,19 +756,23 @@ struct PreparedDecode {
   MoeDecodeChoice choice;
   kernel::MoeBias bias{};   // device [num_experts, N]; set data: the bias kernel
   int32_t *tile_counter = nullptr;   // MoeSetup's, read when choice.steal
+  kernel::MoeGateUpQuantArgs quant{};   // the gate/up_quant decode kernel's output
 };
 
-template <class Config, int N, bool Direct, int Prefetch, bool Chunked, bool Wide, int KGroups, bool kBias>
+template <class Config, int N, bool Direct, int Prefetch, bool Chunked, bool Wide, int KGroups, bool kBias,
+          class Activation>
 class MoeDecodeKernelName;
 
 namespace detail {
 
-template <class Config, int N, bool Direct, int Prefetch, bool Chunked, bool Wide, int KGroups, bool kBias>
+template <class Config, class Activation, int N, bool Direct, int Prefetch, bool Chunked, bool Wide, int KGroups,
+          bool kBias>
 void launch_decode_kernel(sycl::queue &queue, PreparedDecode<Config> const &prepared) {
   using ElementA = typename Config::Element;
   using ElementB = WeightFor<Config>;
   using Tiles = cute::conditional_t<Chunked, DecodeChunkTilesFor<Config, N>,
-                                    cute::conditional_t<Wide, DecodeWideTilesFor<Config>, DecodeTilesFor<Config, N, KGroups>>>;
+                                    cute::conditional_t<Wide, DecodeWideTilesFor<Config>,
+                                                        DecodeTilesFor<Config, N, KGroups, Activation>>>;
   using Mainloop = cute::conditional_t<Config::scale_kind == ScaleKind::Plain,
                                        kernel::MoePlainMainloop<Prefetch>,
                                        kernel::MoeScaledMainloop<Config::group_n, Config::group_k,
@@ -735,22 +780,25 @@ void launch_decode_kernel(sycl::queue &queue, PreparedDecode<Config> const &prep
                                                                  Prefetch, Prefetch>>;
   const GreedyArguments<Config> args = prepared.args;
   const kernel::MoeBias bias = prepared.bias;
+  const kernel::MoeGateUpQuantArgs quant = prepared.quant;
   const int32_t weights_k = kernel::stored_b_k<ElementB>(args.K);
-  const size_t scratch_words =
-      std::max<size_t>(1, (Direct ? 0 : kernel::greedy_decode_plan_words(args.num_experts) + kernel::kGreedyClaimWords) +
-                              Tiles::kPartialWords);
+  const int32_t ahead_words =
+      (Direct ? 0 : kernel::greedy_decode_plan_words(args.num_experts) + kernel::kGreedyClaimWords) + Tiles::kPartialWords;
+  const size_t scratch_words = Tiles::kStageWords > 0 ? kernel::decode_stage_offset(ahead_words) + Tiles::kStageWords
+                                                      : std::max<int32_t>(ahead_words, 1);
   int32_t *const tile_counter = prepared.choice.steal ? prepared.tile_counter : nullptr;
   namespace syclex = sycl::ext::oneapi::experimental;
   const auto kernel_props = moe_kernel_properties(scratch_words);
   const sycl::range<3> local_range{1, 1, size_t(Tiles::kThreads)};
   const sycl::range<3> global_range{1, 1, size_t(prepared.choice.grid) * Tiles::kThreads};
-  queue.parallel_for<MoeDecodeKernelName<Config, N, Direct, Prefetch, Chunked, Wide, KGroups, kBias>>(
+  queue.parallel_for<MoeDecodeKernelName<Config, N, Direct, Prefetch, Chunked, Wide, KGroups, kBias, Activation>>(
       sycl::nd_range<3>(global_range, local_range), kernel_props, [=](auto) {
         kernel::MoEGEMMDecode<Direct, kBias, Mainloop, void, void, GreedyDStoreOverride<ElementA>,
-                              typename Config::LayoutA, typename Config::LayoutB, typename Config::LayoutD, Tiles>(
+                              typename Config::LayoutA, typename Config::LayoutB, typename Config::LayoutD, Tiles,
+                              Activation>(
             args.activations, args.weights, args.scales_a, args.scales_b, args.outputs, args.expert_rows,
             args.num_experts, args.N, args.K, weights_k, Config::group_n, Config::group_k, bias,
-            static_cast<int32_t *>(syclex::get_work_group_scratch_memory()), tile_counter);
+            static_cast<int32_t *>(syclex::get_work_group_scratch_memory()), tile_counter, quant);
       });
 }
 
@@ -773,7 +821,7 @@ using DecodeVariants = std::tuple<
 
 } // namespace detail
 
-template <class Config>
+template <class Config, class Activation>
 void launch_prepared_decode(sycl::queue &queue, MoePreparedKernel const &prepared) {
   PreparedDecode<Config> payload;
   std::memcpy(&payload, prepared.storage, sizeof(payload));
@@ -782,17 +830,20 @@ void launch_prepared_decode(sycl::queue &queue, MoePreparedKernel const &prepare
       [&](auto... variant) {
         auto try_one = [&]<int N, bool Direct, int Prefetch, bool Chunked, bool Wide, int KGroups>(
                            detail::DecodeVariant<N, Direct, Prefetch, Chunked, Wide, KGroups>) {
-          if constexpr (decode_compiled<Config>(N, Direct, Prefetch, Chunked, Wide, KGroups)) {
+          // The quantized output runs the plain tiles only (moe_decode_choice's plain_tiles).
+          if constexpr (decode_compiled<Config>(N, Direct, Prefetch, Chunked, Wide, KGroups) &&
+                        (!kernel::kMoeQuantOut<Activation> || (!Chunked && !Wide && KGroups == 1))) {
             if (c.n == N && c.direct == Direct && c.prefetch == Prefetch && c.chunked == Chunked && c.wide == Wide &&
                 c.k_groups == KGroups) {
-              if constexpr (KGroups == 1) {
+              if constexpr (KGroups == 1 && !kernel::kMoeGateUp<Activation>) {
                 if (payload.bias.data != nullptr) {
-                  detail::launch_decode_kernel<Config, N, Direct, Prefetch, Chunked, Wide, KGroups, true>(queue,
-                                                                                                        payload);
+                  detail::launch_decode_kernel<Config, Activation, N, Direct, Prefetch, Chunked, Wide, KGroups, true>(
+                      queue, payload);
                   return true;
                 }
               }
-              detail::launch_decode_kernel<Config, N, Direct, Prefetch, Chunked, Wide, KGroups, false>(queue, payload);
+              detail::launch_decode_kernel<Config, Activation, N, Direct, Prefetch, Chunked, Wide, KGroups, false>(
+                  queue, payload);
               return true;
             }
           }
@@ -811,24 +862,29 @@ void launch_prepared_decode(sycl::queue &queue, MoePreparedKernel const &prepare
 // not run. The gate needs the row total (A's rows) and max_rows; the kernel reads per-expert counts on the device.
 // Assumes a model's expert count (at most a few hundred): a planned grid's SLM plan, 16 bytes an
 // expert, then fits every device, so no SLM check here.
-template <class Config>
+template <class Config, class Activation = kernel::MoeNoActivation>
 bool prepare_decode_kernel(MoeSetup const &setup, const void *vendor_tm, MoeRowStats const &rows, MoeDevice device,
                            MoePreparedKernel *out) {
   auto const &tm = *static_cast<VendorTensorMappingFor<Config> const *>(vendor_tm);
-  if (tm.fp16_scales || rows.total_rows == kPlanUnknownRows) {
+  constexpr bool kQuantOut = kernel::kMoeQuantOut<Activation>;
+  if (tm.fp16_scales || rows.total_rows == kPlanUnknownRows || kQuantOut != (tm.quant_out != nullptr) ||
+      (kQuantOut && tm.bias.data != nullptr)) {
     return false;
   }
   const std::optional<MoeDecodeChoice> choice = moe_decode_choice(
       decode_traits_for<Config>(), tm.num_experts, rows.total_rows, !rows.is_dynamic_m, tm.N, tm.K, device.sm_count, device.llc_bytes,
-      tm.bias.data != nullptr, rows.max_rows == kPlanUnknownRows ? -1 : int64_t(rows.max_rows));
+      device.device_class == DeviceClass::kVariant1, tm.bias.data != nullptr,
+      rows.max_rows == kPlanUnknownRows ? -1 : int64_t(rows.max_rows), kQuantOut);
   if (!choice) {
     return false;
   }
-  const PreparedDecode<Config> payload{greedy_arguments<Config>(tm, rows.uniform_m), *choice, tm.bias,
-                                       setup.tile_counter};
+  PreparedDecode<Config> payload{greedy_arguments<Config>(tm, rows.uniform_m), *choice, tm.bias, setup.tile_counter};
+  if constexpr (kQuantOut) {
+    payload.quant = moe_gate_up_quant_args(tm);
+  }
   static_assert(sizeof(payload) <= kMoePreparedKernelBytes && std::is_trivially_copyable_v<PreparedDecode<Config>>);
   std::memcpy(out->storage, &payload, sizeof(payload));
-  out->launch = &launch_prepared_decode<Config>;
+  out->launch = &launch_prepared_decode<Config, Activation>;
   return true;
 }
 
@@ -838,3 +894,11 @@ bool prepare_decode_kernel(MoeSetup const &setup, const void *vendor_tm, MoeRowS
 #define CUTLASS_MOE_REGISTER_DECODE(DTYPE, NAME, CONFIG)                                       \
   static const bool moe_registered_decode_##NAME =                                             \
       (deepklox::moe::moe_register_decode(#DTYPE, &deepklox::moe::prepare_decode_kernel<CONFIG>), true);
+
+// Registers Config's gate/up_quant decode kernel for DTYPE's gate/up_quant flavor.
+#define CUTLASS_MOE_REGISTER_GATE_UP_QUANT_DECODE(DTYPE, NAME, CONFIG)                         \
+  static const bool moe_registered_decode_gate_up_quant_##NAME =                               \
+      (deepklox::moe::moe_register_decode(                                                      \
+           #DTYPE "_gate_up_quant",                                                             \
+           &deepklox::moe::prepare_decode_kernel<CONFIG, deepklox::moe::kernel::MoeSiluMxQuantActivation>), \
+       true);

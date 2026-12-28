@@ -27,7 +27,7 @@
 
   <!-- Header -->
   <text class="title" x="24" y="32">GDN Xe3P (CRI) Runtime Dispatch Map</text>
-  <text class="small" x="24" y="47">Preconditions: is_xe3p_arch(), K = V = 128, BF16 Q/K/V/O, BF16/FP32 state (64 B aligned); prefill: 64 B aligned Q/K/V, 16 B aligned O, no checkpoints</text>
+  <text class="small" x="24" y="47">Preconditions: is_xe3p_arch(), K = V = 128, BF16 Q/K/V/O, BF16/FP32 state (64 B); prefill: 64 B Q/K/V, 16 B O; 64 B ckpt: SmallBatch</text>
   <text class="small" x="24" y="61">X = the device's Xe-core count, queried at run time</text>
 
   <!-- Left Panel: Prefill G = 3 -->
@@ -75,14 +75,14 @@
   <text class="small" x="345" y="236" text-anchor="middle">L &gt;= 256, 2 WGs split V=128 (64 rows each)</text>
   <text class="mono" x="345" y="252" text-anchor="middle">grid = min(B*HK*2, X)</text>
 
-  <!-- B*HK <= X/2 -->
+  <!-- B*HK < X/2 -->
   <rect class="fb" x="108" y="268" width="114" height="66"/>
   <text class="small" x="165" y="305" text-anchor="middle">Fallback (L &lt; 256)</text>
 
   <rect class="sb" x="226" y="268" width="239" height="66"/>
   <text class="label" x="345" y="292" text-anchor="middle">SmallBatch (P1 + P2)</text>
-  <text class="small" x="345" y="308" text-anchor="middle">L &gt;= 256, L2-resident WY workspace</text>
-  <text class="mono" x="345" y="324" text-anchor="middle">P1: 32 SG (96 KiB) -&gt; P2: 16 SG (0 B)</text>
+  <text class="small" x="345" y="308" text-anchor="middle">L &gt;= 256 (ckpt: B*HK&lt;=X/3, B=1/host)</text>
+  <text class="mono" x="345" y="324" text-anchor="middle">P1: 32 SG (96 KiB) -&gt; P2: 8 SG x2 (0 B)</text>
 
   <!-- Right Panel: Prefill Even G = 2, 4, 8 -->
   <rect class="panel" x="500" y="66" width="460" height="318"/>

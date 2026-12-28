@@ -67,10 +67,8 @@ def _ref_gemm_loop(a, b, offsets, scales=None, bias=None):
 #     the caller passes uniform_m. Every uniform case therefore runs twice: once
 #     without the hint (dynamic-M greedy) and once with it ("_hint": the
 #     single-kind uniform-M greedy kernel, as the benchmark).
-#   * per-expert bucket: tiny (M < 128), mid (where the launch's mid mask has
-#     the expert's M bit set: the mid-mask MLP's mask on SKU4 in the large memory configuration, else the
-#     layered formula and table mask; see moe_kernel_flavor_select.hpp mid_mask),
-#     normal.
+#   * per-expert bucket: tiny (M < 128), mid (M up to the host's mid_max_m;
+#     see moe_kernel_flavor_select.hpp mid_max_m), normal.
 #   * N in {1536, 3072} -> the *_mid384 tile TU, else the *_n512 TU.
 #   * mxfp4 with K > 1536 -> the mxfp4_bigk_* TUs.
 #   * mxfp4 (E=24, M=683, N=2560, K=3584): a large uniform shape; heavy, so
@@ -190,6 +188,8 @@ FULL_SCOPE_PARAMS = {
     "test_bf16": {
         "counts,N,K": _uniform_cases([1, 2, 4], [(128, 256), (256, 512)])
         + [
+            ([768] * 19, 8192, 1056),  # SKU1: work stealing above the small-K range
+            ([769] * 19, 8192, 1056),  # SKU1: one row an expert over its cap
             _DYNAMIC_TINY,
             ([48, 200, 400], 256, 256),  # tiny + mid + normal (bf16 mid: K-gate 0)
             ([256, 256], 256, 256),  # uniform mid
@@ -242,6 +242,7 @@ FULL_SCOPE_PARAMS = {
     "test_mxfp4_e2m1": {
         "counts,N,K": _uniform_cases([1, 2], [(128, 256), (256, 512)])
         + [
+            ([3969] * 4, 8192, 1056),  # SKU1: work stealing above the small-K range
             _DYNAMIC_TINY,
             ([48, 200, 400], 256, 1280),  # tiny + mid + normal (mxfp4 mid K-gate 1280)
             _MID384_N1536,
@@ -286,6 +287,9 @@ FULL_SCOPE_PARAMS = {
     "test_w4a8": {
         "counts,N,K": _uniform_cases([1, 2, 4], [(128, 256), (256, 512)])
         + [
+            ([1153, 1152, 513], 256, 512),  # SKU1: Mid up to 1152 rows
+            ([1152] * 2, 512, 256),  # SKU1: tallest uniform Mid
+            ([1153] * 2, 512, 256),  # SKU1: one row over, uniform Normal
             _DYNAMIC_TINY,
             ([48, 200, 400], 256, 2048),  # tiny + mid + normal (mxfp8 mid K-gate)
             _MID384_N1536,  # no mid384 tile: 256-wide mid fallback
@@ -2464,20 +2468,20 @@ class TestMoeGemmDecodeBias:
 
 class TestMoeGemmMxFp4DownOverrides:
     """An mxfp4 down call (no activation, no bias) runs the mxfp4_down kernels, except
-    with a probing option or the decode hint set: then the main path runs, so the
-    option takes effect. The profiler shows which kernels ran."""
+    with a probing option, the decode hint or a uniform-M hint set: then the main path
+    runs. The profiler shows which kernels ran."""
 
     @pytest.mark.parametrize(
         "override",
         [None, dict(mid_tiling=MidTiling.FORCE_ON), dict(mid_tiling=MidTiling.FORCE_OFF),
-         dict(memory_config=MemoryConfig.SMALL), dict(decode=False)],
-        ids=["auto", "force_mid", "force_no_mid", "small_memory", "decode_hint"],
+         dict(memory_config=MemoryConfig.SMALL), dict(decode=False), dict(uniform_m=104)],
+        ids=["auto", "force_mid", "force_no_mid", "small_memory", "decode_hint", "uniform_hint"],
     )
     def test_override_leaves_mxfp4_down(self, override):
         from torch.profiler import ProfilerActivity, profile
 
         torch.manual_seed(0)
-        counts, n, k = [200, 8], 256, 256
+        counts, n, k = ([104, 104] if "uniform_m" in (override or {}) else [200, 8]), 256, 256
         total, e = sum(counts), len(counts)
         m_counts = _counts_tensor(counts)
         a_packed = torch.randint(0, 256, (total, k // 2), device="xpu", dtype=torch.uint8)
@@ -2822,7 +2826,9 @@ class TestMoePrepackBDirectChecks:
         _C.moe_prepack_b(self._bf16_b())
 
     def test_rejects_cpu_b(self):
-        with pytest.raises(RuntimeError, match="must be an XPU tensor"):
+        with pytest.raises(
+            RuntimeError, match=r"must be an XPU tensor|from the 'CPU' backend"
+        ):
             _C.moe_prepack_b(self._bf16_b().cpu())
 
     def test_rejects_2d_b(self):

@@ -10,8 +10,9 @@
 #include <limits>
 
 #include <ATen/xpu/XPUContext.h>
-#include <torch/extension.h>
+#include <torch/types.h>
 
+#include "gdn_host_checks.h"
 #include "gdn_interface.h"
 #include "../../flash_common_xpu.hpp"
 #include "../../namespace_config.h"
@@ -25,11 +26,6 @@ namespace FLASH_NAMESPACE {
 namespace {
 
 constexpr int kConvLocalSize = 256;
-
-int gdn_dim_i32(int64_t v, const char* what) {
-    TORCH_CHECK(v <= std::numeric_limits<int32_t>::max(), "gdn_conv: ", what, " exceeds int32 range");
-    return static_cast<int>(v);
-}
 
 template <typename scalar_t, bool IsSpec>
 class CausalConvUpdateKernel;
@@ -65,24 +61,27 @@ ConvShape make_shape(
     TORCH_CHECK(head_v_dim > 0, "head_v_dim must be positive");
 
     ConvShape shape;
-    shape.num_q_heads = static_cast<int>(num_q_heads);
-    shape.num_k_heads = static_cast<int>(num_k_heads);
-    shape.num_v_heads = static_cast<int>(num_v_heads);
-    shape.head_q_dim = static_cast<int>(head_q_dim);
-    shape.head_k_dim = static_cast<int>(head_k_dim);
-    shape.head_v_dim = static_cast<int>(head_v_dim);
-    shape.q_size = shape.num_q_heads * shape.head_q_dim;
-    shape.k_size = shape.num_k_heads * shape.head_k_dim;
-    shape.v_size = shape.num_v_heads * shape.head_v_dim;
+    shape.num_q_heads = gdn_dim_i32(num_q_heads, "num_q_heads");
+    shape.num_k_heads = gdn_dim_i32(num_k_heads, "num_k_heads");
+    shape.num_v_heads = gdn_dim_i32(num_v_heads, "num_v_heads");
+    shape.head_q_dim = gdn_dim_i32(head_q_dim, "head_q_dim");
+    shape.head_k_dim = gdn_dim_i32(head_k_dim, "head_k_dim");
+    shape.head_v_dim = gdn_dim_i32(head_v_dim, "head_v_dim");
+    shape.q_size = gdn_dim_i32_product(num_q_heads, head_q_dim, "q_size");
+    shape.k_size = gdn_dim_i32_product(num_k_heads, head_k_dim, "k_size");
+    shape.v_size = gdn_dim_i32_product(num_v_heads, head_v_dim, "v_size");
     // The convolution only covers q/k/v; the a/b gates come from a separate
     // projection (in_proj_ba) and are fed raw to fused_gdn_gating, so they are
     // intentionally excluded from the conv channels here.
-    shape.dim = shape.q_size + shape.k_size + shape.v_size;
-    const int tail_size = shape.v_size;
+    shape.dim = gdn_dim_i32(
+        static_cast<int64_t>(shape.q_size) + shape.k_size + shape.v_size, "dim");
+    const int64_t tail_size = shape.v_size;
     shape.tail_groups =
-        (tail_size + kConvLocalSize - 1) / kConvLocalSize;
-    shape.groups_per_token =
-        shape.num_q_heads + shape.num_k_heads + shape.tail_groups;
+        static_cast<int>((tail_size + kConvLocalSize - 1) / kConvLocalSize);
+    shape.groups_per_token = gdn_dim_i32(
+        static_cast<int64_t>(shape.num_q_heads) + shape.num_k_heads +
+            shape.tail_groups,
+        "groups_per_token");
     return shape;
 }
 
@@ -190,7 +189,7 @@ void launch_update(
     // Number of history taps consumed by the convolution.
     const int taps = width - 1;
     // Physical per-channel row stride of the conv-state cache line.
-    const int conv_state_len = static_cast<int>(conv_state.size(2));
+    const int conv_state_len = gdn_dim_i32(conv_state.size(2), "conv_state_len");
     const auto *x_ptr = reinterpret_cast<const scalar_t *>(x.data_ptr());
     auto *state_ptr = reinterpret_cast<scalar_t *>(conv_state.data_ptr());
     // Real element strides of the conv-state cache line. The paged cache is an
@@ -672,6 +671,8 @@ chunk_gated_delta_rule_with_conv(
     CHECK_SHAPE(mixed_ba, total_tokens, 2 * num_v_heads);
     CHECK_DEVICE(A_log);
     CHECK_DEVICE(dt_bias);
+    check_gate_param_dtype(A_log, "A_log");
+    check_gate_param_dtype(dt_bias, "dt_bias");
     CHECK_SHAPE(A_log, num_v_heads);
     CHECK_SHAPE(dt_bias, num_v_heads);
     // The state dtype is judged once, by the Xe3p predicate below; the initial
@@ -880,6 +881,41 @@ causal_conv1d_update(
     gdn_dim_i32(static_cast<int64_t>(batch_size) * shape.groups_per_token,
                 "total_groups");
 
+    // Pick the path before allocating the outputs, so a call that no path
+    // takes is rejected without allocating q/k/v. Plain BF16 decode runs
+    // separately from mixed-state and MTP updates; speculative calls the MTP
+    // kernel declines run the native spec kernel, which needs the state in
+    // x's dtype; anything else raises.
+    const bool plain_ok =
+        conv_state.scalar_type() == x.scalar_type() &&
+        gdn_xe3::can_run_causal_conv1d_update_plain(
+            x, conv_state, weight, num_q_heads, num_k_heads, num_v_heads,
+            head_q_dim, head_k_dim, head_v_dim, num_tokens,
+            apply_qkv_split, apply_l2norm, is_spec, is_varlen);
+    const bool mtp_ok = !plain_ok && gdn_xe3::can_run_causal_conv1d_update_mtp(
+        x, conv_state, weight, num_q_heads, num_k_heads, num_v_heads,
+        head_q_dim, head_k_dim, head_v_dim, num_tokens, is_spec, is_varlen);
+    const bool native = !plain_ok && !mtp_ok;
+    TORCH_CHECK(
+        !native || (is_spec && conv_state.scalar_type() == x.scalar_type()),
+        "causal_conv1d_update on Xe3p supports bf16 x, bf16/fp32 state, "
+        "single-token decode or speculative rectangular/varlen calls, "
+        "optional QKV split and Q/K normalization, width 2 to 8, "
+        "Hq=Hk, Dq=Dk, Hv divisible by Hk, head dimensions 32/64/128/256, and "
+        "conv_state with channel stride 1, 16-byte tap stride and "
+        "64-byte slot stride alignment; got ", x.scalar_type(),
+        " x with shape ", x.sizes(), ", width=", weight.size(1),
+        ", Hq/Hk/Hv=", num_q_heads, "/", num_k_heads, "/", num_v_heads,
+        ", Dq/Dk/Dv=", head_q_dim, "/", head_k_dim, "/", head_v_dim,
+        ", num_tokens=", num_tokens, ", apply_qkv_split=",
+        apply_qkv_split, ", apply_l2norm=", apply_l2norm,
+        ", is_spec=", is_spec, ", is_varlen=", is_varlen,
+        ", conv_state strides=", conv_state.strides());
+    // The native kernel forms x offsets in int.
+    TORCH_CHECK(!native || x.numel() <= std::numeric_limits<int32_t>::max(),
+                "gdn: x.numel() = ", x.numel(),
+                " exceeds int32 range (the kernel forms x offsets in int)");
+
     // Rectangular output is [batch, T, heads, dim]; packed varlen output is
     // [total_tokens, heads, dim]. The kernel writes both through the same flat
     // `(seq_bos + token) * head_size + ...` index.
@@ -916,39 +952,14 @@ causal_conv1d_update(
     auto &queue = at::xpu::getCurrentXPUStream().queue();
 
     const bool use_silu = !activation.empty();
-    // Dispatch plain BF16 decode separately from mixed-state and MTP updates.
-    // Speculative calls the MTP kernel declines run the native spec kernel
-    // below, which needs the state in x's dtype; anything else raises.
-    if (conv_state.scalar_type() == x.scalar_type() &&
-        gdn_xe3::can_run_causal_conv1d_update_plain(
-            x, conv_state, weight, num_q_heads, num_k_heads, num_v_heads,
-            head_q_dim, head_k_dim, head_v_dim, num_tokens,
-            apply_qkv_split, apply_l2norm, is_spec, is_varlen)) {
+    if (plain_ok) {
         gdn_xe3::causal_conv1d_update_plain(
             queue, q, x, conv_state, weight, weight_tap_major, bias,
             conv_state_indices, num_k_heads, num_v_heads, head_k_dim,
             head_v_dim, use_silu);
         return {q};
     }
-    const bool mtp_ok = gdn_xe3::can_run_causal_conv1d_update_mtp(
-        x, conv_state, weight, num_q_heads, num_k_heads, num_v_heads,
-        head_q_dim, head_k_dim, head_v_dim, num_tokens, is_spec, is_varlen);
-    if (mtp_ok || !is_spec || conv_state.scalar_type() != x.scalar_type()) {
-        TORCH_CHECK(
-            mtp_ok,
-            "causal_conv1d_update on Xe3p supports bf16 x, bf16/fp32 state, "
-            "single-token decode or speculative rectangular/varlen calls, "
-            "optional QKV split and Q/K normalization, width 2 to 8, "
-            "Hq=Hk, Dq=Dk, Hv divisible by Hk, head dimensions 32/64/128/256, and "
-            "conv_state with channel stride 1, 16-byte tap stride and "
-            "64-byte slot stride alignment; got ", x.scalar_type(),
-            " x with shape ", x.sizes(), ", width=", weight.size(1),
-            ", Hq/Hk/Hv=", num_q_heads, "/", num_k_heads, "/", num_v_heads,
-            ", Dq/Dk/Dv=", head_q_dim, "/", head_k_dim, "/", head_v_dim,
-            ", num_tokens=", num_tokens, ", apply_qkv_split=",
-            apply_qkv_split, ", apply_l2norm=", apply_l2norm,
-            ", is_spec=", is_spec, ", is_varlen=", is_varlen,
-            ", conv_state strides=", conv_state.strides());
+    if (mtp_ok) {
         gdn_xe3::causal_conv1d_update_mtp(
             queue, q, k, v, x, conv_state, weight, weight_tap_major, bias,
             conv_state_indices, num_accepted_tokens, query_start_loc,

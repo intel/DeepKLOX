@@ -34,6 +34,7 @@
 
 #include <cstdlib>
 #include <sycl/sycl.hpp>
+#include <sycl/ext/oneapi/experimental/clock.hpp>
 #include <cute/util/compat.hpp>
 #include <cute/tensor.hpp>
 #include "cutlass/kernel_hardware_info.h"
@@ -1737,6 +1738,13 @@ struct CheckpointRows {
   bool bf16 = false;
 };
 
+/* Launch 1's start offset per WG slot of a XeCore, in clocks, about one Q.K^T
+ * GEMM. Applied from kLaunch1StaggerMinRounds rounds of real (chunk, k_head)
+ * items: below that the delay is not won back when the previous kernel left
+ * q/k in L2 (the conv1d before it in a model). */
+inline constexpr int kLaunch1StaggerTicks = 8400;
+inline constexpr int kLaunch1StaggerMinRounds = 4;
+
 /* Stages 1 and 2 for one (chunk, k_head): publish Q/K row norm factors,
  * compute masked KK/QK products on raw rows, and form each v_head's A.
  * Invert A in place; launch 2 applies the remaining row factors to raw o2. */
@@ -1786,7 +1794,8 @@ CUTE_DEVICE void chunk_compute_A_o2_kernel(
      * q/k from mixed_qkvz (stored for this GEMM and launch 2), takes the q/k
      * row norms from the conv's registers instead of re-reading q/k, and reads
      * the raw gates from mixed_ba. */
-    const ConvPrologue conv = {}) {
+    const ConvPrologue conv = {},
+    const int stagger_ticks = 0) {
   auto item = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
   const int wg_id = static_cast<int>(item.get_group(1));
   const int wgs_total = static_cast<int>(item.get_group_range(1));
@@ -1971,6 +1980,22 @@ CUTE_DEVICE void chunk_compute_A_o2_kernel(
     }
     return true;
   };
+
+  /* WG slot s of a XeCore (chunk_dispatch_group_index's order) starts
+   * s * stagger_ticks clocks late, so the slots do not all load Q/K at once. A
+   * group with no item has nothing to spread. The round gate counts the real
+   * chunks, not the padded rows the host sees. */
+  const bool stagger_rounds =
+      static_cast<int64_t>(total_chunks_all) * num_k_heads >=
+      static_cast<int64_t>(kLaunch1StaggerMinRounds) * total_groups;
+  if (stagger_ticks > 0 && stagger_rounds && global_group_id < total_work) {
+    namespace syclex = sycl::ext::oneapi::experimental;
+    const int slot = (wg_id / (wgs_total / kWgsPerXeCore)) % kWgsPerXeCore;
+    const uint64_t t0 = syclex::clock<syclex::clock_scope::sub_group>();
+    const uint64_t wait = static_cast<uint64_t>(slot) * static_cast<uint64_t>(stagger_ticks);
+    while (syclex::clock<syclex::clock_scope::sub_group>() - t0 < wait) {
+    }
+  }
 
   for (int it = 0; it < num_iters; ++it) {
     const int w = global_group_id + it * total_groups;
@@ -4517,6 +4542,18 @@ inline constexpr int kLaunch1HalfSplitRounds = 8;
  * StoreCache. See StoreCacheWT. */
 inline constexpr int kLaunch1WriteThroughRounds = 4;
 
+/* DEEPKLOX_GDN_L1_STAGGER_TICKS overrides kLaunch1StaggerTicks (read once;
+ * 0 = off; docs/configuration.md). The kernel applies the round gate. */
+inline int launch1_stagger_ticks() {
+  static const int ticks = [] {
+    const char* env = std::getenv("DEEPKLOX_GDN_L1_STAGGER_TICKS");
+    if (env == nullptr || *env == '\0') return kLaunch1StaggerTicks;
+    const long long v = std::strtoll(env, nullptr, 10);
+    return static_cast<int>(v < 0 ? 0 : (v > 100000 ? 100000 : v));
+  }();
+  return ticks;
+}
+
 /* DEEPKLOX_GDN_L1WT_MAX_ROUNDS overrides the bound (read once; 0 = always
  * write-back; docs/gdn.md). */
 inline bool launch1_store_write_through(const int chunk_items, const int groups) {
@@ -4583,6 +4620,8 @@ void launch_stage_compute_A_o2(
   /* Per group: launch1_slm_rows of the v_heads one item holds. */
   int slm_size = groups_per_wg * launch1_slm_rows(kv_ratio / vh_splits) * chunk_size;
   const bool store_wt = launch1_store_write_through(chunk_items, groups);
+  /* The offset is tuned without a conv prologue; that path starts at once. */
+  const int stagger_ticks = ConvPrologue::kEnabled ? 0 : launch1_stagger_ticks();
   auto submit_store = [&](auto k_norms_from_gemm, auto store_write_through) {
     static constexpr bool kKNorms = decltype(k_norms_from_gemm)::value;
     static constexpr bool kWT = decltype(store_write_through)::value;
@@ -4596,7 +4635,7 @@ void launch_stage_compute_A_o2(
                 local_mem, A, o2, q, k, gate, g_cumsum, query_start_loc,
                 seq_info, seq_order, qk_rnorm, beta_out, total_virtual_seqlen, batch_size, num_k_heads,
                 head_k_dim, num_v_heads, qk_prenormalized, q_scale, has_tail,
-                packed_inputs, vh_splits, conv);
+                packed_inputs, vh_splits, conv, stagger_ticks);
           });
     });
   };

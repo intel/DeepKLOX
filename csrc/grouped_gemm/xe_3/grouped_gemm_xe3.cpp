@@ -49,7 +49,10 @@ torch::Tensor moe_gemm(
     int64_t memory_config,
     int64_t activation,
     int64_t num_tokens,
-    int64_t decode) {
+    int64_t decode,
+    const c10::optional<at::Tensor>& out_scale,
+    const c10::optional<at::Tensor>& out_scale_desc,
+    int64_t out_scale_rule) {
   return deepklox::moe::kernel::grouped_gemm_impl(
       A,
       B,
@@ -65,7 +68,10 @@ torch::Tensor moe_gemm(
       num_tokens,
       decode,
       make_moe_options(mid_tiling, memory_config),
-      activation);
+      activation,
+      out_scale,
+      out_scale_desc,
+      out_scale_rule == 1);
 }
 
 // Packs b ([E, N, K], or [E, N, K/2] uint8 of e2m1 two per byte, lower K in

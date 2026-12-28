@@ -78,8 +78,13 @@ struct MoeSiluActivation {
   }
 };
 
+// silu(gate) * up, stored MX quantized (moe_store_gate_up_mx): the gate/up_quant flavors' kernels.
+struct MoeSiluMxQuantActivation : MoeSiluActivation {};
+
 template <class Activation>
 inline constexpr bool kMoeGateUp = !cute::is_same_v<Activation, MoeNoActivation>;
+template <class Activation>
+inline constexpr bool kMoeQuantOut = cute::is_same_v<Activation, MoeSiluMxQuantActivation>;
 
 // The TiledMMA a tile's D is stored through: the tile's own, or for the gate/up GEMM the same
 // subgroup grid at half N (BLK_N/2 output columns, SG_N/2 per subgroup), so the store
@@ -90,10 +95,11 @@ struct MoeOutputMmaFor { using type = TiledMma; };
 template <class Atom, class AtomLayout, class Permutation>
 struct MoeOutputMmaFor<cute::TiledMMA<Atom, AtomLayout, Permutation>, true> {
   using Tile = MoeTileShape<cute::TiledMMA<Atom, AtomLayout, Permutation>>;
-  static_assert(Tile::SG_N % 32 == 0, "gate/up: SG_N must be whole 16-wide gate and up block pairs");
-  using type = typename cute::TiledMMAHelper<
+  // SG_N 16 (gate or up only): the tile's own; only the staged quantized store runs on it.
+  using type = cute::conditional_t<Tile::SG_N % 32 != 0, cute::TiledMMA<Atom, AtomLayout, Permutation>,
+                                   typename cute::TiledMMAHelper<
       Atom, cute::Layout<cute::Shape<cute::Int<Tile::BLK_M>, cute::Int<Tile::BLK_N / 2>, cute::Int<Tile::BLK_K>>>,
-      AtomLayout>::TiledMMA;
+      AtomLayout>::TiledMMA>;
 };
 
 } // namespace deepklox::moe::kernel

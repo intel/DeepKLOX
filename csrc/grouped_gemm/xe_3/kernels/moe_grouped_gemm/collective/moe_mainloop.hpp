@@ -201,7 +201,8 @@ CUTE_DEVICE auto moe_mma_operand(LoadFrag &load, MmaFrag &mma_frag) {
 // MoeNoExpertScales; `store` is MoeNoDefer or the kernel's MoeDeferredStore; `bias` is
 // MoeNoBias or the expert's MoeBias, added in fp32 before the store. Activation is
 // MoeNoActivation, or the gate/up GEMM's: B is the gate/up image (prepack_b<..., GateUp>),
-// N wide, D N/2 wide, D = activation(gate, up).
+// N wide, D N/2 wide, D = activation(gate, up). MoeSiluMxQuantActivation stores D MX quantized
+// to `quant` instead (moe_store_gate_up_mx); D's extent still gives rows and columns.
 template <class GmemTiledCopyA, class GmemTiledCopyB, class GmemTiledCopyD, class Mainloop, class TilePolicy,
           class Activation = MoeNoActivation, class KSplit = MoeNoKSplit, class ATensor, class BTensor,
           class Scales, class DTensor, class TiledMMA, class Store, class Bias>
@@ -210,7 +211,7 @@ CUTE_DEVICE void moe_mainloop(ATensor const &A,   // (M,K)
                               Scales const &scale_operands, DTensor &D,   // (M,N)
                               cute::Coord<int, int, cute::Underscore, int> blk_coord,
                               TiledMMA const &mma, Store &store, Bias const &bias,
-                              int32_t store_spins = 0, KSplit ksplit = {}) {
+                              int32_t store_spins = 0, KSplit ksplit = {}, MoeGateUpQuant const &quant = {}) {
   using Tile = MoeTileShape<TiledMMA>;
   using ElementA = std::remove_cv_t<typename ATensor::value_type>;
   constexpr int kKGroups = KSplit::kGroups;
@@ -419,6 +420,8 @@ CUTE_DEVICE void moe_mainloop(ATensor const &A,   // (M,K)
     // their rescale first, same as the plain store below, so the activation reads the final
     // value and never an unscaled one.
     using OutputFragment = decltype(OutputMma{}.get_slice(local_id).partition_sg_fragment_C(gD_output));
+    static_assert(Tile::SG_N % 32 == 0 || kMoeQuantOut<Activation>,
+                  "gate/up: SG_N must be whole 16-wide gate and up block pairs");
     static_assert(std::is_same_v<typename DTensor::element_type, bfloat16_t> &&
                       moe_same_order<OutputFragment, decltype(tCrD_final)>(),
                   "gate/up: bf16 D in the accumulator's order");
@@ -429,7 +432,30 @@ CUTE_DEVICE void moe_mainloop(ATensor const &A,   // (M,K)
       if constexpr (BOperand::kNarrow) {
         moe_scale_accumulator(tCrD, BOperand::kAccumulatorScale);
       }
-      moe_store_gate_up_tile<Activation>(tiled_copy_d, tCrD, tCrD_final, tCgD);
+      if constexpr (kMoeQuantOut<Activation>) {
+        static_assert(kMx, "a quantized gate/up output needs MX scales");
+        auto store = [&](auto ocp) {
+          if constexpr (Tile::SG_N < 2 * kMxGroup) {   // a subgroup holds less than one group's gate and up
+            moe_store_gate_up_mx_staged<ElementA, Activation, Tile, decltype(ocp)::value>(
+                tCrD, thr_mma.partition_C(gD), quant, int(size<0>(D)), int(size<1>(D)), m_off, wg_n, int(local_id));
+          } else {
+            moe_store_gate_up_mx<ElementA, Activation, Tile, decltype(ocp)::value>(
+                tCrD, OutputMma{}.get_slice(local_id).partition_C(gD_output), quant, int(size<0>(D)),
+                int(size<1>(D)), m_off, wg_n, int(local_id));
+          }
+        };
+        if constexpr (cute::is_same_v<ElementA, cutlass::float_e2m1_t>) {   // the OCP rule is MXFP4 only
+          if (quant.ocp) {
+            store(cute::true_type{});
+          } else {
+            store(cute::false_type{});
+          }
+        } else {
+          store(cute::false_type{});
+        }
+      } else {
+        moe_store_gate_up_tile<Activation>(tiled_copy_d, tCrD, tCrD_final, tCgD);
+      }
     }
   } else if constexpr (kInteger) {
     auto tCrF = dtype_mma.rescale(tCrD, thr_mma, gD, BOperand::kAccumulatorScale);

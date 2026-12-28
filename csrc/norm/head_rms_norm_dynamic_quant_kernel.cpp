@@ -13,7 +13,7 @@
 #include <c10/util/Float8_e4m3fn.h>
 #include <c10/xpu/XPUStream.h>
 #include <sycl/sycl.hpp>
-#include <torch/extension.h>
+#include <torch/torch.h>
 
 #include <array>
 #include <cstdint>

@@ -1,10 +1,6 @@
 # Copyright (C) 2026 Intel Corporation, All rights reserved.
 # SPDX-License-Identifier: BSD-3-Clause
-from typing import Optional
-
 import torch
-
-from . import _C
 
 
 def gated_mla_gemm(
@@ -16,6 +12,8 @@ def gated_mla_gemm(
 
     Computes ``y = atten_out * sigmoid(x @ weight.T)`` where the sigmoid gate and
     the elementwise multiply are fused into the GEMM epilogue.
+    This inference-only operator has no backward implementation. Its output
+    carries no gradient history, even when an input requires gradients.
 
     Args:
         x: ``[M, K]`` bfloat16 tensor (attention hidden states).
@@ -33,4 +31,4 @@ def gated_mla_gemm(
     if atten_out.dim() != 2:
         raise ValueError(f"atten_out must be 2D [M, N], got {atten_out.dim()}D")
 
-    return _C.gated_mla_gemm(x, weight, atten_out)
+    return torch.ops.deepklox.gated_mla_gemm(x, weight, atten_out)

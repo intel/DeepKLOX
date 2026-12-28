@@ -11,6 +11,7 @@ as one layer, with the gating fused into the kernel (default) or precomputed
   decode      conv   causal_conv1d_update (SiLU)
               gdn    gated_delta_rule_decode
               layer  conv, then gdn
+              with_conv  gated_delta_rule_decode_with_conv (--ops with_conv)
   decode_mtp  conv   causal_conv1d_update, speculative (B sequences x T tokens)
               gdn    gated_delta_rule_mtp (B sequences x T tokens)
               verify gated_delta_rule_verify (B sequences x T tokens; --ops verify)
@@ -22,7 +23,7 @@ conv-state pool is in the activation dtype or, with --conv-state-dtype float32,
 float32 (Xe3p, bfloat16 input); a conv call the op declines for that pool is
 UNSUPPORTED. The MTP conv state has taps + T - 1 columns, the previous step
 having accepted one token.
---gdn-core (Xe3p): gdn only, the recurrence alone. g = exp(-softplus(a)) and
+--gdn-core (Xe3p): gdn and verify only, the recurrence alone. g = exp(-softplus(a)) and
 beta = sigmoid(b) in float32 and unit-norm q/k are made before the call; decode
 and MTP update a pool-mode state in place. A recurrent kernel without the
 precomputed gate policy fails the run (FUSED_KERNEL).
@@ -33,7 +34,8 @@ it; the check's reference starts from the same rounded values.
 calls it (one varlen sequence, cu_seqlens); a pool slot per sequence, no
 checkpoint slots, a log entry per draft token. Each timed call first replays
 the T - 1 entries the call before it logged (every draft accepted, the most log
-reading a step does). Fused gating only; bfloat16 q/k/v, K 128, T 2 to 8.
+reading a step does). Fused gating, or --gdn-core's precomputed gates; bfloat16
+q/k/v, K 128, T 2 to 8.
 Decode passes its state as a serving engine does (--decode-state pool, the
 default): a pool and int32 slot ids made once; --decode-state direct passes the
 dense state= form instead.
@@ -565,7 +567,8 @@ def finish(row, fn, args, nbytes, ntok, timing):
     fn()  # a shape's first launch stays untimed
     torch.xpu.synchronize(args.device)
     if timing == "e2e":
-        e2e, host = e2e_calls(fn, args.e2e_iters, args.device, args.l2_flush, cold_l2=not args.hot_l2
+        e2e, host = e2e_calls(
+            fn, args.e2e_iters, args.device, args.l2_flush, cold_l2=not args.hot_l2
         )
         med, p20, p80 = _quantiles(e2e)
         row.update(
@@ -819,7 +822,7 @@ def decode_mem_bytes(
     state_dtype=torch.float32,
     conv_state_dtype=None,
 ):
-    """Peak device bytes of decode_case (op conv / gdn / layer, T == 1; conv
+    """Peak device bytes of decode_case (op conv / gdn / layer / with_conv, T == 1; conv
     also T > 1, MTP) or mtp_case (op "mtp"): q/k/v, o, the gates, the state and
     decode's conv tensors (the conv state of taps + T - 1 columns in
     `conv_state_dtype`, default `dtype`), plus the largest transient: h0 (kept for a
@@ -879,9 +882,15 @@ def decode_mem_bytes(
             # conv_ref rounds the fp32 history to x's dtype (history_dtype): that
             # temporary of the taps columns is live next to the initial state
             # and the history, before the reference output exists.
-            run = max(
-                run, blocks(cs, cs + B * s.dim * 4, B * (s.W - 1) * s.dim * e)
-            )
+            run = max(run, blocks(cs, cs + B * s.dim * 4, B * (s.W - 1) * s.dim * e))
+    elif check and op == "with_conv":
+        # Both pools before and after the op, its output, and the chain's
+        # conv output.
+        cs = B * cols * s.dim * se
+        run = max(
+            run,
+            blocks(op_state, op_state, cs, cs, n * s.HV * s.V * e, n * s.dim * e),
+        )
     if conv_norm and op in ("gdn", "mtp"):
         # Normalizing q, then k, before the first call, as in prefill.
         run = max(run, 2 * n * s.H * s.K * 4 + n * s.H * 4)
@@ -889,10 +898,18 @@ def decode_mem_bytes(
 
 
 def verify_mem_bytes(
-    B, T, s, dtype, check, piece=CHECK_PIECE_MB << 20, state_dtype=torch.float32
+    B,
+    T,
+    s,
+    dtype,
+    check,
+    piece=CHECK_PIECE_MB << 20,
+    state_dtype=torch.float32,
+    gate_dtype=None,
 ):
-    """Peak device bytes of verify_case: q/k/v, o, the gates in q's dtype (the
-    float32 ones they come from are freed before the state exists), the pool,
+    """Peak device bytes of verify_case: q/k/v, o, the gates in `gate_dtype`
+    (None: q's dtype, the float32 ones they come from freed before the state
+    exists), the pool,
     the log of B * (T - 1) entries and, with `check`, the fp32 state the
     reference advances in place, plus the largest transient: h0 before the pool
     holds it, or the check's float32 gates and reference output with the larger
@@ -904,7 +921,7 @@ def verify_mem_bytes(
     log = B * (T - 1) * gated_delta_rule_verify_state_size(s.HV, s.V) * 4
     need = (
         n * (2 * s.H * s.K + 2 * s.HV * s.V) * e
-        + 2 * n * s.HV * e
+        + 2 * n * s.HV * torch.finfo(gate_dtype or dtype).bits // 8
         + state * torch.finfo(state_dtype).bits // 32
         + log
         + (state if check else 0)
@@ -1378,8 +1395,9 @@ def decode_case(row, args, dtype, op, B, T, s, timing):
     cstate = vllm_conv_state(
         B, s, args.conv_state_torch_dtype, device, random=True, cols=cols
     )
+    # Every op's conv reads its slots by index.
     spec = (
-        {}
+        dict(conv_state_indices=torch.arange(B, dtype=torch.int32, device=device))
         if T == 1
         else dict(
             conv_state_indices=torch.arange(B, dtype=torch.int32, device=device),
@@ -1523,6 +1541,57 @@ def decode_case(row, args, dtype, op, B, T, s, timing):
                 args, "state", ht_ref, state.transpose(-1, -2), args.decode_tol
             )
             del o_ref, ht_ref
+    elif op == "with_conv":
+        assert T == 1 and not conv_norm, "with_conv: single-token decode, --l2norm gdn"
+        if slots is None:
+            slots = torch.arange(B, dtype=torch.int32, device=device)
+        from deepklox.gdn_interface import gated_delta_rule_decode_with_conv
+
+        fn = partial(
+            gated_delta_rule_decode_with_conv,
+            x,
+            weight,
+            a_in,
+            b_in,
+            A_log,
+            dt_bias,
+            cstate,
+            state,
+            slots,
+            s.H,
+            s.HV,
+            s.K,
+            s.V,
+            scale=scale,
+            output=o,
+            weight_tap_major=weight_tm,
+        )
+        nbytes = conv_bytes + gdn_bytes
+        if check:
+            # Bit for bit the two ops, from the same pools.
+            c0, h0s = cstate.clone(), state.clone()
+            fn()
+            got_o, got_c, got_h = o.clone(), cstate.clone(), state.clone()
+            cstate.copy_(c0)
+            state.copy_(h0s)
+            q, k, v = causal_conv1d_update(
+                x,
+                cstate,
+                weight,
+                None,
+                activation="silu",
+                apply_qkv_split=True,
+                weight_tap_major=weight_tm,
+                **s.head_kwargs(),
+            )
+            gdn(*(t.reshape(B, 1, t.size(-2), t.size(-1)) for t in (q, k, v)))
+            torch.xpu.synchronize()
+            ok = (
+                torch.equal(got_o, o)
+                and torch.equal(got_c, cstate)
+                and torch.equal(got_h, state)
+            )
+            del c0, h0s, got_o, got_c, got_h
     else:
 
         def fn():
@@ -1760,10 +1829,18 @@ def verify_case(row, args, dtype, B, T, s, timing):
     device = args.device
     check = want_check(args, B * T)
     sd = getattr(torch, args.state_dtype)
+    gate_dtype = torch.float32 if args.gdn_core else dtype
     if skip_mem(
         row,
         verify_mem_bytes(
-            B, T, s, dtype, check, piece=args.check_piece_mb << 20, state_dtype=sd
+            B,
+            T,
+            s,
+            dtype,
+            check,
+            piece=args.check_piece_mb << 20,
+            state_dtype=sd,
+            gate_dtype=gate_dtype,
         )
         + get_l2_flush_size()
         + writeback_bytes(args),
@@ -1797,7 +1874,10 @@ def verify_case(row, args, dtype, B, T, s, timing):
         log_slots=log_slots,
         num_replay=replay,
         cu_seqlens=cu,
-        use_qk_l2norm=True,
+        use_qk_l2norm=not args.gdn_core,
+        # Only under --gdn-core: the harness also runs this file against builds
+        # whose verify op predates the argument.
+        **({"use_fused_gdn_gating": False} if args.gdn_core else {}),
     )
 
     fn()  # nothing to replay: fills the log
@@ -1828,7 +1908,7 @@ def verify_case(row, args, dtype, B, T, s, timing):
                     h0,
                     i32(0, B * m + 1, m),
                     scale,
-                    use_l2norm=True,
+                    use_l2norm=not args.gdn_core,
                     ht=h0,
                 )[0]
                 o_ref = o_ref.view(B, m, s.HV, s.V)
@@ -1859,7 +1939,9 @@ def verify_case(row, args, dtype, B, T, s, timing):
     log_bytes = (
         2 * B * (T - 1) * log.size(1) * 4
     )  # replayed entries read, new ones written
-    io_bytes = gdn_io_bytes(n, s.H, s.HV, s.K, s.V, B, dtype, dtype, sd) + log_bytes
+    io_bytes = (
+        gdn_io_bytes(n, s.H, s.HV, s.K, s.V, B, dtype, gate_dtype, sd) + log_bytes
+    )
     return finish(row, fn, args, io_bytes, n, timing)
 
 
@@ -2029,7 +2111,7 @@ def build_cases(args, dtype):
                 grid = [(N, args.prefill_T // N)]
             for B, S in grid:
                 for op in args.ops:
-                    if op == "verify":  # MTP rows only
+                    if op in ("with_conv", "verify"):  # decode / MTP rows only
                         continue
                     # The gates are the GDN call's: the conv row has none.
                     for mode in args.gate_mode if op != "conv" else ["-"]:
@@ -2057,6 +2139,8 @@ def build_cases(args, dtype):
                     grid += [(B, args.decode_tokens) for B in args.decode_batch_sizes]
             for B, T in grid:
                 if T == 1 and args.gdn_core:
+                    if "gdn" not in args.ops:
+                        continue
                     yield (
                         mtp_case,
                         (args, dtype, B, 1, s),
@@ -2103,8 +2187,8 @@ def main():
         "--ops",
         type=_str_list,
         default=None,
-        help="subset of conv,gdn,layer,verify (default conv,gdn,layer; --gdn-core: "
-        "gdn only; MTP runs conv and gdn, no layer; verify: gated_delta_rule_verify "
+        help="subset of conv,gdn,layer,with_conv,verify (default conv,gdn,layer; "
+        "--gdn-core: gdn, or verify with --ops; MTP runs conv and gdn, no layer; verify: gated_delta_rule_verify "
         "on the MTP rows, with --sweep at --decode-tokens over the decode batches)",
     )
     p.add_argument(
@@ -2282,8 +2366,8 @@ def main():
     args = p.parse_args()
 
     if args.gdn_core:
-        if args.ops not in (None, ["gdn"]):
-            p.error("--gdn-core runs the gdn op only")
+        if args.ops is not None and not set(args.ops) <= {"gdn", "verify"}:
+            p.error("--gdn-core runs the gdn and verify ops only")
         if args.l2norm is not None:
             p.error(
                 "--gdn-core normalizes q/k before the call: --l2norm does not apply"
@@ -2331,8 +2415,7 @@ def main():
     if args.conv_state_dtype == "float32" and args.dtype != "bfloat16":
         p.error("a float32 conv-state pool takes bfloat16 input (--dtype bfloat16)")
     if "verify" in args.ops and (
-        args.gdn_core
-        or args.mtp_verify
+        args.mtp_verify
         or args.scenario == "prefill"
         or not 2 <= args.decode_tokens <= 8
         or args.dtype != "bfloat16"
@@ -2340,12 +2423,22 @@ def main():
         or args.V not in (64, 128, 256)
     ):
         p.error(
-            "--ops verify (MTP rows) takes fused gating, no --mtp-verify, a decode "
+            "--ops verify (MTP rows) takes no --mtp-verify, a decode "
             "scenario, --decode-tokens 2 to 8, --dtype bfloat16, --K 128, --V 64, 128 or 256"
         )
-    bad = set(args.ops) - {"conv", "gdn", "layer", "verify"}
+    bad = set(args.ops) - {"conv", "gdn", "layer", "with_conv", "verify"}
     if bad:
         p.error(f"unknown --ops {sorted(bad)}")
+    if "with_conv" in args.ops and args.l2norm == "conv":
+        p.error("--ops with_conv normalizes q/k in the decode (--l2norm gdn)")
+    if "with_conv" in args.ops and (
+        args.mtp_verify
+        or args.scenario == "prefill"
+        or (not args.sweep and args.decode_tokens != 1)
+    ):
+        p.error("--ops with_conv runs single-token decode rows only")
+    if "with_conv" in args.ops and (args.gdn_core or args.decode_state == "direct"):
+        p.error("--ops with_conv: fused gating and pool state only")
     bad = set(args.gate_mode) - {"raw", "pregen"}
     if bad:
         p.error(f"unknown --gate-mode {sorted(bad)}: raw and/or pregen")

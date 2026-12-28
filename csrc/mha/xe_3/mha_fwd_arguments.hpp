@@ -48,9 +48,9 @@ namespace MHA_NAMESPACE::device {
 
 // Element strides of the sequence, head and batch modes; the head-dim mode is contiguous.
 struct FmhaFwdStride {
-  int seq = 0;
-  int head = 0;
-  int batch = 0;
+  int64_t seq = 0;
+  int64_t head = 0;
+  int64_t batch = 0;
 };
 
 // K/V conversion selection for fixed-length mixed-precision prefill
@@ -100,7 +100,7 @@ struct FmhaFwdArguments {
   void* o = nullptr;
   FmhaFwdStride stride_q, stride_k, stride_v, stride_o;
 
-  // Per-tensor dequantization scales: one fp32 each, null means 1.
+  // Per-tensor dequantization scales: one fp32 each, required for full FP8 prefill.
   float const* descale_q = nullptr;
   float const* descale_k = nullptr;
   float const* descale_v = nullptr;
@@ -157,9 +157,8 @@ inline constexpr int kFmhaMaxBlock2DRows = (1 << 24) - 1;
 // NHD ([tokens, heads, dim]) when the sequence stride spans all heads; zero (unset) strides
 // and every other layout count as HND ([heads, tokens, dim]).
 inline bool fmha_is_nhd(FmhaFwdStride const& stride, int num_heads) {
-  // 64-bit: a head-major KV pool's head stride times the heads exceeds int32.
   return stride.seq > 0 && stride.head > 0
-      && int64_t(stride.seq) >= int64_t(num_heads) * stride.head;
+  && stride.seq / stride.head >= num_heads;
 }
 
 // Decode varlen reads Q and O as contiguous [batch, heads, dim] rows (element strides).
@@ -193,5 +192,41 @@ inline int64_t fmha_q_tiles_per_head(FmhaFwdArguments const& args, int blk_q) {
   int64_t const packed = (int64_t(args.total_seq_len_q) + int64_t(args.batch) * (blk_q - 1)) / blk_q;
   return packed < tiles ? packed : tiles;
 }
+
+// Role partitioning and work-stealing schedule for the single-kernel PD-mixed attention launch.
+enum class FmhaPdMixedSchedule {
+  // Selects static partitioning, split-KV or work-stealing based on the workload balance.
+  kAutomatic,
+  // 2 * sm_count WGs: 1:1 Decode:Prefill static zero-atomic partition.
+  kStaticBalanced,
+  // 8-SG: 3 * sm_count WGs (1:2 D:P static); 16-SG: 2 * sm_count WGs (1:1 D:P static).
+  kStaticPrefillHeavy,
+  // 8-SG: 4 * sm_count WGs (1:3 D:P); 16-SG: 2 * sm_count WGs (1:1 D:P); D -> P work-stealing.
+  kStealDecodeToPrefill,
+  // 8-SG: 4 * sm_count WGs (1:1 D:P); 16-SG: 2 * sm_count WGs (1:1 D:P); bidirectional stealing.
+  kStealBidirectional,
+  // Short causal BF16 d256: one WG per Mono tile and four decode WGs per batch/KV head.
+  kStaticSplitKV
+};
+
+// Prefill mainloop backend selected inside the unified PD-mixed kernel.
+enum class FmhaPdMixedPrefillMode {
+  kAutomatic,
+  kMono,
+  kCute
+};
+
+// Complete description of one single-kernel Prefill + Decode mixed attention call.
+// Both prefill and decode execute concurrently inside one unified 8-SG or 16-SG/WG kernel on a
+// single in-order queue matching the current execution stream (prefill.queue when set, otherwise
+// decode.queue).
+struct FmhaFwdPdMixedArguments {
+  FmhaFwdArguments prefill;
+  FmhaFwdArguments decode;
+  FmhaPdMixedSchedule schedule = FmhaPdMixedSchedule::kAutomatic;
+  FmhaPdMixedPrefillMode prefill_mode = FmhaPdMixedPrefillMode::kAutomatic;
+  // Optional sink for the reason a call was rejected; not written when null.
+  std::string* error_message = nullptr;
+};
 
 } // namespace MHA_NAMESPACE::device

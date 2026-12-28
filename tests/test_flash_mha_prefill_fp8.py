@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: BSD-3-Clause
 """XE3 full-FP8 chunk-prefill tests."""
 
+import math
 from typing import Optional
 
 import pytest
@@ -271,6 +272,173 @@ def test_chunk_prefill_fp8_pertoken_perhead(
         num_query_heads=2,
         per_token_per_head=True,
     )
+
+
+def _check_peak_weights(
+    fp8_dtype: torch.dtype,
+    queries: int,
+    keys: int,
+    heads: int,
+    dot: int,
+    causal: bool,
+    fast_exp: bool,
+    subsequent_tile_dot: int = 0,
+    peak_keys: int = 1,
+) -> None:
+    """Q rows of ones score `dot` on the peak keys (`subsequent_tile_dot` on the first key of
+    every later 64-key tile); V column 0 marks the other keys, columns >= 2 the scored ones.
+    The output must give their exact softmax weight (abs error <= 0.01). Head 0 is all
+    active, other heads one row in 16 (the rest attend uniformly)."""
+    head_dim, keys_per_tile, rows_per_half = 128, 64, 16
+    scale = 1.0 / math.sqrt(head_dim)
+    rows = torch.arange(queries)
+    active = torch.ones(queries, heads, dtype=torch.bool)
+    sub_row = rows // rows_per_half % rows_per_half
+    active[:, 1:] = (rows % rows_per_half == sub_row)[:, None]
+    q = (
+        active.float()[..., None]
+        .expand(queries, heads, head_dim)
+        .contiguous()
+        .to(fp8_dtype)
+        .unsqueeze(0)
+        .to("xpu")
+    )
+    unit = torch.ones((), dtype=torch.float32, device="xpu")
+    key_rows = torch.arange(keys)
+    cols = torch.arange(head_dim)
+
+    for peak in (0, keys - peak_keys):
+        if peak != 0 and (causal or subsequent_tile_dot):
+            continue
+        score = torch.zeros(keys, dtype=torch.int64)
+        score[key_rows % keys_per_tile == 0] = subsequent_tile_dot
+        score[(key_rows >= peak) & (key_rows < peak + peak_keys)] = dot
+        k = (cols[None, :] < (score // 2)[:, None]).float() * 2.0
+        v = (score != 0).float()[:, None].expand(keys, head_dim).clone()
+        v[:, 0] = (score == 0).float()
+        v[:, 1] = 1.0
+        k, v = (x.to(fp8_dtype).view(1, keys, 1, head_dim).to("xpu") for x in (k, v))
+
+        out, _, _, _ = _flash_attn_forward(
+            q,
+            k,
+            v,
+            max_seqlen_q=queries,
+            max_seqlen_k=keys,
+            softmax_scale=scale,
+            causal=causal,
+            q_descale=unit,
+            k_descale=unit,
+            v_descale=unit,
+            fast_exp=fast_exp,
+        )
+
+        visible = torch.full((queries,), keys)
+        if causal:
+            visible = keys - queries + rows + 1
+        visible = visible.double()
+        repeated = (
+            torch.div(visible - 1, keys_per_tile, rounding_mode="floor")
+            if subsequent_tile_dot
+            else torch.zeros(queries, dtype=torch.float64)
+        )
+        background = visible - peak_keys - repeated
+        peaks = peak_keys * math.exp(dot * scale) + repeated * math.exp(
+            subsequent_tile_dot * scale
+        )
+        peak_weight = torch.where(
+            active,
+            (peaks / (peaks + background))[:, None],
+            ((peak_keys + repeated) / visible)[:, None],
+        )
+        expected = peak_weight[..., None].expand(queries, heads, head_dim).clone()
+        expected[..., 0] = 1.0 - peak_weight
+        expected[..., 1] = 1.0
+        torch.testing.assert_close(
+            out[0].double().cpu(),
+            expected.cpu(),
+            atol=0.01,
+            rtol=0.0,
+            msg=lambda m: f"peak={peak}: {m}",
+        )
+    torch.xpu.empty_cache()
+
+
+# (fp8_dtype, queries, keys, heads, dot, causal, fast_exp, subsequent_tile_dot, peak_keys).
+# 512 queries run the Q16xK64 FP8 mainloop, 32768 queries x 2 heads the monolithic prefill.
+_E4M3, _E5M2 = torch.float8_e4m3fn, torch.float8_e5m2
+PEAK_WEIGHT_CASES = {
+    "q16_small_probabilities-e4m3": (_E4M3, 512, 4096, 1, 80, True, False, 0, 1),
+    "q16_small_probabilities-64k": (_E4M3, 512, 65536, 1, 144, True, False, 0, 1),
+    "q16_small_probabilities-e5m2": (_E5M2, 512, 4096, 1, 80, True, False, 0, 1),
+    "mono_key_permutation": (_E4M3, 32768, 32768, 2, 96, False, False, 0, 1),
+    "mono_key_permutation-fast": (_E4M3, 32768, 32768, 2, 96, False, True, 0, 1),
+    "mono_masked_first_tile": (_E4M3, 32768, 32768, 2, 10, True, True, 0, 1),
+    "repeated_tile_peaks-q16": (_E4M3, 512, 65536, 1, 126, True, False, 80, 1),
+    "repeated_tile_peaks-mono": (_E4M3, 32768, 32768, 2, 126, False, False, 80, 1),
+    "repeated_tile_peaks-fast56": (_E4M3, 32768, 32768, 2, 102, False, True, 56, 1),
+    "repeated_tile_peaks-fast88": (_E4M3, 32768, 32768, 2, 134, False, True, 88, 1),
+    "dense_peak_tile": (_E4M3, 32768, 32768, 2, 96, False, False, 0, 64),
+    "dense_peak_tile-fast": (_E4M3, 32768, 32768, 2, 96, False, True, 0, 64),
+}
+
+
+@pytest.mark.parametrize(
+    "case", list(PEAK_WEIGHT_CASES.values()), ids=list(PEAK_WEIGHT_CASES)
+)
+@torch.inference_mode()
+def test_prefill_fp8_peak_weights(case) -> None:
+    with torch.device("cpu"):
+        _check_peak_weights(*case)
+
+
+@torch.inference_mode()
+def test_prefill_fp8_mono_extreme_negative_logits() -> None:
+    with torch.device("cpu"):
+        queries, keys, heads, head_dim = 4096, 4096, 16, 128
+        q = torch.full((1, queries, heads, head_dim), -1.0, dtype=torch.float32).to(_E4M3).to("xpu")
+        k = torch.full((1, keys, 1, head_dim), 1.0, dtype=torch.float32).to(_E4M3).to("xpu")
+        v = torch.full((1, keys, 1, head_dim), 1.0, dtype=torch.float32).to(_E4M3).to("xpu")
+        big = torch.tensor(2.0**50, dtype=torch.float32, device="xpu")
+        unit = torch.ones((), dtype=torch.float32, device="xpu")
+        out, _, _, _ = _flash_attn_forward(
+            q,
+            k,
+            v,
+            max_seqlen_q=queries,
+            max_seqlen_k=keys,
+            softmax_scale=head_dim**-0.5,
+            causal=True,
+            q_descale=big,
+            k_descale=big,
+            v_descale=unit,
+            fast_exp=False,
+        )
+        torch.testing.assert_close(
+            out[0, 0].float().cpu(),
+            torch.ones(heads, head_dim, dtype=torch.float32),
+            atol=1e-2,
+            rtol=0.0,
+        )
+    torch.xpu.empty_cache()
+
+
+@torch.inference_mode()
+def test_prefill_fp8_requires_descales() -> None:
+    q = torch.ones((1, 64, 4, 128), dtype=torch.float32, device="xpu").to(_E4M3)
+    k = torch.ones((1, 64, 1, 128), dtype=torch.float32, device="xpu").to(_E4M3)
+    v = torch.ones((1, 64, 1, 128), dtype=torch.float32, device="xpu").to(_E4M3)
+    with pytest.raises(RuntimeError, match="descale"):
+        _flash_attn_forward(
+            q,
+            k,
+            v,
+            max_seqlen_q=64,
+            max_seqlen_k=64,
+            softmax_scale=128**-0.5,
+            causal=True,
+        )
+    torch.xpu.empty_cache()
 
 
 if __name__ == "__main__":

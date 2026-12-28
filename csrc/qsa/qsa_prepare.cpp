@@ -11,7 +11,7 @@
 #include <sycl/sycl.hpp>
 #include <ATen/DeviceGuard.h>
 #include <c10/util/Float8_e4m3fn.h>
-#include <torch/extension.h>
+#include <torch/torch.h>
 #include <cmath>
 #include <cstdint>
 #include <limits>

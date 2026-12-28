@@ -50,3 +50,32 @@ def test_the_fused_set_is_the_op_benchmarks_sweep_grid():
         "_SWEEP_PREFILL_SEQ_LENS": list(s.prefill_seq_lens),
         "_SWEEP_DECODE_BATCH_SIZES": list(s.decode_batch_sizes),
     } == op
+
+
+def test_the_qwen38_sets_are_the_model_profile_batches():
+    sets = _shape_sets()
+    for name, tokens in (("qwen38", (1,)), ("qwen38-mtp", (4,))):
+        s = sets[name]
+        assert (s.num_k_heads, s.num_v_heads, s.head_k_dim, s.head_v_dim, s.d_conv) == (
+            8,
+            (24,),
+            128,
+            128,
+            4,
+        )
+        assert s.decode_tokens == tokens and s.gating == "fused"
+    assert sets["qwen38"].decode_batch_sizes == (2, 3, 8, 13, 14, 16, 20)
+    assert sets["qwen38-mtp"].decode_batch_sizes == (
+        2,
+        4,
+        5,
+        12,
+        16,
+        19,
+        20,
+        22,
+        24,
+        28,
+        30,
+        32,
+    )

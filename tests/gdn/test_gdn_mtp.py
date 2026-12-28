@@ -38,6 +38,10 @@ pytestmark = pytest.mark.skipif(
 )
 
 
+# Slot padding (fp32 elements) that leaves the slots 32 B but not 64 B aligned.
+_MTP_ROW_MAJOR_OFF_SLOT_PAD = 8
+
+
 # ============================================================================
 # Test scope parameters
 #
@@ -99,6 +103,13 @@ FULL_SCOPE_PARAMS = {
         + [(3, 8, 64, 2), (64, 8, 64, 2), (8, 16, 128, 8)],
     },
     "test_mtp_bf16_chunk_form_graph_replay": {"batch_size": [3, 67]},
+    "test_mtp_chunk_f32_dpas_matches_reference": {
+        "gates": ["fused", "precomputed"],
+        "state_scale": [0.5, 20.0],
+        "batch_size, num_tokens, slot_pad": [
+            (4, 7, 0), (5, 7, 0), (6, 7, 0), (4, 6, 0), (4, 7, _MTP_ROW_MAJOR_OFF_SLOT_PAD),
+        ],
+    },
 }
 
 CI_SCOPE_PARAMS = {
@@ -126,6 +137,12 @@ CI_SCOPE_PARAMS = {
         "B, H, HV, num_tokens": [(3, 8, 64, 4), (67, 8, 64, 4)],
     },
     "test_mtp_bf16_chunk_form_graph_replay": {"batch_size": [67]},
+    # One launch on the fp32 DPAS chunk form (96 heads, 7 tokens).
+    "test_mtp_chunk_f32_dpas_matches_reference": {
+        "gates": ["fused"],
+        "state_scale": [0.5],
+        "batch_size, num_tokens, slot_pad": [(4, 7, 0)],
+    },
 }
 
 SCOPE_PARAMS = {
@@ -613,12 +630,20 @@ def _expected_mtp_chunk_f32_tile(heads, num_tokens, disable_state_update=False, 
     return _MTP_CHUNK_F32_TILE
 
 
+# The same launches at T 7 on at most this many heads (B * Hv), with 64 B aligned slots, run
+# the chunk form on DPAS (MtpChunkTile<GroupSize, RowBlocks, GrfSize, ...>).
+_MTP_CHUNK_DPAS_F32_MAX_HEADS = {7: 128}
+# The chunk kernel of both state dtypes; which form ran follows from the state dtype and tile.
+_MTP_CHUNK_DPAS_KERNEL = "RecurrentGdnMtpChunkKernel"
+# _mtp_kernel_tiles tags its tile, so a launch that took the DPAS form where a test expects the
+# vector one fails the chunk-tile assertion.
+_MTP_CHUNK_DPAS_TILE = ("dpas", 128, 512)
+
+
 # The row-major MTP kernel: the same launches at T 4-6 past the chunk form's head limit,
 # 64 B aligned slots. MtpRowMajorTile<GroupSize, VDimPerSG, GrfSize, Window>.
 _MTP_ROW_MAJOR_TOKENS = (4, 5, 6)
 _MTP_ROW_MAJOR_TILE_WIDE = (128, 16, 512, 16)
-# Slot padding (fp32 elements) that leaves the slots 32 B but not 64 B aligned.
-_MTP_ROW_MAJOR_OFF_SLOT_PAD = 8
 # Slot padding (fp32 elements) that leaves the slots 16 B but not 32 B aligned: no
 # hinted state messages, so no chunk-form or row-major kernel at any head count.
 _MTP_UNHINTED_SLOT_PAD = 4
@@ -665,13 +690,22 @@ def _mtp_chunk_f32_takes(heads, num_tokens, capture, slot_pad=0):
     return limit is None or heads <= limit
 
 
+def _mtp_chunk_dpas_f32_takes(heads, num_tokens, slot_pad=0):
+    """Whether a rectangular fp32-state, K = V = 128 launch with a slot table and no
+    capture takes the DPAS chunk form."""
+    limit = _MTP_CHUNK_DPAS_F32_MAX_HEADS.get(num_tokens)
+    return (limit is not None and heads <= limit
+            and (slot_pad * _FP32_BYTES) % _STATE_LINE_BYTES == 0)
+
+
 def _mtp_kernel_tiles(fn):
     """The tiles of every recurrent kernel ``fn`` launches, from the profiler's
     kernel names: (DecodeTile arguments of the token-major kernels,
     MtpRowMajorTile arguments of the row-major kernels, (GroupSize, GrfSize, KSplit,
     LineStores) of the fp32 chunk-form kernels)."""
     names, _ = profiled_kernel_names(fn, "RecurrentGdnKernel", "MtpRowMajorKernel",
-                                     "MtpChunkF32Kernel", "GdnStepDpasKernel")
+                                     "MtpChunkF32Kernel", "GdnStepDpasKernel",
+                                     _MTP_CHUNK_DPAS_KERNEL)
     if not names:
         pytest.skip("the profiler records no XPU kernel names in this build")
     decode_tiles = tiles_in(names, "DecodeTile")
@@ -683,6 +717,12 @@ def _mtp_kernel_tiles(fn):
                        r"MtpChunkF32Tile<(\d+), ?(\d+),[^<>]*?(\d+)(?:, ?(true|false))?>", n)}
     if any("GdnStepDpasKernel" in n for n in names):
         chunk_tiles.add(("StepDpas",))
+    # MtpChunkTile serves both state dtypes; only the fp32 DPAS form's (DecodeTileMtpChunkF32,
+    # the one MtpChunkTile<128, 1, 512>) counts as a chunk-form tile here, tagged.
+    for n in names:
+        for g, grf in re.findall(r"MtpChunkTile<(\d+), ?1, ?(\d+)", n):
+            if (int(g), int(grf)) == _MTP_CHUNK_DPAS_TILE[1:]:
+                chunk_tiles.add(_MTP_CHUNK_DPAS_TILE)
     assert decode_tiles or row_major_tiles or chunk_tiles, (
         f"no tile in the kernel names {sorted(names)}")
     return decode_tiles, row_major_tiles, chunk_tiles
@@ -1147,6 +1187,9 @@ def test_mtp_vectorized_wave_launches_match_reference(wave_fraction, num_tokens,
     assert not row_major_tiles, f"row-major tiles {row_major_tiles}"
     if chunk_tiles == {("StepDpas",)}:
         assert not decode_tiles, f"tiles {decode_tiles}, chunk-form {chunk_tiles}"
+    elif _mtp_chunk_dpas_f32_takes(B * HV, T, slot_pad):
+        assert not decode_tiles and chunk_tiles == {_MTP_CHUNK_DPAS_TILE}, (
+            f"B * Hv {B * HV}, T {T}: tiles {decode_tiles}, chunk-form {chunk_tiles}")
     elif _mtp_chunk_f32_takes(B * HV, T, False):
         assert not decode_tiles and chunk_tiles == {
             _expected_mtp_chunk_f32_tile(B * HV, T, slot_pad=slot_pad)}, (
@@ -1183,8 +1226,7 @@ def _expected_mtp_row_major_tile(heads, num_tokens, slot_pad, capture):
 # 4080 / 4104 at T 6, none at T 7), on slots only 32 B aligned too; past the limit the
 # row-major kernel (64 B aligned slots) or the token-major kernels; a capture launch,
 # 16 B unhinted slots (token-major), and a commit to other slots than the ones read.
-@pytest.mark.parametrize("gates", _MTP_ROW_MAJOR_GATES)
-@pytest.mark.parametrize("batch_size, num_tokens, slot_pad, mode", [
+_MTP_ROW_MAJOR_LAUNCH_CASES = [
     (1, 4, 0, "in_place"), (1, 4, 0, "other_slots"), (1, 5, 0, "in_place"),
     (1, 4, _MTP_ROW_MAJOR_OFF_SLOT_PAD, "in_place"), (1, 4, _MTP_UNHINTED_SLOT_PAD, "in_place"),
     (1, 4, 0, "capture"),
@@ -1197,7 +1239,16 @@ def _expected_mtp_row_major_tile(heads, num_tokens, slot_pad, capture):
     (86, 4, _MTP_ROW_MAJOR_OFF_SLOT_PAD, "in_place"),
     (85, 5, 0, "in_place"), (86, 5, 0, "in_place"),
     (170, 6, 0, "in_place"), (171, 6, 0, "in_place"), (86, 7, 0, "in_place"),
-])
+]
+_MTP_ROW_MAJOR_LAUNCH_GATES = _MTP_ROW_MAJOR_GATES
+if get_test_scope() == "ci":
+    # One CI process: 4104 heads at six tokens, past the chunk form, on the row-major kernel.
+    _MTP_ROW_MAJOR_LAUNCH_CASES = [(171, 6, 0, "in_place")]
+    _MTP_ROW_MAJOR_LAUNCH_GATES = ["fused"]
+
+
+@pytest.mark.parametrize("gates", _MTP_ROW_MAJOR_LAUNCH_GATES)
+@pytest.mark.parametrize("batch_size, num_tokens, slot_pad, mode", _MTP_ROW_MAJOR_LAUNCH_CASES)
 def test_mtp_row_major_launches_match_reference(batch_size, num_tokens, slot_pad, mode, gates):
     """fp32 state, K = V = 128, Hv 24, around every boundary of the chunk-form and
     row-major MTP kernels' launch rules: the kernel and tile the profiler names (the
@@ -1249,6 +1300,11 @@ def test_mtp_row_major_launches_match_reference(batch_size, num_tokens, slot_pad
            f"chunk-form {chunk_tiles}")
     if chunk_tiles == {("StepDpas",)}:
         assert not decode_tiles and not row_major_tiles, got
+    elif mode != "capture" and _mtp_chunk_dpas_f32_takes(B * HV, T, slot_pad):
+        # T 7 within the DPAS form's head limit: the launcher offers it the launch before the
+        # vector chunk form, so these take the DPAS tile (B 4, T 7 at Hv 24 is 96 heads).
+        assert (not decode_tiles and not row_major_tiles
+                and chunk_tiles == {_MTP_CHUNK_DPAS_TILE}), got
     elif _mtp_chunk_f32_takes(B * HV, T, mode == "capture", slot_pad):
         assert (not decode_tiles and not row_major_tiles
                 and chunk_tiles == {_expected_mtp_chunk_f32_tile(B * HV, T, slot_pad=slot_pad)}), got
@@ -1300,13 +1356,14 @@ def test_mtp_row_major_matches_token_major(mode, num_k_heads, num_v_heads, batch
 @pytest.mark.skipif(
     not hasattr(torch.xpu, "XPUGraph"), reason="torch.xpu graph capture unavailable"
 )
-@pytest.mark.parametrize("num_tokens", [2, 4])
+@pytest.mark.parametrize("num_tokens", [2, 4, 7])
 @pytest.mark.parametrize("batch_size", [1, 3])
 def test_mtp_chunk_f32_graph_replay(batch_size, num_tokens):
-    """The fp32 chunk-form kernel (Hv 24, T 2 and 4, precomputed gates, 24 and 72 heads)
-    captured in an XPU graph: after q, k, v, the gates, the state pool and the
-    slot ids are rewritten in place, each replay matches verify_delta_rule on the
-    new inputs (outputs and committed state) and an eager run bit for bit."""
+    """The fp32 chunk-form kernel (Hv 24, precomputed gates, 24 and 72 heads; the step kernel at
+    T 2 and 4 where it takes the launch, the DPAS form at T 7) captured in an XPU graph: after q,
+    k, v, the gates, the state pool and the slot ids are rewritten in place, each replay matches
+    verify_delta_rule on the new inputs (outputs and committed state) and an eager run bit for
+    bit."""
     _skip_if_no_xpu()
     if not _C.is_xe3p():
         pytest.skip("the chunk-form MTP kernel and precomputed gates run on Xe3p only")
@@ -1332,8 +1389,10 @@ def test_mtp_chunk_f32_graph_replay(batch_size, num_tokens):
         )
 
     decode_tiles, row_major_tiles, chunk_tiles = _mtp_kernel_tiles(lambda: run(initial.clone()))
+    want = (_MTP_CHUNK_DPAS_TILE if _mtp_chunk_dpas_f32_takes(B * HV, T)
+            else _expected_mtp_chunk_f32_tile(B * HV, T))
     assert not decode_tiles and not row_major_tiles and chunk_tiles in (
-        {_expected_mtp_chunk_f32_tile(B * HV, T)}, {("StepDpas",)}), (
+        {want}, {("StepDpas",)}), (
         f"tiles {decode_tiles}, row-major {row_major_tiles}, chunk-form {chunk_tiles}")
 
     side = torch.xpu.Stream()
@@ -1484,7 +1543,8 @@ def _check_row_major_matches_token_major(mode, num_k_heads, num_v_heads, batch_s
 def test_mtp_chunk_f32_matches_reference(batch_size, num_v_heads, num_k_heads, mode,
                                          num_tokens, gates, slot_pad):
     """The fp32 chunk-form MTP kernel (K = V = 128), on both
-    sides of the K-split tile's head limit: the kernel the profiler names, then the
+    sides of the K-split tile's head limit (at 7 tokens on 64 B aligned slots, the DPAS
+    chunk form instead): the kernel the profiler names, then the
     outputs and the whole pool against verify_delta_rule. Modes: every sequence
     committed in place; a sequence with a negative read slot (zero outputs, no state
     write); a commit to other slots with one negative (discarded);
@@ -1522,9 +1582,10 @@ def test_mtp_chunk_f32_matches_reference(batch_size, num_v_heads, num_k_heads, m
         return gated_delta_rule_mtp(q, k, v, pool, read, *gate_args, scale=K ** -0.5, **extra)
 
     decode_tiles, row_major_tiles, chunk_tiles = _mtp_kernel_tiles(launch)
+    want = (_MTP_CHUNK_DPAS_TILE if _mtp_chunk_dpas_f32_takes(B * HV, T, slot_pad)
+            else _expected_mtp_chunk_f32_tile(B * HV, T, mode == "no_commit", slot_pad))
     assert not decode_tiles and not row_major_tiles and chunk_tiles in (
-        {_expected_mtp_chunk_f32_tile(B * HV, T, mode == "no_commit", slot_pad)},
-        {("StepDpas",)}), (
+        {want}, {("StepDpas",)}), (
         f"tiles {decode_tiles}, row-major {row_major_tiles}, chunk-form {chunk_tiles}")
     pool.copy_(initial)
     out, _ = launch()
@@ -1548,6 +1609,222 @@ def test_mtp_chunk_f32_matches_reference(batch_size, num_v_heads, num_k_heads, m
             assert torch.equal(pool[slot], initial[slot]), f"slot {slot} changed"
     if mode == "inactive":
         assert not out[inactive].any(), "the inactive sequence's outputs are not zero"
+
+
+_SP = SCOPE_PARAMS["test_mtp_chunk_f32_dpas_matches_reference"]
+
+
+@pytest.mark.parametrize("gates", _SP["gates"])
+@pytest.mark.parametrize("state_scale", _SP["state_scale"])
+@pytest.mark.parametrize("batch_size, num_tokens, slot_pad", _SP["batch_size, num_tokens, slot_pad"])
+def test_mtp_chunk_f32_dpas_matches_reference(batch_size, num_tokens, slot_pad, state_scale, gates):
+    """The fp32 chunk form on DPAS (K = V = 128, Hv 24): which launches take it (T 7 on few
+    heads, 64 B aligned slots) and, on every launch, the outputs and the committed pool against
+    verify_delta_rule. A state 40 times larger makes the projections cancel against v, so a
+    state operand rounded too coarsely shows."""
+    _skip_unless_xe3p()
+    torch.manual_seed(53)
+    device = torch.device("xpu")
+    H, HV, K, V, B, T = 8, 24, 128, 128, batch_size, num_tokens
+    q, k, v, a, b, A_log, dt_bias = _mtp_inputs(B, T, H, HV, K, V, device)
+    read = torch.arange(B, dtype=torch.int32, device=device)
+    extra = {"disable_state_update": False}
+    if gates == "fused":
+        gate_args = (A_log, a, dt_bias, b)
+        extra["use_qk_l2norm"] = True
+    else:
+        q = torch.nn.functional.normalize(q.float(), dim=-1).to(q.dtype)
+        k = torch.nn.functional.normalize(k.float(), dim=-1).to(k.dtype)
+        g = torch.exp(-torch.exp(A_log) * torch.nn.functional.softplus(a.float() + dt_bias))
+        gate_args = (None, g, None, torch.sigmoid(b.float()))
+        extra["use_fused_gdn_gating"] = False
+    _, pool = _nan_padded_pool(B, HV, V, K, slot_pad, device)
+    pool.mul_(state_scale / 0.5)
+    initial = pool.clone()
+
+    def launch():
+        return gated_delta_rule_mtp(q, k, v, pool, read, *gate_args, scale=K ** -0.5, **extra)
+
+    # Every recurrent kernel, not just the two chunk forms: with a narrower filter a routing
+    # regression onto the token-major or row-major kernel leaves `names` empty and skips here
+    # instead of failing.
+    names, _ = profiled_kernel_names(launch, "RecurrentGdnKernel", "MtpRowMajorKernel",
+                                     "MtpChunkF32Kernel", _MTP_CHUNK_DPAS_KERNEL)
+    if not names:
+        pytest.skip("the profiler records no XPU kernel names in this build")
+    on_dpas = {n for n in names if _MTP_CHUNK_DPAS_KERNEL in n}
+    assert bool(on_dpas) == _mtp_chunk_dpas_f32_takes(B * HV, T, slot_pad), sorted(names)
+    pool.copy_(initial)
+    out, _ = launch()
+    torch.xpu.synchronize()
+
+    out_ref, final_ref, _ = verify_delta_rule(
+        q=q.cpu(), k=k.cpu(), v=v.cpu(), state=initial.transpose(-2, -1).cpu(),
+        A_log=A_log.cpu(), a=a.cpu(), dt_bias=dt_bias.cpu(), b=b.cpu(),
+        scale_factor=K ** -0.5, use_l2_norm=gates == "fused",
+    )
+    _assert_mtp_output_matches(out, out_ref)
+    scale = state_scale / 0.5
+    _assert_close_large_tensor(
+        pool.float().cpu(), final_ref.transpose(-2, -1), atol=_FP32_STATE_TOL * scale,
+        rtol=_FP32_STATE_TOL, msg="final state")
+
+
+# How much of the vector chunk form's own error the DPAS form may add, on the outputs and on the
+# committed state. The error both forms share comes from the bf16 q / k / v inputs, not from the
+# state operands, so an absolute bound would track the inputs' scale instead of the readout.
+_DPAS_F32_ERROR_MARGIN = 1.15
+# The committed state's bound per state scale. W enters the update in three parts (~24 bits);
+# S0 enters P = S0 [k; q] in two truncated ones (~15 bits): P's error grows with |S0| and reaches
+# the state through w, so the committed state carries more error than the vector form's, the
+# more the larger the state.
+_DPAS_F32_STATE_MARGIN = {0.5: 1.5, 20.0: 4.0}
+
+
+def _mtp_fp64_errors(batch_size, num_tokens, state_scale, device):
+    """Max abs errors of the outputs and of the committed state of one fp32-state MTP launch
+    against an fp64 CPU reference, on the DPAS chunk form (64 B aligned slots) and on the vector
+    chunk form (32 B aligned slots), from the same inputs and initial state.
+    Returns {form: (output error, state error)}; the profiler names which kernel ran each form."""
+    torch.manual_seed(53)
+    H, HV, K, V, B, T = 8, 24, 128, 128, batch_size, num_tokens
+    q, k, v, a, b, A_log, dt_bias = _mtp_inputs(B, T, H, HV, K, V, device)
+    read = torch.arange(B, dtype=torch.int32, device=device)
+    initial = torch.randn(B, HV, V, K, device=device) * state_scale
+
+    out_ref, final_ref, _ = verify_delta_rule(
+        q=q.cpu().double(), k=k.cpu().double(), v=v.cpu().double(),
+        state=initial.transpose(-2, -1).cpu().double(),
+        A_log=A_log.cpu().double(), a=a.cpu().double(),
+        dt_bias=dt_bias.cpu().double(), b=b.cpu().double(),
+        scale_factor=K ** -0.5, use_l2_norm=True,
+        state_dtype=torch.float64, compute_dtype=torch.float64,
+    )
+    state_ref = final_ref.transpose(-2, -1).double()
+    # Not an all-zero reference, which would make the ratios meaningless.
+    assert out_ref.abs().max() > 0.01, "the reference output is too small to bound an error against"
+
+    errors = {}
+    for form, slot_pad in (("dpas", 0), ("vector", _MTP_ROW_MAJOR_OFF_SLOT_PAD)):
+        assert (form == "dpas") == _mtp_chunk_dpas_f32_takes(B * HV, T, slot_pad)
+        _, pool = _nan_padded_pool(B, HV, V, K, slot_pad, device)
+
+        def launch():
+            return gated_delta_rule_mtp(
+                q, k, v, pool, read, A_log, a, dt_bias, b, scale=K ** -0.5,
+                disable_state_update=False, use_qk_l2norm=True)
+
+        # The profiled launch commits its state; the measured one starts again from initial.
+        pool.copy_(initial)
+        decode_tiles, row_major_tiles, chunk_tiles = _mtp_kernel_tiles(launch)
+        want = _MTP_CHUNK_DPAS_TILE if form == "dpas" else _expected_mtp_chunk_f32_tile(
+            B * HV, T, slot_pad=slot_pad)
+        assert not decode_tiles and not row_major_tiles and chunk_tiles == {want}, (
+            f"{form}: tiles {decode_tiles}, row-major {row_major_tiles}, chunk-form {chunk_tiles}")
+        pool.copy_(initial)
+        out, _ = launch()
+        torch.xpu.synchronize()
+        got = out.float().cpu().double()
+        out_err = (got - out_ref.reshape(got.shape).double()).abs().max().item()
+        state_err = (pool.cpu().double() - state_ref).abs().max().item()
+        errors[form] = (out_err, state_err)
+    return errors
+
+
+@pytest.mark.parametrize("state_scale", [0.5, 20.0])
+@pytest.mark.parametrize("num_tokens, batch_size", [(7, 1), (7, 4), (7, 5)])
+def test_mtp_chunk_f32_dpas_error_vs_fp64(num_tokens, batch_size, state_scale):
+    """What the DPAS chunk form's split bf16 operands (S0 in P ~15 bits, W ~24) cost against
+    the vector chunk form's fp32 ones (24): both forms in this build on the same launch and inputs
+    (only the slot alignment picks the form), the outputs and the committed state each against an
+    fp64 CPU reference. Which form takes each launch is asserted by
+    test_mtp_chunk_f32_dpas_matches_reference. A state 40 times larger makes the projections
+    cancel against v, where a state operand rounded too coarsely shows."""
+    _skip_unless_xe3p()
+    errors = _mtp_fp64_errors(batch_size, num_tokens, state_scale, torch.device("xpu"))
+    (dpas_out, dpas_state), (vec_out, vec_state) = errors["dpas"], errors["vector"]
+    assert dpas_out <= vec_out * _DPAS_F32_ERROR_MARGIN, (
+        f"the DPAS form's max abs output error {dpas_out:.3e} is over {_DPAS_F32_ERROR_MARGIN} x "
+        f"the vector form's {vec_out:.3e}")
+    margin = _DPAS_F32_STATE_MARGIN[state_scale]
+    assert dpas_state <= vec_state * margin, (
+        f"the DPAS form's max abs committed-state error {dpas_state:.3e} is over {margin} x "
+        f"the vector form's {vec_state:.3e}")
+
+
+@pytest.mark.parametrize("num_tokens", [7])
+@pytest.mark.parametrize("mode", ["commit", "inactive", "discard", "no_commit"])
+def test_mtp_chunk_f32_dpas_matches_vector_form(mode, num_tokens):
+    """The fp32 DPAS chunk form against the fp32 vector chunk form on the same launch, over the
+    commit boundaries: every sequence committed in place; a sequence with a negative read slot; a
+    commit to other slots with one of them negative (discarded); disable_state_update. Only the
+    slot alignment differs between the two runs -- the DPAS form needs 64 B aligned slots, the
+    vector form takes 32 B -- so the vector form is the reference on the same inputs. The two do
+    not agree bit for bit (bf16 hi + lo operands against fp32 FMAs), so the outputs and the pool
+    carry the MTP tolerances, while the slots a launch must not write are checked exactly. B 4
+    at Hv 24 is 96 heads, inside the DPAS form's limit."""
+    _skip_unless_xe3p()
+    torch.manual_seed(37)
+    device = torch.device("xpu")
+    H, HV, K, V, B, T = 8, 24, 128, 128, 4, num_tokens
+    q, k, v, a, b, A_log, dt_bias = _mtp_inputs(B, T, H, HV, K, V, device)
+    read = torch.arange(B, dtype=torch.int32, device=device)
+    extra = {"disable_state_update": mode == "no_commit", "use_qk_l2norm": True}
+    if mode == "inactive":
+        read[2] = -1
+    elif mode == "discard":
+        extra["output_state_indices"] = read + B
+        extra["output_state_indices"][1] = -1
+    initial = torch.randn(2 * B, HV, V, K, device=device) * 0.5
+
+    results = {}
+    for slot_pad in (0, _MTP_ROW_MAJOR_OFF_SLOT_PAD):
+        storage, pool = _nan_padded_pool(2 * B, HV, V, K, slot_pad, device)
+        pool.copy_(initial)
+
+        def launch():
+            return gated_delta_rule_mtp(q, k, v, pool, read, A_log, a, dt_bias, b,
+                                        scale=K ** -0.5, **extra)
+
+        decode_tiles, row_major_tiles, chunk_tiles = _mtp_kernel_tiles(launch)
+        want = _MTP_CHUNK_DPAS_TILE if slot_pad == 0 else _expected_mtp_chunk_f32_tile(
+            B * HV, T, extra["disable_state_update"], slot_pad)
+        assert not decode_tiles and not row_major_tiles and chunk_tiles == {want}, (
+            f"slot_pad {slot_pad}: tiles {decode_tiles}, row-major {row_major_tiles}, "
+            f"chunk-form {chunk_tiles}")
+        assert (slot_pad == 0) == _mtp_chunk_dpas_f32_takes(B * HV, T, slot_pad)
+        pool.copy_(initial)
+        out, _ = launch()
+        torch.xpu.synchronize()
+        results[slot_pad] = (out.clone(), pool.clone())
+        if slot_pad:
+            padding = storage.view(2 * B, -1)[:, HV * V * K:]
+            assert torch.isnan(padding).all(), "the slot padding was written"
+
+    (out, pool), (out_ref, pool_ref) = results[0], results[_MTP_ROW_MAJOR_OFF_SLOT_PAD]
+    if mode == "inactive":
+        assert not out[2].any(), "the inactive sequence's outputs are not zero"
+    _assert_mtp_output_matches(out, out_ref.float().cpu())
+    _assert_close_large_tensor(pool.cpu(), pool_ref.cpu(), atol=_FP32_STATE_TOL,
+                              rtol=_FP32_STATE_TOL,
+                              msg=f"{mode}: committed pool vs the vector form")
+    if mode == "no_commit":
+        assert torch.equal(pool, initial), "disable_state_update wrote the pool"
+    elif mode in ("commit", "inactive"):
+        # In place: only the active read slots are written; slots B .. 2B - 1 are no one's, and
+        # the inactive sequence (read slot -1) writes nothing.
+        untouched = torch.ones(2 * B, dtype=torch.bool, device=device)
+        untouched[read[read >= 0].long()] = False
+        assert torch.equal(pool[untouched], initial[untouched]), (
+            "a slot that is no commit destination changed")
+    elif mode == "discard":
+        # Only the non-negative output_state_indices are written: the read slots are not
+        # destinations, and the sequence whose destination is -1 is dropped.
+        dest = extra["output_state_indices"]
+        untouched = torch.ones(2 * B, dtype=torch.bool, device=device)
+        untouched[dest[dest >= 0].long()] = False
+        assert torch.equal(pool[untouched], initial[untouched]), (
+            "a slot that is no commit destination changed")
 
 
 @pytest.mark.parametrize("head_size", [32, 128])
@@ -2497,6 +2774,268 @@ def test_mtp_bf16_chunk_form_large_qk_against_large_state(num_v_heads, num_token
     assert row_rel_err(pool.float().cpu(), final_ref.transpose(-2, -1)) < _CHUNK_STATE_TOL
 
 
+@pytest.mark.parametrize("big_tokens", ["alternate", "last"])
+@pytest.mark.parametrize("num_tokens", [7])
+def test_mtp_chunk_f32_dpas_large_qk_against_large_state(num_tokens, big_tokens):
+    """The q / k rows and state column of test_mtp_bf16_chunk_form_large_qk_against_large_state on
+    an fp32 state, at the token counts the DPAS form takes: the raw products pass the float32
+    range, so the overflow redo runs with scaled q / k rows against the split fp32 state operands,
+    and outputs and committed state stay finite and match verify_delta_rule."""
+    _skip_unless_xe3p()
+    torch.manual_seed(47 + num_tokens)
+    device = torch.device("xpu")
+    B, T, H, HV, K = 2, num_tokens, 2, 4, 128
+    big_coord = 3
+    if big_tokens == "alternate":
+        big_qk, big_state, big = 2.0 ** 30, 2.0 ** 100, slice(None, None, 2)
+    else:
+        big_qk, big_state, big = 2.0 ** 62, 2.0 ** 80, slice(T - 1, T)
+    q, k, v, a, b, A_log, dt_bias = _mtp_chunk_inputs(B, T, H, HV, K, True, device)
+    for x in (q, k):
+        x[:, big] = 0
+        x[:, big, :, big_coord] = big_qk
+    _, pool = _nan_padded_pool(B, HV, K, K, 0, device)
+    pool[..., big_coord] = big_state
+    pool0 = pool.clone()
+    read = torch.arange(B, dtype=torch.int32, device=device)
+    scale = K ** -0.5
+    out, names = _gdn_mtp_kernel_names(lambda: gated_delta_rule_mtp(
+        q, k, v, pool, read, A_log, a, dt_bias, b, scale=scale,
+        disable_state_update=False, use_qk_l2norm=True)[0])
+    assert _ran_mtp_chunk(names), sorted(names)
+    out_ref, final_ref, _ = verify_delta_rule(
+        q=q.cpu(), k=k.cpu(), v=v.cpu(), state=pool0.transpose(-2, -1).cpu(),
+        A_log=A_log.cpu(), a=a.cpu(), dt_bias=dt_bias.cpu(), b=b.cpu(),
+        scale_factor=scale, use_l2_norm=True,
+    )
+    assert out_ref.isfinite().all() and final_ref.isfinite().all()
+    assert out.isfinite().all() and pool.isfinite().all(), "an output or the state overflowed"
+
+    # The values reach 2^100: errors are taken relative to each row's largest value.
+    def row_rel_err(got, want):
+        return ((got - want).abs() / want.abs().amax(dim=-1, keepdim=True)).max().item()
+
+    assert row_rel_err(out.float().cpu(), out_ref) < _CHUNK_STATE_TOL
+    assert row_rel_err(pool.cpu(), final_ref.transpose(-2, -1)) < _FP32_STATE_TOL
+
+
+def _dpas_and_vector_form_runs(q, k, v, a, b, A_log, dt_bias, initial, use_qk_l2norm):
+    """One fp32-state launch from ``initial`` on the DPAS form (slots 64 B aligned) and on the
+    vector chunk form (slots only 32 B aligned), each checked by the tile the profiler names:
+    {form: (outputs, committed state)}. Fused gates under use_qk_l2norm, else the caller's
+    precomputed float32 gates (as benchmark_op_gdn.py --gdn-core)."""
+    B, T, _, K = q.shape
+    HV, V = initial.shape[1], initial.shape[2]
+    device = q.device
+    read = torch.arange(B, dtype=torch.int32, device=device)
+    g = torch.exp(-torch.exp(A_log) * torch.nn.functional.softplus(a.float() + dt_bias))
+    beta = torch.sigmoid(b.float())
+    results = {}
+    for form, slot_pad in (("dpas", 0), ("vector", _MTP_ROW_MAJOR_OFF_SLOT_PAD)):
+        _, pool = _nan_padded_pool(B, HV, V, K, slot_pad, device)
+
+        def launch():
+            if use_qk_l2norm:
+                return gated_delta_rule_mtp(q, k, v, pool, read, A_log, a, dt_bias, b,
+                                            scale=K ** -0.5, disable_state_update=False,
+                                            use_qk_l2norm=True)
+            return gated_delta_rule_mtp(q, k, v, pool, read, None, g, None, beta,
+                                        use_fused_gdn_gating=False, scale=K ** -0.5,
+                                        disable_state_update=False, use_qk_l2norm=False)
+
+        pool.copy_(initial)
+        decode_tiles, row_major_tiles, chunk_tiles = _mtp_kernel_tiles(launch)
+        want = _MTP_CHUNK_DPAS_TILE if form == "dpas" else _expected_mtp_chunk_f32_tile(
+            B * HV, T, slot_pad=slot_pad)
+        assert not decode_tiles and not row_major_tiles and chunk_tiles == {want}, (
+            f"{form}: tiles {decode_tiles}, row-major {row_major_tiles}, chunk-form {chunk_tiles}")
+        pool.copy_(initial)
+        out, _ = launch()
+        torch.xpu.synchronize()
+        results[form] = (out.float().cpu(), pool.cpu().clone())
+    return results
+
+
+@pytest.mark.parametrize("k_at_big_coord", ["zero", "unit_row"])
+@pytest.mark.parametrize("num_tokens", [7])
+def test_mtp_chunk_f32_dpas_state_near_float_max(num_tokens, k_at_big_coord):
+    """A state column at the largest finite fp32 value: the DPAS form splits it into bf16
+    operands that stay finite and whose sum does too, so outputs and committed state stay finite
+    and match the vector form on the same launch. "zero": q / k rows zero in that coordinate,
+    fused gates (a hi rounded to nearest would be bf16 infinity, and its product with the zero
+    coordinate NaN). "unit_row": the first token's k row is the unit vector of that coordinate,
+    precomputed gates without use_qk_l2norm (no rescaled redo), so its raw product is the
+    largest float itself (a lo rounded to nearest would carry hi + lo to infinity)."""
+    _skip_unless_xe3p()
+    torch.manual_seed(41)
+    device = torch.device("xpu")
+    H, HV, K, V, B, T = 8, 24, 128, 128, 1, num_tokens
+    big_coord = 5
+    unit_row = k_at_big_coord == "unit_row"
+    q, k, v, a, b, A_log, dt_bias = _mtp_inputs(B, T, H, HV, K, V, device)
+    if unit_row:                            # the caller normalizes q/k
+        q = torch.nn.functional.normalize(q.float(), dim=-1).to(q.dtype)
+        k = torch.nn.functional.normalize(k.float(), dim=-1).to(k.dtype)
+    q[..., big_coord] = 0
+    k[..., big_coord] = 0
+    if unit_row:
+        k[:, 0] = 0
+        k[:, 0, :, big_coord] = 1
+    initial = torch.randn(B, HV, V, K, device=device) * 0.5
+    initial[..., big_coord] = torch.finfo(torch.float32).max
+
+    results = _dpas_and_vector_form_runs(q, k, v, a, b, A_log, dt_bias, initial,
+                                         use_qk_l2norm=not unit_row)
+    (out, pool), (out_ref, pool_ref) = results["dpas"], results["vector"]
+    assert out_ref.isfinite().all() and pool_ref.isfinite().all()
+    assert out.isfinite().all() and pool.isfinite().all(), "a NaN or infinity from the state split"
+    torch.testing.assert_close(out, out_ref, atol=_OUT_ATOL, rtol=_OUT_RTOL)
+    torch.testing.assert_close(pool, pool_ref, atol=_FP32_STATE_TOL, rtol=_FP32_STATE_TOL)
+
+
+@pytest.mark.parametrize("num_tokens", [7])
+def test_mtp_chunk_f32_dpas_q_products_past_float_max(num_tokens):
+    """Without use_qk_l2norm (precomputed gates, the caller's normalized q / k), q rows of 1 in
+    two coordinates against state columns of 2^127 there: the raw q products pass the float32
+    range while the scaled ones stay in it, so the DPAS form redoes them with scaled q rows, and
+    outputs and committed state stay finite and match the vector form, which scales q first."""
+    _skip_unless_xe3p()
+    torch.manual_seed(59)
+    device = torch.device("xpu")
+    H, HV, K, V, B, T = 8, 24, 128, 128, 1, num_tokens
+    big_coords = [3, 9]
+    q, k, v, a, b, A_log, dt_bias = _mtp_inputs(B, T, H, HV, K, V, device)
+    q = torch.nn.functional.normalize(q.float(), dim=-1).to(q.dtype)
+    k = torch.nn.functional.normalize(k.float(), dim=-1).to(k.dtype)
+    q[..., big_coords] = 1
+    k[..., big_coords] = 0
+    initial = torch.randn(B, HV, V, K, device=device) * 0.5
+    initial[..., big_coords] = 2.0 ** 127
+
+    results = _dpas_and_vector_form_runs(q, k, v, a, b, A_log, dt_bias, initial,
+                                         use_qk_l2norm=False)
+    (out, pool), (out_ref, pool_ref) = results["dpas"], results["vector"]
+    assert out_ref.isfinite().all() and pool_ref.isfinite().all()
+    assert out_ref.abs().max() > 2.0 ** 120, "the outputs do not reach the scaled q products"
+    assert out.isfinite().all() and pool.isfinite().all(), "an output or the state overflowed"
+    torch.testing.assert_close(out, out_ref, atol=_OUT_ATOL, rtol=_OUT_RTOL)
+    torch.testing.assert_close(pool, pool_ref, atol=_FP32_STATE_TOL, rtol=_FP32_STATE_TOL)
+
+
+@pytest.mark.parametrize("num_tokens", [7])
+def test_mtp_chunk_f32_dpas_q_rows_of_ones_past_float_max(num_tokens):
+    """Without use_qk_l2norm, q rows of 1 in every coordinate against a state of 2^125, decay
+    and beta 0.5, the default q scale: the q products scaled by q_scale's power of two alone
+    still reach 2^128, while the outputs (near 2^127.5) are finite. The DPAS form's redo scales
+    each q row by its largest value, so outputs and committed state stay finite and match an fp64
+    reference."""
+    _skip_unless_xe3p()
+    torch.manual_seed(61)
+    device = torch.device("xpu")
+    H, HV, K, V, B, T = 8, 24, 128, 128, 1, num_tokens
+    q, k, v, a, b, A_log, dt_bias = _mtp_inputs(B, T, H, HV, K, V, device)
+    q.fill_(1)
+    k.zero_()
+    a.zero_()
+    b.zero_()
+    A_log.zero_()
+    dt_bias.zero_()                         # decay exp(-softplus(0)) = 0.5, beta sigmoid(0)
+    initial = torch.full((B, HV, V, K), 2.0 ** 125, device=device)
+
+    out, pool = _dpas_and_vector_form_runs(q, k, v, a, b, A_log, dt_bias, initial,
+                                           use_qk_l2norm=False)["dpas"]
+    out_ref, final_ref, _ = verify_delta_rule(
+        q=q.cpu().double(), k=k.cpu().double(), v=v.cpu().double(),
+        state=initial.transpose(-2, -1).cpu().double(),
+        A_log=A_log.cpu().double(), a=a.cpu().double(),
+        dt_bias=dt_bias.cpu().double(), b=b.cpu().double(),
+        scale_factor=K ** -0.5, use_l2_norm=False,
+        state_dtype=torch.float64, compute_dtype=torch.float64,
+    )
+    assert out_ref.abs().max() > 2.0 ** 126, "the outputs do not reach the float32 range"
+    assert out.isfinite().all() and pool.isfinite().all(), "an output or the state overflowed"
+    torch.testing.assert_close(out.double(), out_ref, atol=0, rtol=_OUT_RTOL)
+    torch.testing.assert_close(pool.double(), final_ref.transpose(-2, -1), atol=0,
+                               rtol=_FP32_STATE_TOL)
+
+
+def test_mtp_chunk_f32_dpas_padded_token_prediction_past_float_max():
+    """7 tokens on the 8-token DPAS form: the padded eighth token's prediction meets the
+    chunk's last k row against the state change, here 2^128, which overflows although all 7
+    real updates stay finite (k = e0, decay and beta 1, state column 0 at -2^127, v 0, 2^126,
+    then 2^127). Its w must be 0, not 0 times infinity, so the committed state stays finite and
+    matches the vector form."""
+    _skip_unless_xe3p()
+    torch.manual_seed(67)
+    device = torch.device("xpu")
+    H, HV, K, V, B, T = 8, 24, 128, 128, 1, 7
+    big = 2.0 ** 127
+    q, k, v, a, b, A_log, dt_bias = _mtp_inputs(B, T, H, HV, K, V, device)
+    q.zero_()
+    k.zero_()
+    k[..., 0] = 1
+    v[:, 0] = 0
+    v[:, 1] = big / 2
+    v[:, 2:] = big
+    a.zero_()
+    dt_bias.zero_()
+    A_log.fill_(-200.0)                     # decay exp(-0 * softplus(0)) = 1
+    b.fill_(100.0)                          # beta sigmoid(100) = 1
+    initial = torch.zeros(B, HV, V, K, device=device)
+    initial[..., 0] = -big
+
+    results = _dpas_and_vector_form_runs(q, k, v, a, b, A_log, dt_bias, initial,
+                                         use_qk_l2norm=False)
+    (out, pool), (out_ref, pool_ref) = results["dpas"], results["vector"]
+    assert out_ref.isfinite().all() and pool_ref.isfinite().all()
+    assert (pool_ref[..., 0] == big).all(), "the state does not end at 2^127"
+    assert out.isfinite().all() and pool.isfinite().all(), "an output or the state overflowed"
+    torch.testing.assert_close(out, out_ref, atol=_OUT_ATOL, rtol=_OUT_RTOL)
+    torch.testing.assert_close(pool, pool_ref, atol=_FP32_STATE_TOL, rtol=_FP32_STATE_TOL)
+
+
+@pytest.mark.parametrize("operand", ["q", "k"])
+def test_mtp_chunk_f32_dpas_needs_64_byte_qk_bases(operand):
+    """An fp32-state launch the DPAS form would take, with q or k 32 B past a 64 B boundary:
+    the vector chunk form runs it instead, and both match verify_delta_rule."""
+    _skip_unless_xe3p()
+    torch.manual_seed(43)
+    device = torch.device("xpu")
+    H, HV, K, V, B, T = 8, 24, 128, 128, 1, 7
+    q, k, v, a, b, A_log, dt_bias = _mtp_inputs(B, T, H, HV, K, V, device)
+    _, pool = _nan_padded_pool(B, HV, V, K, 0, device)
+    initial = pool.clone()
+    read = torch.arange(B, dtype=torch.int32, device=device)
+    pad = 32 // torch.bfloat16.itemsize
+    qk = {"q": q, "k": k}
+    storage = torch.full((pad + qk[operand].numel(),), float("nan"), dtype=torch.bfloat16,
+                         device=device)
+    shifted = storage[pad:].view(qk[operand].shape)
+    shifted.copy_(qk[operand])
+    qk[operand] = shifted
+
+    def launch():
+        return gated_delta_rule_mtp(qk["q"], qk["k"], v, pool, read, A_log, a, dt_bias, b,
+                                    scale=K ** -0.5, disable_state_update=False,
+                                    use_qk_l2norm=True)
+
+    decode_tiles, row_major_tiles, chunk_tiles = _mtp_kernel_tiles(launch)
+    assert not decode_tiles and not row_major_tiles and chunk_tiles == {
+        _expected_mtp_chunk_f32_tile(B * HV, T)}, (
+        f"tiles {decode_tiles}, row-major {row_major_tiles}, chunk-form {chunk_tiles}")
+    pool.copy_(initial)
+    out, _ = launch()
+    torch.xpu.synchronize()
+    out_ref, final_ref, _ = verify_delta_rule(
+        q=q.cpu(), k=k.cpu(), v=v.cpu(), state=initial.transpose(-2, -1).cpu(),
+        A_log=A_log.cpu(), a=a.cpu(), dt_bias=dt_bias.cpu(), b=b.cpu(),
+        scale_factor=K ** -0.5, use_l2_norm=True,
+    )
+    _assert_mtp_output_matches(out, out_ref)
+    _assert_close_large_tensor(pool.float().cpu(), final_ref.transpose(-2, -1),
+                              atol=_FP32_STATE_TOL, rtol=_FP32_STATE_TOL, msg="final state")
+
+
 def test_mtp_bf16_chunk_form_needs_a_block_2d_qk_pitch():
     """65537 k heads put a token's q / k rows 16 MiB + 256 B apart, past the
     block-2D pitch field: another kernel runs, and the first and last heads
@@ -2540,7 +3079,6 @@ if get_test_scope() == "ci":
     del test_mtp_bf16_capture_vectorized_tile_matches_reference
     del test_mtp_large_state_multi_token_matches_reference
     del test_mtp_vectorized_wave_launches_match_reference
-    del test_mtp_row_major_launches_match_reference
     del test_mtp_row_major_matches_token_major
     del test_mtp_chunk_f32_graph_replay
     del test_mtp_single_token_matches_decode
@@ -2555,3 +3093,11 @@ if get_test_scope() == "ci":
     del test_mtp_bf16_chunk_form_large_qk_against_large_state
     del test_mtp_bf16_chunk_form_needs_a_block_2d_qk_pitch
     del test_mtp_chunk_f32_matches_reference
+    del test_mtp_chunk_f32_dpas_error_vs_fp64
+    del test_mtp_chunk_f32_dpas_matches_vector_form
+    del test_mtp_chunk_f32_dpas_large_qk_against_large_state
+    del test_mtp_chunk_f32_dpas_state_near_float_max
+    del test_mtp_chunk_f32_dpas_q_products_past_float_max
+    del test_mtp_chunk_f32_dpas_q_rows_of_ones_past_float_max
+    del test_mtp_chunk_f32_dpas_padded_token_prediction_past_float_max
+    del test_mtp_chunk_f32_dpas_needs_64_byte_qk_bases

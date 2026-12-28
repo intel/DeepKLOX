@@ -37,7 +37,6 @@ from typing import List, Optional, Sequence, Union
 
 import torch
 
-from . import _C
 
 __all__ = [
     "causal_conv1d_prepare_weight",
@@ -52,7 +51,7 @@ TensorOrSegments = Union[torch.Tensor, Sequence[torch.Tensor]]
 
 
 def _require_built(op: str) -> None:
-    if not hasattr(_C, op):
+    if not hasattr(torch.ops.deepklox, op):
         raise RuntimeError(
             f"deepklox was built without {op}: the causal_conv1d kernel group "
             "needs DEEPKLOX_ENABLED_KERNELS to include causal_conv1d "
@@ -112,7 +111,7 @@ def causal_conv1d_prepare_weight(
     weight = weight.contiguous()
     dim, width = weight.shape
     out = torch.empty(width, dim, dtype=torch.bfloat16, device=weight.device)
-    _C.causal_conv1d_prepare_weight(weight, out)
+    torch.ops.deepklox.causal_conv1d_prepare_weight(weight, out)
     return out
 
 
@@ -186,7 +185,7 @@ def causal_conv1d_varlen(
     ys = _alloc_like(xs, rows) if out is None else _as_segments(out, "out")
     _check_out(ys, xs, "causal_conv1d_varlen")
     if rows > 0:
-        _C.causal_conv1d_varlen_fwd(
+        torch.ops.deepklox.causal_conv1d_varlen_fwd(
             xs,
             ys,
             weight_tap_major,
@@ -236,7 +235,7 @@ def causal_conv1d_varlen_update(
     xs = _as_segments(x, "x")
     ys = _alloc_like(xs, xs[0].size(0)) if out is None else _as_segments(out, "out")
     _check_out(ys, xs, "causal_conv1d_varlen_update")
-    _C.causal_conv1d_varlen_update(
+    torch.ops.deepklox.causal_conv1d_varlen_update(
         xs,
         ys,
         weight_tap_major,
@@ -292,6 +291,10 @@ def kda_causal_conv1d(
     Not supported (raises ``NotImplementedError``): speculative decodes and a
     ``non_spec_token_indx`` gather.
 
+    Raises ``ValueError`` on negative counts, on ``num_actual_tokens > 0``
+    without a non-spec sequence, and on a ``non_spec_query_start_loc`` with
+    fewer than ``num_prefills + num_decodes + 1`` entries.
+
     Returns:
         ``[q, k, v]``, each ``[num_actual_tokens, hidden]`` contiguous.
     """
@@ -299,23 +302,40 @@ def kda_causal_conv1d(
         raise NotImplementedError("kda_causal_conv1d: speculative decodes are not supported")
     if non_spec_token_indx is not None:
         raise NotImplementedError("kda_causal_conv1d: non_spec_token_indx is not supported")
+    if num_prefills < 0 or num_decodes < 0 or num_spec_decodes < 0 or num_actual_tokens < 0:
+        raise ValueError(
+            "kda_causal_conv1d: num_prefills, num_decodes, num_spec_decodes and "
+            "num_actual_tokens must be >= 0, got "
+            f"{num_prefills}, {num_decodes}, {num_spec_decodes}, {num_actual_tokens}"
+        )
+    batch = num_prefills + num_decodes
+    if num_actual_tokens > 0 and batch == 0:
+        # The outputs would be returned without ever being written.
+        raise ValueError(
+            f"kda_causal_conv1d: num_actual_tokens = {num_actual_tokens} but "
+            "num_prefills + num_decodes = 0"
+        )
     hidden = q_proj.size(1)
     outs = [
         torch.empty(num_actual_tokens, hidden, dtype=q_proj.dtype, device=q_proj.device)
         for _ in range(3)
     ]
-    if num_actual_tokens == 0 or num_prefills + num_decodes == 0:
+    if num_actual_tokens == 0:
         return outs
     if non_spec_query_start_loc is None or non_spec_state_indices is None:
         raise ValueError(
             "kda_causal_conv1d: non-spec batches need non_spec_query_start_loc "
             "and non_spec_state_indices"
         )
+    if non_spec_query_start_loc.numel() < batch + 1:
+        raise ValueError(
+            f"kda_causal_conv1d: non_spec_query_start_loc needs at least {batch + 1} "
+            f"entries (num_prefills + num_decodes + 1), got {non_spec_query_start_loc.numel()}"
+        )
     if conv_weight_tap_major is None:
         conv_weight_tap_major = causal_conv1d_prepare_weight(
             (q_conv_weight, k_conv_weight, v_conv_weight)
         )
-    batch = num_prefills + num_decodes
     causal_conv1d_varlen(
         [q_proj, k_proj, v_proj],
         conv_weight_tap_major,

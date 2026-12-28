@@ -386,7 +386,28 @@ have identical shapes. BF16 fallback supports rectangular `Sq != Skv`;
 MXFP8 fallback requires self-attention (`Sq == Skv`). Phhybrid does **not**
 inherit standalone V3's sliced-view support.
 All Q/K shards in a prequantized ring must use the same HMT setting.
-The hybrid benchmark exposes the same opt-in through `--hmt`:
+Sage builds with D128 support default to GEMM for eligible HMT calls. To use the
+[Fast Walsh-Hadamard Transform](https://en.wikipedia.org/wiki/Fast_Walsh%E2%80%93Hadamard_transform)
+(FWHT) instead, start the process with `DEEPKLOX_HMT_BACKEND=fwht`. This selects
+**how** to rotate, not **whether** to rotate: use `hmt=True` on standalone
+V3, `qk_rotation="rh128"` on V2 MXFP8, and the independent `hmt` (main heads)
+and `fallback_qk_rotation` (MXFP8 fallback heads) controls on PhHybrid.
+
+V2 MXFP8 with more than one batch keeps the single FWHT quantization launch,
+even when GEMM is requested. For eligible single-batch, multi-head V2 MXFP8
+NHD Q/K pairs,
+the GEMM epilogue exchanges rotated values within each subgroup before
+quantization. The scale format, rounding and output layout do not change.
+
+For V3 MXFP4 unmapped Q/K pairs with more than one head each, the GEMM
+epilogue rounds to BF16 and encodes MXFP4 in pairs when either padded
+token length is at least 65536. For these pairs, dense NHD inputs use
+token-major traversal; other input pitches use head-major traversal with
+subgroup exchange before quantization. Pairs below the cutoff and mapped
+heads keep the threshold encoder. This does not enable rotation when
+`hmt=False`.
+
+For example, to benchmark GEMM with rotation enabled:
 
 ```shell
 python benchmarks/bench_sageattn_v3_hybrid_tops.py \
@@ -396,7 +417,7 @@ python benchmarks/bench_sageattn_v3_hybrid_tops.py \
 - `False` (default): the upstream fused Q/K launch using the unrotated MXFP4 quantizer.
   Q and K share a launch but retain separate source lengths and outputs.
 - `True`: rotate each full D=128 row of both Q and K by a normalized Sylvester
-  Hadamard matrix, fused into their MXFP4 quantizers. Four work-items own the
+  Hadamard matrix, fused into their MXFP4 quantizers. In the FWHT implementation, four work-items own the
   four 32-element groups; five butterfly stages stay in registers and two
   exchange values across sub-group lanes. Normalization uses the exact FP32
   `1/sqrt(128)` literal `0x1.6a09e6p-4f`. Rotating both operands preserves

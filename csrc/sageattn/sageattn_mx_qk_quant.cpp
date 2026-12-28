@@ -33,7 +33,7 @@
 // engine uses here, and both take the cooperative rotated pair path.
 // ===========================================================================
 
-#include <torch/extension.h>
+#include <torch/torch.h>
 
 #include <ATen/xpu/XPUContext.h>
 #include <c10/core/DeviceGuard.h>
@@ -50,6 +50,7 @@
 
 #include "../../namespace_config.h"
 #include "../../utils.h"
+#include "hmt/sageattn_hmt_launch.hpp"
 #include "sageattn_mx_qk_quant.hpp"
 #include "sageattn_mx_quant.hpp"
 
@@ -308,7 +309,16 @@ std::vector<at::Tensor> sageattn_mx_qk_quantize(
   // means every Skv row is valid, which is what the pure engine passes.
   int const k_src_len = kv_src_seq_len < 0 ? int(seq_kv) : int(kv_src_seq_len);
 
-  if (rotated) {
+  if (rotated && deepklox::sageattn::hmt::gemm_enabled()) {
+    namespace common_hmt = deepklox::sageattn::hmt;
+    auto matrix = common_hmt::make_matrix<bfloat16_t>(q, queue);
+    common_hmt::launch_pair<common_hmt::PackedMxEpilogue<mxquant::HmtMxFp4Codec>>(
+        queue, q_src, k_src, matrix, q_payload.data_ptr<uint8_t>(),
+        q_scale.data_ptr<uint8_t>(), k_payload.data_ptr<uint8_t>(),
+        k_scale.data_ptr<uint8_t>(), seq_q, k_src_len, padded_q, padded_kv,
+        heads, heads, q_read.s0, q_read.s2, k_read.s0, k_read.s2, head_map,
+        q_heads, k_heads);
+  } else if (rotated) {
     // The cooperative pair entry walks ONE flat group count from a single
     // layout, so it needs equal padded extents; otherwise two launches.
     if (padded_q == padded_kv) {

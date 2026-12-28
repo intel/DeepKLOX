@@ -29,8 +29,8 @@
  *
  **************************************************************************************************/
 
-// Local compatibility wrappers for Xe block-2D height clamping, sliced/wide-vector FP8->FP16
-// reorder, and SLM subgroup block copies until third-party/sycl-tla exposes them.
+// Local compatibility wrappers for Xe block-2D payloads and height clamping, sliced/wide-vector
+// FP8->FP16 reorder, and SLM subgroup block copies until third-party/sycl-tla exposes them.
 #pragma once
 
 #include <type_traits>
@@ -120,6 +120,35 @@ fmha_set_block2d_payload_field(int* payload, int32_t value) {
   CUTE_INVALID_CONTROL_PATH("Xe 2D payload updates are only available on SYCL device.");
 #endif
 }
+
+// Subset (init / set_xy) of cute::intel::Block2D from cute/util/xe_2d_payload.hpp.
+// Width, height and pitch are real values in bytes / rows; the base must be 64-byte aligned.
+// TODO: remove once the sycl-tla pin has cute/util/xe_2d_payload.hpp; use cute::intel::Block2D.
+struct Block2D {
+  int* payload = nullptr;
+
+  CUTE_DEVICE void init(void const* base, uint32_t width_bytes, uint32_t height,
+                        uint32_t pitch_bytes, int block_w, int block_h, int blocks) {
+#ifdef __SYCL_DEVICE_ONLY__
+    payload = __builtin_IB_subgroup_createBlock2DAddressPayload(
+        reinterpret_cast<long>(base), static_cast<int>(width_bytes) - 1,
+        static_cast<int>(height) - 1, static_cast<int>(pitch_bytes) - 1, 0, 0,
+        block_w, block_h, blocks);
+#else
+    (void) base; (void) width_bytes; (void) height; (void) pitch_bytes;
+    (void) block_w; (void) block_h; (void) blocks;
+#endif
+  }
+
+  CUTE_DEVICE void set_xy(int x, int y) const {
+#ifdef __SYCL_DEVICE_ONLY__
+    __builtin_IB_subgroup_setBlock2DAddressPayloadBlockX(payload, x);
+    __builtin_IB_subgroup_setBlock2DAddressPayloadBlockY(payload, y);
+#else
+    (void) x; (void) y;
+#endif
+  }
+};
 
 template <class Prepared, int SeqMode, class = void>
 struct HasSetSeqHeightMinusOne : std::false_type {};

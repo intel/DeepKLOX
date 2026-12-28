@@ -713,15 +713,40 @@ except ImportError:
 
 @pytest.mark.skipif(triton is None, reason="Triton is not installed")
 def test_rounded_gate_sigmoid_matches_triton(device, monkeypatch):
-    """The sigmoid is the one Triton emits, for every bf16 input."""
+    """Bit-identical to Triton's fp32 exp2/fdiv sigmoid; on older toolchains
+    where Triton lowers 1 / (1 + exp(-g)) to SPV_INTEL_sigmoid (hardware
+    math.sigm), verify the kernel still matches torch.sigmoid bit-for-bit on
+    finite inputs and stays within the math.sigm tolerance against Triton."""
     gate = every_bf16_gate()
     sig = kernel_sigmoid(device, gate, "1x8", monkeypatch)
     flat = gate.to(device).flatten()
     expected = torch.empty_like(flat)
-    _triton_sigmoid_kernel[(triton.cdiv(flat.numel(), 1024),)](
+    compiled = _triton_sigmoid_kernel[(triton.cdiv(flat.numel(), 1024),)](
         flat, expected, flat.numel(), BLOCK=1024
     )
-    assert torch.equal(sig.flatten().view(torch.int16), expected.view(torch.int16))
+    spv = compiled.asm.get("spv", b"")
+    llir = compiled.asm.get("llir", "")
+    triton_uses_hw_sigmoid = (
+        b"SPV_INTEL_sigmoid" in spv
+        or b"FSigmoidINTEL" in spv
+        or "FSigmoidINTEL" in llir
+    )
+    sig_flat = sig.flatten()
+    if not triton_uses_hw_sigmoid:
+        assert torch.equal(sig_flat.view(torch.int16), expected.view(torch.int16))
+    else:
+        finite = torch.isfinite(flat)
+        torch_ref = torch.sigmoid(flat.float()).to(DTYPE)
+        ulps = (
+            sig_flat.view(torch.int16).int() - expected.view(torch.int16).int()
+        ).abs()
+        close = (ulps <= 1) | ((sig_flat.float() - expected.float()).abs() <= 1e-6)
+        assert close[finite].all()
+        assert (ulps[finite & (flat > -14)] <= 1).all()
+        assert torch.equal(sig_flat[~finite].isnan(), expected[~finite].isnan())
+        assert torch.equal(
+            sig_flat[finite].view(torch.int16), torch_ref[finite].view(torch.int16)
+        )
 
 
 @pytest.mark.parametrize("kv", ["bf16", "fp8"])

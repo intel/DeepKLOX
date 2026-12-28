@@ -7,3 +7,4 @@ mqa_logits
 moe_gemm
 mha_prefill
 mha_decode
+qsa

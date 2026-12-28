@@ -50,15 +50,29 @@ void launch_flash_mla_bf16_hsplit_v32(const FlashMlaPersistentParams &p) {
     common::PersistentArgs args{};
     common::detail::populate_persistent_args(args, p, total_blocks, num_wgs,
                                              cores);
+    const size_t local = (intracore32 ? 2u : 1u) * bf16_hsplit::kWgSize;
+    const sycl::nd_range<1> range(sycl::range<1>(size_t(num_wgs) * local),
+                                  sycl::range<1>(local));
+    // Prefetch only for sustained work on a single cache. Small pools already
+    // hit L2; very large pools cannot amortize the extra memory requests.
+    if (!intracore32 && !flags.wide_kv && p.extra_topk == 0 &&
+        total_units >= 4u * num_wgs && tiles >= 32u) {
+      const auto l2 =
+          p.queue.get_device()
+              .get_info<sycl::info::device::global_mem_cache_size>();
+      const uint64_t bytes = uint64_t(p.s_kv) * common::kFp8V32RowBytes;
+      if (l2 && bytes >= 2 * l2 && bytes <= 4 * l2) {
+        using Kernel = bf16_hsplit::FlashMlaBf16HSplitKernel<
+            false, false, common::KvKind::kFp8V32_576, true>;
+        deepklox::nd_launch<Kernel>(p.queue, range, Kernel{args});
+        return;
+      }
+    }
     DISPATCH_BOOLEAN_FLAG(flags.wide_kv, WIDE_KV, [&] {
       DISPATCH_BOOLEAN_FLAG(intracore32, INTRACORE32, [&] {
         using Kernel =
             bf16_hsplit::FlashMlaBf16HSplitKernel<WIDE_KV, INTRACORE32,
                                                   common::KvKind::kFp8V32_576>;
-        const size_t local =
-            INTRACORE32 ? (2u * bf16_hsplit::kWgSize) : bf16_hsplit::kWgSize;
-        const sycl::nd_range<1> range(sycl::range<1>(size_t(num_wgs) * local),
-                                      sycl::range<1>(local));
         deepklox::nd_launch<Kernel>(p.queue, range, Kernel{args});
       });
     });

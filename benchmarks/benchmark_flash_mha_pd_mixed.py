@@ -85,6 +85,7 @@ def pd_mixed_case(args, dtype, batch, kv_len, hq, hkv):
             return flash_attn_varlen_func(
                 q, kc, vc, cu_q, max_seqlen_q=max(q_lens), max_seqlen_k=max_kv_len,
                 block_table=table, softmax_scale=d**-0.5, causal=True, out=out,
+                fast_exp=bool(args.fast_exp and dtype == "fp8"),
                 **kv_lens, **kw)
 
         def check():
@@ -137,6 +138,7 @@ def main():
     p.add_argument("--page-size", type=int, default=64)
     p.add_argument("--max-tokens", type=int, default=1 << 20,
                    help="skip cases whose KV lengths sum above this (KV cache size)")
+    p.add_argument("--fast-exp", action="store_true", help="fp8: Schraudolph 2^x softmax")
     p.add_argument("--check-seqs", type=int, default=4, help="decode requests checked per case")
     add_args(p, warmup=5, iters=20)
     args = p.parse_args()

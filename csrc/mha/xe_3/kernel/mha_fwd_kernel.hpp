@@ -181,8 +181,8 @@ float fmha_load_descale(float const* descale) {
 struct FmhaBlhdGqaRows {
   int run;      // Logical rows per run; the rows of one run are evenly spaced in memory.
   int outer;    // Number of runs (run * outer == group * q_len).
-  int s_in;     // Memory stride between two consecutive rows of a run.
-  int s_out;    // Memory stride between two consecutive runs.
+  int64_t s_in;     // Memory stride between two consecutive rows of a run.
+  int64_t s_out;    // Memory stride between two consecutive runs.
   int pos_div;  // Sequence position of row m is (m / pos_div) % pos_mod:
   int pos_mod;  // pos_div is 1 or group, pos_mod is q_len.
 };
@@ -200,7 +200,7 @@ bool fmha_blhd_gqa_packable(int group, int q_len) {
 }
 
 CUTLASS_HOST_DEVICE
-FmhaBlhdGqaRows fmha_blhd_gqa_rows(int group, int q_len, int pos_stride, int head_stride) {
+FmhaBlhdGqaRows fmha_blhd_gqa_rows(int group, int q_len, int64_t pos_stride, int64_t head_stride) {
   if (fmha_blhd_gqa_heads_first(group, q_len)) {
     return {group, q_len, head_stride, pos_stride, group, q_len};
   }
@@ -215,6 +215,22 @@ auto fmha_blhd_gqa_view(Pointer data, FmhaBlhdGqaRows const& rows, int head_size
       data,
       make_layout(make_shape(make_shape(rows.run, rows.outer), head_size),
                   make_stride(make_stride(rows.s_in, rows.s_out), d_stride)));
+}
+
+template <class StrideType, class ShapeType>
+CUTLASS_HOST_DEVICE
+StrideType fmha_packed_stride(StrideType result, ShapeType const& shape, bool broadcast_singletons = true) {
+  int64_t const rows = get<0>(shape);
+  int64_t const cols = get<1>(shape);
+  int64_t const heads = get<2>(shape);
+  if constexpr (is_constant<1, decltype(get<0>(result))>::value) {
+    get<1>(result) = rows;
+  } else {
+    get<0>(result) = cols;
+  }
+  get<2>(result) = broadcast_singletons && heads == 1 ? 0 : rows * cols;
+  get<3>(result) = broadcast_singletons && heads == 1 && get<3>(shape) == 1 ? 0 : rows * cols * heads;
+  return result;
 }
 
 template <class TensorScaleQ, class TensorScaleK, class TensorScaleV>
@@ -256,9 +272,9 @@ make_blockscale_tensors(KernelParams const& p, int rows_q, int heads_q,
   StrideScaleK stride_K = p.dScaleK;
   StrideScaleV stride_V = p.dScaleV;
   if constexpr (PackedStrides) {
-    stride_Q = cutlass::make_cute_packed_stride(StrideScaleQ{}, shape_Q);
-    stride_K = cutlass::make_cute_packed_stride(StrideScaleK{}, shape_K);
-    stride_V = cutlass::make_cute_packed_stride(StrideScaleV{}, shape_V);
+    stride_Q = fmha_packed_stride(StrideScaleQ{}, shape_Q);
+    stride_K = fmha_packed_stride(StrideScaleK{}, shape_K);
+    stride_V = fmha_packed_stride(StrideScaleV{}, shape_V);
   }
 
   Tensor ScaleQ = make_tensor(make_gmem_ptr(const_cast<ElementScale*>(p.scaleQ + offset_q)),
@@ -326,8 +342,7 @@ int blockscale_kv_rows(KernelParams const& p, MainloopParams const& mainloop, in
   return fmha_scale_kv_rows(pooled ? mainloop.page_pool_rows : kv_rows);
 }
 
-// Same result as T(_,_,i2,i3), but the head/batch offset is accumulated in 64 bits. The packed
-// strides are 32-bit, so i3 * stride<3> wraps once a K/V/O tensor exceeds 2^31 elements.
+// Same result as T(_,_,i2,i3), but the head/batch offset is accumulated in 64 bits.
 template <class Tensor>
 CUTLASS_HOST_DEVICE
 auto slice_2d_wide(Tensor const &T, int i2, int i3) {
@@ -987,15 +1002,13 @@ public:
       StrideO stride_o = p.dO;
       if constexpr (is_var_len) {
         if (!s.qo_nhd) {
-          stride_q = stride(make_ordered_layout(shape_Q, Step<_1, _0, _2, _3>{}));
-          stride_o = stride(make_ordered_layout(shape_O, Step<_1, _0, _2, _3>{}));
+          stride_q = fmha_packed_stride(StrideQ{}, shape_Q, false);
+          stride_o = fmha_packed_stride(StrideO{}, shape_O, false);
         }
         // deepklox: dense prefill HND K/V keep the caller's head stride (unpadded rows).
         if (!s.kv_nhd && CollectiveMainloop::PagedKV) {
-          stride_k = stride(make_ordered_layout(
-              make_shape(kv_surface_rows, s.head_size_qk, s.num_heads_kv, batch_dim), Step<_1, _0, _2, _3>{}));
-          stride_v = stride(make_ordered_layout(
-              make_shape(s.head_size_vo, kv_surface_rows, s.num_heads_kv, batch_dim), Step<_0, _1, _2, _3>{}));
+            stride_k = fmha_packed_stride(StrideK{}, shape_K, false);
+            stride_v = fmha_packed_stride(StrideV{}, shape_V, false);
         }
       }
 
@@ -1241,8 +1254,8 @@ public:
       if constexpr (is_var_len) {
         // NHD tensors keep their runtime strides; HND ones are packed per sequence.
         if (!s.qo_nhd) {
-          stride_q = stride(make_ordered_layout(shape_Q, Step<_1, _0, _2, _3>{}));
-          stride_o = stride(make_ordered_layout(shape_O, Step<_1, _0, _2, _3>{}));
+          stride_q = fmha_packed_stride(StrideQ{}, shape_Q, false);
+          stride_o = fmha_packed_stride(StrideO{}, shape_O, false);
         }
         // deepklox: dense prefill HND K/V keep the caller's head stride (unpadded rows).
         if (!s.kv_nhd && (DecodeVarLen || CollectiveMainloop::PagedKV)
@@ -1251,10 +1264,10 @@ public:
                  && params.mainloop.page_pool_rows > 0)) {
           int const kv_stride_rows = (DecodeVarLen && !CollectiveMainloop::PagedKV)
                                    ? kv_rows : kv_surface_rows;
-          stride_k = stride(make_ordered_layout(
-              make_shape(kv_stride_rows, s.head_size_qk, s.num_heads_kv, batch_dim), Step<_1, _0, _2, _3>{}));
-          stride_v = stride(make_ordered_layout(
-              make_shape(s.head_size_vo, kv_stride_rows, s.num_heads_kv, batch_dim), Step<_0, _1, _2, _3>{}));
+            stride_k = fmha_packed_stride(StrideK{},
+              make_shape(kv_stride_rows, s.head_size_qk, s.num_heads_kv, batch_dim), false);
+            stride_v = fmha_packed_stride(StrideV{},
+              make_shape(s.head_size_vo, kv_stride_rows, s.num_heads_kv, batch_dim), false);
         }
       }
 
@@ -1316,7 +1329,7 @@ public:
         int gqa_row_pos_div         = 1;
         int gqa_row_pos_mod         = 0;
         [[maybe_unused]] const FmhaBlhdGqaRows q_rows = fmha_blhd_gqa_rows(
-            g, q_len, int(stride<0>(Q.layout())), int(stride<2>(Q.layout())));
+            g, q_len, stride<0>(Q.layout()), stride<2>(Q.layout()));
         if constexpr (CollectiveMainloop::BlhdGqa && BlockScale && !CollectiveMainloop::F8kvF16mma) {
           gqa_row_pos_div = q_rows.pos_div;
           gqa_row_pos_mod = q_rows.pos_mod;
@@ -1348,7 +1361,7 @@ public:
             auto view = make_tensor(
                 Q.data() + q_offset,
                 make_layout(make_shape(total_rows, int(s.head_size_qk)),
-                            make_stride(int(stride<0>(Q.layout())), stride<1>(Q.layout()))));
+                            make_stride(stride<0>(Q.layout()), stride<1>(Q.layout()))));
             // Block 2D needs a 64 B base (e.g. FP8 head size 96 puts odd heads at 32 B).
             return fmha_align_head_base<1>(view, int(s.head_size_qk), q_window.q_row_offset,
                                            q_window.q_head_offset);
@@ -1359,13 +1372,13 @@ public:
           if constexpr (CollectiveMainloop::BlhdGqa) {
             return fmha_blhd_gqa_view(
                 O.data() + o_offset,
-                fmha_blhd_gqa_rows(g, q_len, int(stride<0>(O.layout())), int(stride<2>(O.layout()))),
+                fmha_blhd_gqa_rows(g, q_len, stride<0>(O.layout()), stride<2>(O.layout())),
                 int(s.head_size_vo), stride<1>(O.layout()));
           } else {
             return make_tensor(
                 O.data() + o_offset,
                 make_layout(make_shape(total_rows, int(s.head_size_vo)),
-                            make_stride(int(stride<0>(O.layout())), stride<1>(O.layout()))));
+                            make_stride(stride<0>(O.layout()), stride<1>(O.layout()))));
           }
         }();
 
@@ -1774,7 +1787,7 @@ public:
     Tensor O = make_tensor(make_gmem_ptr(p.O), make_layout(shape_O, p.dO));    // (q,v,h,b)
     if constexpr (is_var_len) {
       O = make_tensor(make_gmem_ptr(p.O),
-          make_layout(shape_O, cutlass::make_cute_packed_stride(StrideO{}, shape_O)));
+          make_layout(shape_O, fmha_packed_stride(StrideO{}, shape_O)));
     }
     const int total_rows_o = head_group_q * seq_len_qo;
 
@@ -1795,14 +1808,13 @@ public:
         if constexpr (CollectiveMainloop::BlhdGqa) {
           return fmha_blhd_gqa_view(
               o_data,
-              fmha_blhd_gqa_rows(head_group_q, seq_len_qo, int(stride<0>(O.layout())),
-                                 int(stride<2>(O.layout()))),
+              fmha_blhd_gqa_rows(head_group_q, seq_len_qo, stride<0>(O.layout()), stride<2>(O.layout())),
               int(s.head_size_vo), stride<1>(O.layout()));
         } else {
           return make_tensor(
               o_data,
               make_layout(make_shape(total_rows_o, int(s.head_size_vo)),
-                          make_stride(int(stride<0>(O.layout())), stride<1>(O.layout()))));
+                          make_stride(stride<0>(O.layout()), stride<1>(O.layout()))));
         }
       }();
       CollectiveEpilogue epilogue{params.epilogue, shared_storage.epilogue};
@@ -1811,8 +1823,8 @@ public:
 
     auto shape_Oaccum = make_shape(total_rows_o, s.head_size_vo, s.num_heads_kv * num_partitions, s.batch);
     auto shape_stats = make_shape(total_rows_o, num_partitions, s.num_heads_kv, s.batch);
-    auto stride_Oaccum = cutlass::make_cute_packed_stride(StridePartialO{}, shape_Oaccum);
-    auto stride_stats = cutlass::make_cute_packed_stride(StrideO{}, shape_stats);
+    auto stride_Oaccum = fmha_packed_stride(StridePartialO{}, shape_Oaccum);
+    auto stride_stats = fmha_packed_stride(StrideO{}, shape_stats);
     Tensor Oaccum = make_tensor(
         make_gmem_ptr(params.partial_output_ptr),
         make_layout(shape_Oaccum, stride_Oaccum));
@@ -1954,13 +1966,13 @@ public:
               && int64_t(get<0>(p.dK)) >= int64_t(s.num_heads_kv) * int64_t(get<2>(p.dK));
         }
         if (!blhd_layout) {
-          dQ = stride(make_ordered_layout(shape_Q, Step<_1, _0, _2, _3>{}));
+          dQ = fmha_packed_stride(StrideQ{}, shape_Q, false);
           if (!varlen_single_page_pool) {
             int const kv_stride_rows = !CollectiveMainloop::PagedKV ? kv_rows : kv_surface_rows;
-            dK = stride(make_ordered_layout(
-                make_shape(kv_stride_rows, s.head_size_qk, s.num_heads_kv, batch_dim), Step<_1, _0, _2, _3>{}));
-            dV = stride(make_ordered_layout(
-                make_shape(s.head_size_vo, kv_stride_rows, s.num_heads_kv, batch_dim), Step<_0, _1, _2, _3>{}));
+            dK = fmha_packed_stride(StrideK{},
+              make_shape(kv_stride_rows, s.head_size_qk, s.num_heads_kv, batch_dim), false);
+            dV = fmha_packed_stride(StrideV{},
+              make_shape(s.head_size_vo, kv_stride_rows, s.num_heads_kv, batch_dim), false);
           }
         }
       }
@@ -1985,7 +1997,7 @@ public:
       const int total_rows_q = head_group_q * q_len;
       const int64_t q_group_off = int64_t(head_kv) * head_group_q * stride<2>(Q.layout());
       const FmhaBlhdGqaRows q_rows = fmha_blhd_gqa_rows(
-          head_group_q, q_len, int(stride<0>(Q.layout())), int(stride<2>(Q.layout())));
+          head_group_q, q_len, stride<0>(Q.layout()), stride<2>(Q.layout()));
       AlignedHeadWindowOffsets q_window;
       auto make_gqa_view_q = [&]() {
         int64_t offset = int64_t(tensor_batch) * stride<3>(Q.layout()) + q_group_off;
@@ -1996,7 +2008,7 @@ public:
           auto q_view = make_tensor(
             Q.data() + offset,
             make_layout(make_shape(total_rows_q, int(s.head_size_qk)),
-                        make_stride(int(stride<0>(Q.layout())), stride<1>(Q.layout()))));
+                        make_stride(stride<0>(Q.layout()), stride<1>(Q.layout()))));
           // Block 2D needs a 64 B base (e.g. FP8 head size 96 puts odd heads at 32 B).
           return fmha_align_head_base<1>(q_view, int(s.head_size_qk), q_window.q_row_offset,
                                          q_window.q_head_offset);
@@ -2179,13 +2191,13 @@ public:
     }
     auto shape_Oaccum = make_shape(rows_dim, s.head_size_vo, heads_dim * num_partitions, s.batch);
     auto shape_stats = make_shape(rows_dim, num_partitions, heads_dim, s.batch);
-    auto stride_Oaccum = cutlass::make_cute_packed_stride(StridePartialO{}, shape_Oaccum);
-    auto stride_stats = cutlass::make_cute_packed_stride(StrideO{}, shape_stats);
+    auto stride_Oaccum = MHA_NAMESPACE::kernel::fmha_packed_stride(StridePartialO{}, shape_Oaccum);
+    auto stride_stats = MHA_NAMESPACE::kernel::fmha_packed_stride(StrideO{}, shape_stats);
 
     Tensor O = make_tensor(make_gmem_ptr(params.O), make_layout(shape_O, params.dO));
     if constexpr (kVarLen) {
       O = make_tensor(make_gmem_ptr(params.O),
-          make_layout(shape_O, cutlass::make_cute_packed_stride(StrideO{}, shape_O)));
+          make_layout(shape_O, MHA_NAMESPACE::kernel::fmha_packed_stride(StrideO{}, shape_O)));
     }
     Tensor Oaccum = make_tensor(
         make_gmem_ptr(const_cast<ElementPartialO *>(params.partial_output_ptr)),

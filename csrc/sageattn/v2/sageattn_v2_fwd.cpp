@@ -20,7 +20,7 @@
  *   q_corr correction; V smooth -> mu_V re-added post-kernel.
  **************************************************************************************************/
 
-#include <torch/extension.h>
+#include <torch/torch.h>
 #include <ATen/xpu/XPUContext.h>
 #include <c10/core/DeviceGuard.h>
 
@@ -35,6 +35,7 @@
 #include "../../flash_common_xpu.hpp"
 #include "../../sycl_launch.h"
 #include "../../utils.h"
+#include "../hmt/sageattn_hmt_launch.hpp"
 #include "../v1/sageattn_launcher.hpp"
 #include "sageattn_v2_fwd.h"
 #include "sageattn_v2_launcher.hpp"
@@ -1846,6 +1847,7 @@ struct V2QkJobDesc {
   bool nhd = false;
   const int32_t* head_map = nullptr;
   V2InputStrides st{};
+  int64_t gemm_stride_s = 0, gemm_stride_h = 0;
 };
 
 struct V2VJobDesc {
@@ -1868,15 +1870,74 @@ struct V2VJobDesc {
   bool interleave = true;
 };
 
+template <typename T>
+struct V2HmtEpilogue {
+  CUTLASS_DEVICE static void store(float const (&values)[32], uint8_t* payload,
+                                    uint8_t* scales, int64_t head, int64_t row,
+                                    int channel, int64_t, int dimension,
+                                    int64_t sequence) {
+    if (row >= sequence) return;
+    float rounded[32];
+    float amax = 0.f;
+    CUTE_UNROLL
+    for (int i = 0; i < 32; ++i) {
+      rounded[i] = static_cast<float>(static_cast<T>(values[i]));
+      amax = sycl::fmax(amax, sycl::fabs(rounded[i]));
+    }
+    int const exponent =
+        int(sycl::ceil(sycl::log2(sycl::fmax(amax / kFP8Max, 1e-30f))));
+    float const inverse = 1.f / sycl::exp2(float(exponent));
+    int64_t const pitch = (sequence + 15) / 16 * 16;
+    scales[(head * (dimension / 32) + channel / 32) * pitch + row] =
+        uint8_t(exponent + 127);
+    sycl::vec<uint32_t, 8> packed;
+    CUTE_UNROLL
+    for (int word = 0; word < 8; ++word) {
+      uint32_t bits = 0;
+      CUTE_UNROLL
+      for (int i = 0; i < 4; ++i) {
+        bits |= uint32_t(to_e4m3_clamped(sycl::clamp(
+                    rounded[word * 4 + i] * inverse, -kFP8Max, kFP8Max)))
+                << (i * 8);
+      }
+      packed[word] = bits;
+    }
+    *reinterpret_cast<sycl::vec<uint32_t, 8>*>(
+        payload + (head * sequence + row) * dimension + channel) = packed;
+  }
+};
+
 // Q and K are always quantized by ONE launch: the NHD* kernels already carry a
 // two-job array, and splitting the pair costs a second ramp-up for half the
 // work.
 template <typename T>
-static void v2_quantize_qk_pair(sycl::queue& queue, int head_dim,
+static void v2_quantize_qk_pair(sycl::queue& queue, const at::Tensor& source,
+                                int head_dim,
                                 const float* rot_signs,
                                 const uint32_t* rot_mask,
                                 const V2QkJobDesc& job_q,
                                 const V2QkJobDesc& job_k) {
+  if (rot_signs && job_q.batch == 1 && deepklox::sageattn::hmt::gemm_enabled()) {
+    namespace common_hmt = deepklox::sageattn::hmt;
+    using Element = std::conditional_t<std::is_same_v<T, sycl::half>,
+                                       cutlass::half_t, cutlass::bfloat16_t>;
+    auto matrix = common_hmt::make_matrix<Element>(source, queue, rot_signs);
+    bool const has_k = job_k.nrows > 0;
+    auto const& k = has_k ? job_k : job_q;
+    int64_t const padded_q = (int64_t(job_q.seq) + 63) / 64 * 64;
+    int64_t const padded_k = (int64_t(k.seq) + 63) / 64 * 64;
+    using NhdPairPolicy = common_hmt::GemmPolicy<true>;
+    common_hmt::launch_pair<V2HmtEpilogue<T>, Element, 128, NhdPairPolicy>(
+        queue, static_cast<Element const*>(job_q.src),
+        static_cast<Element const*>(k.src), matrix,
+        job_q.dst, job_q.scale, k.dst, k.scale,
+        job_q.seq, k.seq, padded_q, padded_k, job_q.heads,
+        has_k ? job_k.heads : 0, job_q.gemm_stride_s, job_q.gemm_stride_h,
+        k.gemm_stride_s, k.gemm_stride_h,
+        job_q.head_map, source.size(job_q.nhd ? 2 : 1),
+        job_q.head_map ? source.size(job_q.nhd ? 2 : 1) : k.heads);
+    return;
+  }
   V2QuantMXFP8<T, false> kern_plain{};
   V2QuantMXFP8<T, true> kern_rot{};
   int const njobs = job_k.nrows > 0 ? 2 : 1;
@@ -2395,6 +2456,8 @@ static void sageattn_v2_mxfp8_dispatch(
     jq.head_map = head_map;
     jq.st = V2InputStrides{sh.q_stride_s, sh.q_stride_h, sh.q_stride_b,
                            num_heads_q};
+    jq.gemm_stride_s = q.stride(sh.nhd ? 1 : 2);
+    jq.gemm_stride_h = q.stride(sh.nhd ? 2 : 1);
     V2QkJobDesc jk;
     jk.src = (const void*)k.data_ptr();
     jk.dst = k_fp8;
@@ -2409,7 +2472,9 @@ static void sageattn_v2_mxfp8_dispatch(
     jk.head_map = head_map;
     jk.st = V2InputStrides{sh.k_stride_s, sh.k_stride_h, sh.k_stride_b,
                            num_heads_kv};
-    v2_quantize_qk_pair<T>(queue, head_dim, rot_signs, rot_mask, jq, jk);
+    jk.gemm_stride_s = k.stride(sh.nhd ? 1 : 2);
+    jk.gemm_stride_h = k.stride(sh.nhd ? 2 : 1);
+    v2_quantize_qk_pair<T>(queue, q, head_dim, rot_signs, rot_mask, jq, jk);
   }
   uint8_t *const packed_k = ws_p + off_packed_k;
   if (pack_k) {
@@ -2705,6 +2770,8 @@ std::vector<at::Tensor> sageattn_mxfp8_quantize(
       j.nhd = nhd;
       j.head_map = nullptr;
       j.st = v2_source_strides(t, h);
+      j.gemm_stride_s = t.stride(nhd ? 1 : 2);
+      j.gemm_stride_h = t.stride(nhd ? 2 : 1);
       return j;
     };
     V2QkJobDesc jq = make_qk(x, payload.data_ptr<uint8_t>(),
@@ -2714,14 +2781,14 @@ std::vector<at::Tensor> sageattn_mxfp8_quantize(
       V2QkJobDesc jk = make_qk(other, k_payload.data_ptr<uint8_t>(),
                                k_scale.data_ptr<uint8_t>(), int(other_heads),
                                int(other_seq_len), k_pitch);
-      v2_quantize_qk_pair<T>(queue, int(head_dim), rot_signs, rot_mask, jq, jk);
+      v2_quantize_qk_pair<T>(queue, x, int(head_dim), rot_signs, rot_mask, jq, jk);
     } else {
       // Single operand: the pair launcher zeroes the unused job by giving it
       // zero rows, but a dedicated call is clearer and avoids one wasted slot.
       V2QkJobDesc empty;
       empty.heads = 0;
       empty.seq = 0;
-      v2_quantize_qk_pair<T>(queue, int(head_dim), rot_signs, rot_mask, jq,
+      v2_quantize_qk_pair<T>(queue, x, int(head_dim), rot_signs, rot_mask, jq,
                              empty);
     }
   };

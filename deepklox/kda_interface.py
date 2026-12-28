@@ -4,11 +4,10 @@ from typing import Optional, Tuple
 
 import torch
 
-from . import _C
 
 
 def _require_kda() -> None:
-    if not hasattr(_C, "kda_prefill") or not hasattr(_C, "kda_decode"):
+    if not hasattr(torch.ops.deepklox, "kda_prefill") or not hasattr(torch.ops.deepklox, "kda_decode"):
         raise RuntimeError(
             "KDA kernels are unavailable; rebuild with "
             "DEEPKLOX_ENABLED_KERNELS including 'kda'"
@@ -69,7 +68,7 @@ def kda_prefill(
     validated).
     """
     _require_kda()
-    return _C.kda_prefill(
+    return torch.ops.deepklox.kda_prefill(
         q,
         k,
         v,
@@ -107,6 +106,10 @@ def kda_prefill_with_conv(
     lower_bound: float,
     v_conv_weight_tap_major: Optional[torch.Tensor] = None,
     out: Optional[torch.Tensor] = None,
+    checkpoint_state: Optional[torch.Tensor] = None,
+    checkpoint_cu_starts: Optional[torch.Tensor] = None,
+    checkpoint_indices: Optional[torch.Tensor] = None,
+    checkpoint_every_n_tokens: int = 0,
 ) -> torch.Tensor:
     """KDA short conv (q/k/v, SiLU) + KDA prefill (Xe3P).
 
@@ -158,13 +161,33 @@ def kda_prefill_with_conv(
     Returns the attention output ``[T, H, D]``, written into ``out`` (a
     contiguous bfloat16 ``[T, H, D]`` tensor not overlapping ``qkv``,
     ``conv_state`` or ``initial_state``) when given.
+
+    Prefix-cache checkpoints follow the same FlashInfer/SGLang grid as
+    ``kda_prefill``: with ``checkpoint_state``, ``checkpoint_cu_starts``
+    and ``checkpoint_indices`` (int32, passed together), the kernel writes
+    the state after the first ``j * checkpoint_every_n_tokens`` tokens of
+    each sequence (a positive multiple of 16) into
+    ``checkpoint_state[checkpoint_indices[checkpoint_cu_starts[b] + j -
+    1]]`` in the same pass, for both the fused and unfused routes.
+    ``checkpoint_state`` is ``[M, H, D, D]`` with ``initial_state``'s dtype
+    and may be the recurrent-state pool itself, as vLLM's prefix cache uses
+    it: the destination rows must then be slots other than the batch's
+    ``state_indices``. The destination rows must be distinct and must not
+    overlap the batch's live slots, ``conv_state``, ``out`` or any input.
+    Checkpoints hold the recurrent state only. The conv window to resume
+    from checkpoint ``j`` is the last ``W - 1`` raw ``qkv`` rows before it,
+    which this op does not modify. When the checkpoint is less than
+    ``W - 1`` tokens into the sequence's chunk, the older rows come from
+    ``conv_state``, which this op updates in place, so the caller must save
+    them before the call (vLLM's ``MambaPrefillCheckpointExporter`` runs
+    before it).
     """
     _require_kda()
-    if not hasattr(_C, "kda_prefill_with_conv"):
+    if not hasattr(torch.ops.deepklox, "kda_prefill_with_conv"):
         raise RuntimeError(
             "kda_prefill_with_conv is unavailable; rebuild with "
             "DEEPKLOX_ENABLED_KERNELS including 'kda' and 'causal_conv1d'")
-    return _C.kda_prefill_with_conv(
+    return torch.ops.deepklox.kda_prefill_with_conv(
         qkv,
         g,
         beta,
@@ -179,6 +202,10 @@ def kda_prefill_with_conv(
         lower_bound,
         v_conv_weight_tap_major,
         out,
+        checkpoint_state,
+        checkpoint_cu_starts,
+        checkpoint_indices,
+        checkpoint_every_n_tokens,
     )
 
 
@@ -205,7 +232,7 @@ def kda_decode(
     slots.
     """
     _require_kda()
-    return _C.kda_decode(
+    return torch.ops.deepklox.kda_decode(
         q,
         k,
         v,
@@ -264,12 +291,12 @@ def kda_mtp(
     invalid read slot zeroes the sequence output and skips all its stores; an
     invalid write slot only skips that token's store.
     """
-    if not hasattr(_C, "kda_mtp"):
+    if not hasattr(torch.ops.deepklox, "kda_mtp"):
         raise RuntimeError(
             "kda_mtp is unavailable; rebuild with "
             "DEEPKLOX_ENABLED_KERNELS including 'kda'"
         )
-    return _C.kda_mtp(
+    return torch.ops.deepklox.kda_mtp(
         q,
         k,
         v,

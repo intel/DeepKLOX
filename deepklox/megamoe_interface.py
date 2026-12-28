@@ -7,8 +7,6 @@ from typing import Optional
 
 import torch
 
-from . import _C
-
 MAX_TOKENS = 16
 W16_MAX_TOKENS = 4  # BF16 / FP16 routed experts
 EXPERTS = 512  # in-kernel top-k
@@ -46,31 +44,83 @@ def megamoe_supported(
         num_experts, top_k, hidden, intermediate: routed experts, per rank (the shared expert is a buffer of its own).
         num_tokens: tokens of the call (decode batch).
         router: True for the in-kernel router, False for caller-given ``topk_ids`` / ``topk_weights``.
-        router_scoring: "softmax" (512 experts, top-10, renormalized), "sigmoid" (GLM-5.x: sigmoid
+        router_scoring: "softmax" ((512, top-10) or (256, top-8), renormalized), "sigmoid" (GLM-5.x: sigmoid
             + bias, 256 experts, top-8, renormalized), or "sqrtsoftplus" (DSv4 / DSv4.1:
             sqrt(softplus(logit)) + bias, 256 or 384 experts, top-6, unbiased scores renormalized).
-        shared: None, "bf16" (no gate), "bf16_gated" (sigmoid gate), "mxfp8" (W8A8, no gate) or
+        shared: None, "bf16" (no gate), "bf16_gated" (sigmoid gate), "mxfp8" (W8A8, no gate: the
+            256-expert softmax router supports it only ungated, shared_gate is rejected) or
             "mxfp4" (W4A4, no gate, same shape and quantization as the routed experts, in a buffer of its own:
             sigmoid router and MXFP4 x only, see ``megamoe_pack_shared_expert``).
         shared_intermediate: shared expert intermediate size, per rank.
         swiglu_limit: SwiGLU clamp limit, None or 0 for none.
         quantized_x: x passed as MXFP4 with ``x_scale``.
         device: XPU device, the current one if None.
-        routed: routed expert type, "mxfp4" (W4A4) or "mxfp8" (W8A8: bf16 x; caller-given top-k with no
+        routed: routed expert type, "mxfp4" (W4A4), "mxfp8" (W8A8: bf16 x; caller-given top-k with no
             shared expert, an "mxfp8" one, or an "mxfp8_packed" one: the MXFP8 shared expert of the routed
             size in a buffer of its own from ``megamoe_pack_shared_expert``, run as one more routed expert,
             top_k <= 15 and num_experts <= 1023; or the sigmoid router with no shared expert or an
-            "mxfp8_packed" one).
+            "mxfp8_packed" one), or "bf16" (BF16 routed experts, num_tokens 1..W16_MAX_TOKENS, bf16 x,
+            caller-given top-k or the 512-expert top-10 softmax router, at most a BF16 shared expert).
     """
-    if not hasattr(_C, "megamoe_decode"):
+    if not hasattr(torch.ops.deepklox, "megamoe_decode"):
         return False, "this DeepKLOX build has no MegaMOE"
     if not torch.xpu.is_available():
         return False, "no XPU device"
     args = () if device is None or device.index is None else (device.index,)
-    if not (hasattr(_C, "is_xe3p") and _C.is_xe3p(*args)):
+    if not (hasattr(torch.ops.deepklox, "is_xe3p") and torch.ops.deepklox.is_xe3p(*args)):
         return False, "MegaMOE needs Xe3P (CRI)"
     if not 1 <= num_tokens <= MAX_TOKENS:
         return False, f"num_tokens must be 1..{MAX_TOKENS}"
+    if routed == "bf16":
+        if not 1 <= num_tokens <= W16_MAX_TOKENS:
+            return False, f"BF16 routed experts take num_tokens 1..{W16_MAX_TOKENS}"
+        if router_scoring not in (None, "softmax", "sigmoid", "sqrtsoftplus"):
+            return False, f"unknown router_scoring {router_scoring!r}"
+        if not router and router_scoring not in (None, "softmax"):
+            return (
+                False,
+                "caller-given top-k takes no router_scoring other than softmax",
+            )
+        if hidden <= 0 or hidden % 64 or intermediate % 32 or intermediate <= 0:
+            return (
+                False,
+                "BF16 routed experts need positive hidden and intermediate, "
+                "hidden a multiple of 64 and intermediate a multiple of 32",
+            )
+        bf16_softmax512 = (
+            router
+            and router_scoring == "softmax"
+            and (num_experts, top_k) == (EXPERTS, TOPK)
+        )
+        if (
+            (router and not bf16_softmax512)
+            or quantized_x
+            or shared not in (None, "bf16", "bf16_gated")
+        ):
+            return (
+                False,
+                "BF16 routed experts take bf16 x, caller-given top-k or the "
+                "512-expert top-10 softmax router, and at most a BF16 shared expert",
+            )
+        if not 1 <= top_k <= MAX_TOPK:
+            return False, f"caller-given top_k must be 1..{MAX_TOPK}"
+        if not 1 <= num_experts <= MAX_EXPERTS:
+            return False, f"num_experts must be 1..{MAX_EXPERTS}"
+        if swiglu_limit is not None and not swiglu_limit >= 0:
+            return False, "swiglu_limit must be non-negative"
+        if shared is None:
+            return True, ""
+        if hidden % SHARED_DOWN_COLS:
+            return (
+                False,
+                f"hidden must be a multiple of {SHARED_DOWN_COLS} with a shared expert",
+            )
+        if shared_intermediate % 32 or shared_intermediate <= 0:
+            return (
+                False,
+                "a BF16 shared expert needs shared_intermediate a multiple of 32",
+            )
+        return True, ""
     if hidden % 64 or intermediate % 64:
         return False, "hidden and intermediate must be multiples of 64"
     if routed not in ("mxfp4", "mxfp8"):
@@ -120,8 +170,11 @@ def megamoe_supported(
     elif router_scoring != "softmax":
         return False, f"unknown router_scoring {router_scoring!r}"
     elif router:
-        if num_experts != EXPERTS or top_k != TOPK:
-            return False, f"the in-kernel router takes {EXPERTS} experts and top-{TOPK}"
+        if (num_experts, top_k) not in ((EXPERTS, TOPK), (256, 8)):
+            return (
+                False,
+                f"the in-kernel softmax router takes ({EXPERTS}, {TOPK}) or (256, 8)",
+            )
     elif not 1 <= top_k <= MAX_TOPK:
         return False, f"caller-given top_k must be 1..{MAX_TOPK}"
     if num_experts > MAX_EXPERTS:
@@ -157,10 +210,12 @@ def megamoe_supported(
             f"hidden must be a multiple of {SHARED_DOWN_COLS} with a shared expert",
         )
     if shared == "mxfp8":
-        if router and not sqrtsp:
+        if router and not (
+            sqrtsp or (router_scoring == "softmax" and num_experts == 256)
+        ):
             return (
                 False,
-                "an MXFP8 shared expert takes caller-given top-k or the sqrtsoftplus router",
+                "an MXFP8 shared expert takes caller-given top-k, the sqrtsoftplus router, or the 256-expert softmax router",
             )
         if shared_intermediate % 64 or shared_intermediate <= 0:
             return (
@@ -281,7 +336,7 @@ def megamoe_kernel_check() -> list:
     1024 up to 192 GRF (a fixed 256 must give 512, the compiler's pick must stay at or under
     192 so 1024-item work-groups fit)."""
     rows = []
-    for name, spill, max_wg, threads, grf in _C.megamoe_kernel_check():
+    for name, spill, max_wg, threads, grf in zip(*torch.ops.deepklox.megamoe_kernel_check()):
         ok = (
             spill == 0
             and max_wg >= threads
@@ -364,9 +419,11 @@ def megamoe_decode(
     with ``router_x``.
 
     Routing, one of:
-      * router_weight [512, H] bf16: router GEMM + softmax top-10 (renormalized) in the kernel;
-        the bf16 logits are written to ``logits`` [M, 512] if given;
-      * logits [M, 512] bf16 without router_weight: top-10 of these;
+      * router_weight [512, H] or [256, H] bf16: router GEMM + softmax top-10 (512) or top-8 (256),
+        renormalized, in the kernel; the bf16 logits are written to ``logits`` [M, E] if given
+        (the 256-expert router with an MXFP8 shared expert rejects caller-supplied ``logits``;
+        pass ``logits=None``);
+      * logits [M, 512] or [M, 256] bf16 without router_weight: top-10 (512) or top-8 (256) of these;
       * topk_ids [M, k] int32 + topk_weights [M, k] fp32 (k <= 16, any number of experts);
         the weights are scaled by ``routed_scaling_factor`` as in the other modes. Ids must be distinct within
         a token and below the expert count; an id < 0 (another rank's expert) adds nothing.
@@ -394,7 +451,9 @@ def megamoe_decode(
     in the routed and (unless clamp_shared is False) the shared expert.
     MXFP8 shared expert (W8A8, as vLLM's MXFP8 linear): e4m3 shared_gate_up [2 Is, H] / shared_down [H, Is]
     with e8m0 shared_gate_up_scale [2 Is, H / 32] / shared_down_scale [H, Is / 32] (row-major or K-major);
-    x and the activation are MXFP8-quantized in the kernel. Takes topk_ids / topk_weights.
+    x and the activation are MXFP8-quantized in the kernel. Takes topk_ids / topk_weights, the sqrtsoftplus
+    router, or the 256-expert softmax router with router_weight; the 256-expert softmax router supports it
+    only ungated (shared_gate is rejected).
     Packed MXFP8 shared expert (MXFP8 routed experts with topk_ids or the sigmoid router): ``shared_expert`` from
     ``megamoe_pack_shared_expert`` of its e4m3 gate_up / down, run as one more routed expert (weight 1, not
     scaled by routed_scaling_factor, swiglu_limit applies unless clamp_shared is False) on the tokens
@@ -428,6 +487,8 @@ def megamoe_decode(
     The default swiglu_limit in this mode is 7.0.
     """
     m = x.shape[0]
+    if router_weight is not None and router_weight.dim() != 2:
+        raise ValueError("router_weight must be bf16 [experts, hidden]")
     if pair_out is not None:
         if pair_out.dim() != 3:
             raise ValueError("pair_out must be bf16 [M, topk, H]")
@@ -485,11 +546,36 @@ def megamoe_decode(
             raise ValueError("router_bias needs router_weight and no topk_ids")
         if logits is None:
             logits = _unused_logits(x.device)
+    softmax256_mx8 = (
+        router_bias is None
+        and router_scoring in (None, "softmax")
+        and router_weight is not None
+        and router_weight.dim() == 2
+        and router_weight.shape[0] == 256
+        and shared_gate_up is not None
+        and shared_gate_up.element_size() == 1
+    )
+    if logits is not None and softmax256_mx8:
+        raise ValueError(
+            "the 256-expert softmax router with an MXFP8 shared expert does not "
+            "write caller-supplied logits; pass logits=None"
+        )
     if logits is None:
         if router_weight is None and topk_ids is None:
             raise ValueError("pass router_weight, logits, or topk_ids / topk_weights")
-        logits = torch.empty(m, EXPERTS, dtype=torch.bfloat16, device=x.device)
-    _C.megamoe_decode(
+        if softmax256_mx8:
+            # The kernel reads the shared scales from the logits union slot;
+            # an empty bf16 tensor keeps the C++ validation and allocation
+            # cost minimal.
+            logits = torch.empty(0, dtype=torch.bfloat16, device=x.device)
+        else:
+            n_logits = (
+                router_weight.shape[0]
+                if router_weight is not None and router_weight.dim() == 2
+                else EXPERTS
+            )
+            logits = torch.empty(m, n_logits, dtype=torch.bfloat16, device=x.device)
+    torch.ops.deepklox.megamoe_decode(
         x,
         logits,
         w13,

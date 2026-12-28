@@ -6,6 +6,7 @@
 
 #include "namespace_config.h"
 
+#include <torch/extension.h>
 #include "flash_common_xpu.hpp"
 
 #include <optional>
@@ -608,7 +609,8 @@ mha_fwd_kvcache(at::Tensor &q,                                     // batch_size
 // h: num_heads
 // h_k: num_heads_k
 // d: head_size
-std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor>
+std::tuple<at::Tensor, at::Tensor, std::optional<at::Tensor>,
+           std::optional<at::Tensor>>
 fwd_fa3(at::Tensor q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seqlens_q
         at::Tensor k,  // (b_k, s_k, h_k, d) or (total_k, h_k, d) if there is cu_seqlens_k or (num_pages, page_size, h_k, d) if there is page_table.
         at::Tensor v,  // (b_k, s_k, h_k, dv) or (total_k, h_k, dv) if there is cu_seqlens_k or (num_pages, page_size, h_k, dv) if there is page_table.
@@ -1109,13 +1111,13 @@ void scale_dynamic_quant_forward(
 
 #ifdef DEEPKLOX_ENABLED_KERNELS_MOE
 void moe_scatter_dynamic_quant(
-        torch::Tensor& selected_experts,
-        torch::Tensor& moe_weights,
+        const torch::Tensor& selected_experts,
+        const torch::Tensor& moe_weights,
         torch::Tensor& token_to_scatter_offset,
         torch::Tensor& experts_token_count,
         torch::Tensor& experts_token_start,
-        torch::Tensor& hidden_states,
-        torch::Tensor& experts_smooth_scale,
+        const torch::Tensor& hidden_states,
+        const torch::Tensor& experts_smooth_scale,
         torch::Tensor& scatter_tokens,
         torch::Tensor& scatter_per_token_scale,
         torch::Tensor& scatter_tokens_offset,
@@ -1397,8 +1399,20 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
               py::arg("checkpoint_indices") = py::none(),
               py::arg("checkpoint_every_n_tokens") = 0);
 #ifdef DEEPKLOX_ENABLED_KERNELS_CAUSAL_CONV1D
+        // The checkpoint arguments are optional, so 14-argument calls from
+        // before they existed keep working.
         m.def("kda_prefill_with_conv", &::kda_prefill_with_conv,
-              "KDA short conv + prefill over a fused qkv projection");
+              "KDA short conv + prefill over a fused qkv projection",
+              py::arg("qkv"), py::arg("g"), py::arg("beta"),
+              py::arg("cu_seqlens"), py::arg("A_log"), py::arg("dt_bias"),
+              py::arg("conv_weight_tap_major"), py::arg("conv_state"),
+              py::arg("has_initial_state"), py::arg("initial_state"),
+              py::arg("state_indices"), py::arg("lower_bound"),
+              py::arg("v_conv_weight_tap_major"), py::arg("out"),
+              py::arg("checkpoint_state") = py::none(),
+              py::arg("checkpoint_cu_starts") = py::none(),
+              py::arg("checkpoint_indices") = py::none(),
+              py::arg("checkpoint_every_n_tokens") = 0);
 #endif
         m.def("kda_mask_state_indices", &::kda_mask_state_indices,
               "KDA slot indices bounded to a pool (-1 outside)");
@@ -1426,6 +1440,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
             "hc_up_gate_mix",
             &hc_up_gate_mix,
             "HyperConnection up projection, sigmoid gate and stream mix");
+        m.def("hc_combine_down", &hc_combine_down,
+              "HyperConnection prefill combine, rstd and per-stream down GEMM");
 #endif
 #ifdef DEEPKLOX_ENABLED_KERNELS_PLE
         m.def(
@@ -1501,7 +1517,9 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
               py::arg("a_scale"), py::arg("b_scale"), py::arg("bias"), py::arg("output"),
               py::arg("m_counts"), py::arg("N"), py::arg("K"), py::arg("num_experts"),
               py::arg("uniform_m"), py::arg("mid_tiling"), py::arg("memory_config"),
-              py::arg("activation") = 0, py::arg("num_tokens") = -1, py::arg("decode") = -1);
+              py::arg("activation") = 0, py::arg("num_tokens") = -1, py::arg("decode") = -1,
+              py::arg("out_scale") = py::none(), py::arg("out_scale_desc") = py::none(),
+              py::arg("out_scale_rule") = 0);
         // The kernel's own device B prepack (deepklox::moe::prepack_b,
         // introduced as sycl-tla #1405), used by
         // deepklox.prepack_moe_weights_xe3 for XPU weights.
@@ -1785,7 +1803,10 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
                     smooth_v, precision, lse, qk_rotation_signs,
                     qk_rotation_mask, bf16_scores);
               },
-              "SageAttention V2 forward (FP8 / MXFP8, optional V smooth, fused rh128 Q/K rotation)",
+              "SageAttention V2 forward (FP8 / MXFP8, optional V smooth, fused rh128 Q/K rotation). "
+              "For rh128, qk_rotation_signs contains 128 float32 +/-1 values. "
+              "If supplied, qk_rotation_mask must encode the same signs: bit j of "
+              "int32 word w is set iff sign 32*w+j is -1. Mismatched pairs are unsupported.",
               pybind11::arg("q"), pybind11::arg("k"), pybind11::arg("v"),
               pybind11::arg("o"), pybind11::arg("layout_code"),
               pybind11::arg("is_causal"), pybind11::arg("softmax_scale"),
@@ -1809,7 +1830,10 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
               },
               "MXFP8 (E4M3 + UE8M0 group-32) quantization. kind 0/1/2: ONE "
               "operand, returns {payload, scale, v_mean}. kind 3: Q+K in one "
-              "launch, returns {q_payload, q_scale, k_payload, k_scale} (CRI)",
+              "launch, returns {q_payload, q_scale, k_payload, k_scale} (CRI). "
+              "Rotated Q/K requires 128 float32 +/-1 signs and a matching 4-word "
+              "int32 mask: bit j of word w is set iff sign 32*w+j is -1. "
+              "Mismatched pairs are unsupported.",
               pybind11::arg("x"), pybind11::arg("kind"), pybind11::arg("nhd"),
               pybind11::arg("batch"), pybind11::arg("heads"),
               pybind11::arg("seq_len"), pybind11::arg("head_dim"),
@@ -2027,6 +2051,9 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
         m.def("gated_delta_rule_decode",
                 &FLASH_NAMESPACE::gated_delta_rule_decode,
                 "Gated Delta Rule decode forward (V-major state [B, HV, V, K])");
+        m.def("gated_delta_rule_decode_with_conv",
+                &FLASH_NAMESPACE::gated_delta_rule_decode_with_conv,
+                "Decode causal conv1d and Gated Delta Rule decode in one call (Xe3p)");
         m.def("gated_delta_rule_mtp",
                 &FLASH_NAMESPACE::gated_delta_rule_mtp,
                 "Gated Delta Rule MTP decode forward (T > 1, speculative decoding)");

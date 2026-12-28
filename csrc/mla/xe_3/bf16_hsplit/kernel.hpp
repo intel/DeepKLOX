@@ -16,19 +16,19 @@
 
 // H-split BF16-SLM single-pass-dequant BF16 prefill Sparse MLA kernel
 // (selected for non-dsplit Xe3P devices and narrow/576/BF16 regimes).
-// Preconditions: Xe3P device, h_q == 64, d_qk == d_v == 512, page_block_size ==
-// 64, 64-byte aligned contiguous q and out, sm_scale_div_log2 > 0, s_q > 0,
-// s_kv > 0, topk > 0.
+// Preconditions: Xe3P, 64 heads per unit, d_qk in {512, 576}, d_v == 512,
+// 64-byte aligned contiguous q and out, positive scale, s_q, s_kv and topk.
 
 namespace FLASH_NAMESPACE {
 namespace bf16_hsplit {
 
-template <bool WideKv, bool IntraCore32, common::KvKind Kind>
+template <bool WideKv, bool IntraCore32, common::KvKind Kind, bool PrefetchKV>
 HSPLIT_INLINE void hsplit_kernel_body(const common::PersistentArgs &a,
                                       sycl::nd_item<1> it, uint32_t slm_wg) {
   constexpr uint32_t kChunksK = common::kv_chunks(Kind);
   constexpr uint32_t kDQk = common::kv_d_qk(Kind);
   constexpr bool kIsV32 = common::kv_is_v32(Kind);
+  static_assert(!PrefetchKV || (kIsV32 && !IntraCore32 && !WideKv));
   using L = HSplitLayout<IntraCore32, 64u, kChunksK, false, kIsV32>;
   using Off = std::conditional_t<WideKv, uint64_t, uint32_t>;
 
@@ -158,7 +158,7 @@ HSPLIT_INLINE void hsplit_kernel_body(const common::PersistentArgs &a,
         if constexpr (kIsV32) {
           f32x8 tmp[4];
           const uint32_t kscale_p = pin_slm_addr(kbase + L::kScaleOffC);
-          qk_chunk_v32<0>(t, tmp, kbase_p, kscale_p, k0, k1, k2, k3);
+          qk_chunk_v32<0, true>(t, tmp, kbase_p, kscale_p, k0, k1, k2, k3);
         } else {
           qk_chunk<0, kChunksK>(t, kbase_p, k0, k1, k2, k3);
         }
@@ -347,25 +347,46 @@ HSPLIT_INLINE void hsplit_kernel_body(const common::PersistentArgs &a,
     } else if constexpr (kIsV32) {
       using TileT = LdTile<common::KvKind::kFp8V32_576>;
       const u32x2 unit_sct = pin_grf_u32x2(0x7F7F7F7Fu);
-      const auto fill = [&](const Key &k, TileT &t) {
+      const auto row_offset = [&](const Key &k) -> Off {
         const bool valid = k.in_range && (k.id < k.skv);
         const uint32_t ps = k.is_ex ? a.extra_page_shift() : a.page_shift();
         const uint32_t pm = (1u << ps) - 1u;
         const uint32_t safe_id = valid ? k.id : 0u;
-        const Off off = Off(safe_id >> ps) * k.stride +
-                        Off(safe_id & pm) * Off(kFp8V32RowBytes);
+        return Off(safe_id >> ps) * k.stride +
+               Off(safe_id & pm) * Off(kFp8V32RowBytes);
+      };
+      const auto fill = [&](const Key &k, Off off, TileT &t) {
+        const bool valid = k.in_range && (k.id < k.skv);
         ld_load_tile_v32(k.base, off, t);
         t.mask = valid ? ~0u : 0u;
         t.bias = valid ? 0.0f : neg_inf;
       };
       TileT buf_a, buf_b;
       Key key = next_key();
-      fill(key, buf_a);
+      fill(key, row_offset(key), buf_a);
       key = next_key();
+      Off off = row_offset(key);
+      Key ahead{};
+      if constexpr (PrefetchKV)
+        ahead = next_key();
 
       const auto step = [&](const TileT &use, TileT &next) {
-        fill(key, next);
-        key = next_key();
+        fill(key, off, next);
+        if constexpr (PrefetchKV) {
+          // While publishing tile n, prefetch NoPE for n+2. Its validated
+          // offset becomes the demand-load offset on the next iteration.
+          key = ahead;
+          off = row_offset(key);
+          CUTE_UNROLL
+          for (uint32_t l = 0; l < 8; ++l)
+            XE_GMEM_PREFETCH_BLOCK512<1>::copy(
+                reinterpret_cast<uint64_t>(key.base) +
+                sycl::select_from_group(sub, off, l));
+          ahead = next_key();
+        } else {
+          key = next_key();
+          off = row_offset(key);
+        }
         if (n >= L::kSlots) {
           XeRuntimeNamedBarrier::arrive_and_wait(
               bar + L::kKDone + slot, XeBarrierRole::Consumer, 8u, 4u);
@@ -513,8 +534,8 @@ HSPLIT_INLINE void hsplit_kernel_body(const common::PersistentArgs &a,
         const uint32_t pbase = slm0 + L::kPOff + slot * L::kPBytesH;
         const uint32_t pmeta = pbase + L::kPMetaOff;
         if constexpr (kIsV32) {
-          pv_softmax_v32<64u>(l, sm2, last, pbase, pmeta,
-                              kslot_base + L::kScaleOffC, i, lane, sub);
+          pv_softmax_v32<64u, true>(l, sm2, last, pbase, pmeta,
+                                    kslot_base + L::kScaleOffC, i, lane, sub);
         } else {
           pv_softmax(l, sm2, last, pbase, i, lane);
         }
@@ -523,15 +544,19 @@ HSPLIT_INLINE void hsplit_kernel_body(const common::PersistentArgs &a,
         // (V in kbase is already valid since P_READY).
         const uint32_t ps_id = bar + L::kPShared + ps_par;
         XeRuntimeNamedBarrier::signal_all(ps_id, 8u);
+        u32x8 fb{};
+        const uint32_t pmeta_p = pin_slm_addr(pmeta);
+        // QK publishes the rescale factors at P_READY, before PV shares P.
+        if constexpr (kIsV32)
+          XE_SLM_LOAD_BLOCK<512, kFacOff>::copy(pmeta_p, fb);
         const uint32_t kbase_p = pin_slm_addr(kbase);
         vt_load<0, 512>(kbase_p, t.vt[0][0]);
         vt_load<1024, 1536>(kbase_p, t.vt[1][0]);
         XeRuntimeNamedBarrier::wait(ps_id);
         ps_par ^= 1u;
 
-        u32x8 fb{};
-        const uint32_t pmeta_p = pin_slm_addr(pmeta);
-        XE_SLM_LOAD_BLOCK<512, kFacOff>::copy(pmeta_p, fb);
+        if constexpr (!kIsV32)
+          XE_SLM_LOAD_BLOCK<512, kFacOff>::copy(pmeta_p, fb);
         const uint32_t pk_base_p =
             pin_slm_addr(kIsV32 ? (pbase + (i >> 1) * L::kPCopyBytes) : pbase);
         XE_SLM_LOAD_BLOCK<512, 0>::copy(pk_base_p, t.pk[0][0]);
@@ -586,7 +611,7 @@ HSPLIT_INLINE void hsplit_kernel_body(const common::PersistentArgs &a,
               a.max_logits[o] = (l_own > 0.0f) ? (m_own * LOG_E_2) : neg_inf;
             }
           }
-          pv_all_and_finish_b2d(t, inv, tok_obase, 64u * i);
+          pv_all_and_finish_b2d<PrefetchKV>(t, inv, tok_obase, 64u * i);
         } else {
           // Run first-half PV DPAS on t.vt[*][0] (loaded during P_SHARED
           // wait), then load second-half V^T, release SLM slot early on
@@ -1449,15 +1474,16 @@ struct FlashMlaBf16HSplitNarrowKernel {
   }
 };
 
-template <bool WideKv, bool IntraCore32, common::KvKind Kind>
+template <bool WideKv, bool IntraCore32, common::KvKind Kind,
+          bool PrefetchKV = false>
 struct FlashMlaBf16HSplitKernel {
   common::PersistentArgs a;
 
   void operator()(sycl::nd_item<1> it) const {
     const uint32_t slm_raw =
         uint32_t(reinterpret_cast<uintptr_t>(deepklox::scratch_ptr<void>()));
-    hsplit_kernel_body<WideKv, IntraCore32, Kind>(a, it,
-                                                  (slm_raw + 63u) & ~63u);
+    hsplit_kernel_body<WideKv, IntraCore32, Kind, PrefetchKV>(
+        a, it, (slm_raw + 63u) & ~63u);
   }
 
   auto get(sycl::ext::oneapi::experimental::properties_tag) const {

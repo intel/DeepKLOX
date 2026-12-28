@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
 #pragma once
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -9,7 +10,6 @@
 #include "cutlass/fast_math.h"
 
 #include "../runner/greedy_dispatch.hpp"
-#include "xe_moe_mid_mask.hpp"
 
 namespace deepklox::moe::mxfp4_down::greedy {
 
@@ -77,10 +77,10 @@ constexpr Kind classify(int rows, MidWindow window) {
              : Kind::Normal;
 }
 
-constexpr Kind classify_mask(int rows, MidMask const& mask) {
+constexpr Kind classify_uniform(int rows, int mid_max_m) {
   if (rows <= 0) return Kind::Empty;
   if (rows <= 128) return Kind::Tiny;
-  return mid_mask_has(mask, rows) ? Kind::Mid : Kind::Normal;
+  return rows <= mid_max_m ? Kind::Mid : Kind::Normal;
 }
 
 struct RowTile {
@@ -235,26 +235,6 @@ constexpr RowTile row_tile(
                       : Bucket::Normal32,
       offset,
       height};
-}
-
-// MidMlpConfigView::tiles of this kernel with NORMAL width NormalN and MID width
-// MidN: one expert's NORMAL and MID row tiles at M rows (E, N, K launch).
-template <int NormalN, int MidN>
-void mid_mlp_tiles(int E, int N, int K, int M, MidMlpTiles& normal, MidMlpTiles& mid) {
-  const bool allow_eq = E >= 128;
-  const bool eq_mid = equal_mid_tail(E, N, K);
-  auto fill = [&](Kind kind, int medium_m, bool eq_m, bool eq_s, MidMlpTiles& o) {
-    o = MidMlpTiles{};
-    o.count = row_tiles(kind, M, eq_s);
-    for (int t = 0; t < o.count; ++t) {
-      const RowTile rt = row_tile(kind, M, t, eq_m, eq_s);
-      o.rows += rt.height;
-      o.min_rows = t == 0 ? rt.height : std::min(o.min_rows, rt.height);
-      o.below_medium += rt.height < medium_m ? 1 : 0;
-    }
-  };
-  fill(Kind::Normal, 192, false, allow_eq, normal);
-  fill(Kind::Mid, 256, eq_mid, false, mid);
 }
 
 constexpr int64_t padded_rows(int rows) {
@@ -450,6 +430,7 @@ constexpr bool is_decode_shape(int64_t total_rows) {
 constexpr int kDecodeDynamicMinRows = 16;
 constexpr int kDecodeDynamicMinK = 256;
 constexpr int kDecodeDynamicMinKTiles = 4;
+constexpr int kDecodeDynamicSku1MinKTiles = 2;  // host choice only
 constexpr int64_t kDecodeDynamicMinRowsK = 16384;
 constexpr int kDecodeDynamicTilesPerWorker = 4;
 
@@ -579,15 +560,23 @@ is_uniform_counts(const int* counts, int groups, SubGroup const& subgroup) {
   return sycl::all_of_group(subgroup, same);
 }
 
-// Below groups * 128 rows, MXFP4 launches split so the counts pick the kernel.
-constexpr int kMxSplitMinRowsPerExpert = 16;
-static_assert(kMxSplitMinRowsPerExpert > kNoPlanRowsPerExpert);
+// From min_rows up to prefill_min_rows rows an expert on average, MXFP4 launches split so the
+// counts pick the kernel; above, aligned launches run the prefill kernel alone.
+struct MxSplitRule {
+  int min_rows, prefill_min_rows;
+};
+constexpr MxSplitRule mx_split_rule(bool sku1) {
+  return sku1 ? MxSplitRule{32, 64} : MxSplitRule{16, kTinyMaxRows};
+}
+static_assert(
+    mx_split_rule(false).min_rows > kNoPlanRowsPerExpert &&
+    mx_split_rule(true).min_rows > kNoPlanRowsPerExpert);
 
 constexpr bool
-splits_mx_prefill(int64_t total_rows, int groups, int64_t num_tokens) {
+splits_mx_prefill(MxSplitRule rule, int64_t total_rows, int groups, int64_t num_tokens) {
   return !is_decode_shape(total_rows) &&
-         total_rows >= int64_t(groups) * kMxSplitMinRowsPerExpert &&
-         total_rows < int64_t(groups) * kTinyMaxRows &&
+         total_rows >= int64_t(groups) * rule.min_rows &&
+         total_rows < int64_t(groups) * rule.prefill_min_rows &&
          (num_tokens <= 0 || num_tokens > kDecodeMaxRows);
 }
 
@@ -883,10 +872,10 @@ class Scheduler
       int workers,
       bool uniform,
       int split_tail = 0,
-      MidMask uniform_mask = {},
+      int uniform_mid_max_m = 0,
       bool flip_uniform = false,
       int k = 0,
-      bool use_mask = true)
+      bool use_uniform_mid_max = true)
       : tile_prefix_(plan.tile_prefix),
         row_prefix_(plan.row_prefix),
         scale_prefix_(plan.scale_prefix),
@@ -937,8 +926,8 @@ class Scheduler
       }
       return;
     }
-    const Kind ukind = (OptimizeUniform && use_mask)
-                           ? classify_mask(rows_, uniform_mask)
+    const Kind ukind = (OptimizeUniform && use_uniform_mid_max)
+                           ? classify_uniform(rows_, uniform_mid_max_m)
                            : classify(rows_, window_);
     const int n_cols = columns(ukind);
     const int m_tiles = row_tiles(ukind, rows_, allow_equal_split());

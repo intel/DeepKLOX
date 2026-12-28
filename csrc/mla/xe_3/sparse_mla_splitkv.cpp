@@ -717,8 +717,8 @@ sycl::event submit_wide_reduce(
     });
 }
 
-// Measured on CRI: the wide reducer wins up to 64 rows, best at
-// rows * dv_splits ~= 64 with dv_splits <= 4.
+// The wide reducer is used up to 64 rows, targeting rows * dv_splits ~= 64
+// with dv_splits <= 4.
 inline int wide_reduce_dv_splits(size_t rows, int d_v) {
     constexpr size_t kWideReduceMaxRows = 64;
     if (rows > kWideReduceMaxRows) return 0;

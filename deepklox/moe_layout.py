@@ -370,17 +370,17 @@ def _query_moe_gemm(
 
     # FP8 x FP8 (per-tensor E8M0/FP32, MX 1x32, or 128x128 block)
     if src_dt == torch.float8_e4m3fn and wei_dt == torch.float8_e4m3fn:
-        # fp8 weights are prepacked in 2 K atoms per group; 128x128 block scales
+        # fp8 weights are prepacked in 1 K atom per group; 128x128 block scales
         # are read unpadded.
         if scale_dt == torch.float8_e8m0fnu and (block_n, block_k) in (
             (0, 0),
             (1, 32),
         ):
-            return [LayoutPair(int(LayoutTag.EKN_8R16C_K2), int(LayoutTag.EGN_PAD64))]
+            return [LayoutPair(int(LayoutTag.EKN_8R16C), int(LayoutTag.EGN_PAD64))]
         if scale_dt == torch.float32 and (block_n, block_k) == (0, 0):
-            return [LayoutPair(int(LayoutTag.EKN_8R16C_K2), int(LayoutTag.E))]
+            return [LayoutPair(int(LayoutTag.EKN_8R16C), int(LayoutTag.E))]
         if scale_dt == torch.float32 and (block_n, block_k) == (128, 128):
-            return [LayoutPair(int(LayoutTag.EKN_8R16C_K2), int(LayoutTag.ENG))]
+            return [LayoutPair(int(LayoutTag.EKN_8R16C), int(LayoutTag.ENG))]
         return []
 
     # MXFP4 (e2m1 x e2m1)

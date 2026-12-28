@@ -216,8 +216,12 @@ using Bf16StateRowStore = cute::XE_STORE<Bf16StateSlice, Bf16StateSlice>;
 /* Half-size bf16 slices need twice the rows per thread to keep as many bytes in flight;
  * 256-GRF tiles are slower. Eight rows per thread halve the work-groups of a launch, which a
  * launch of few heads cannot spare: those take DecodeTileSmall's four rows (decode by the waves
- * of kSubgroupsPerXeCore128Grf, MTP up to kBf16SmallTileMaxHeads). */
+ * of kSubgroupsPerXeCore128Grf, MTP up to kBf16SmallTileMaxHeads), or, for a single-token decode
+ * with a thin second wave, DecodeTileBf16Rows16. */
 using DecodeTileBf16 = DecodeTile<128, 8, 128>;
+// Sixteen rows per sub-group, single-token decode only: half the sub-groups of DecodeTileBf16, so a
+// launch of at most 1.5 waves of it fits in one wave.
+using DecodeTileBf16Rows16 = DecodeTile<128, 16, 128>;
 /* The vectorized tile over a bf16 state: its gates are computed after the token's loads are issued
  * (the order before #481 moved them ahead of the loads, which delays every load of a large launch),
  * and the next token's v is fetched ahead. */
@@ -274,7 +278,8 @@ using gate_math::inv_l2norm;
 /* Sums kRows per-lane partials (one per row) over the sub-group at once: lane l returns the
  * total of row l / (sub_group_size / kRows). Each xor step halves the rows a lane holds until
  * one is left, then adds; the add tree (xor 8, 4, 2, 1) is reduce_over_group's, so every row
- * total equals reduce_over_group of that row bit for bit. */
+ * total equals reduce_over_group of that row bit for bit. The last steps shuffle the bits as
+ * uint32: as floats IGC rewrites them into a reduction with another add order. */
 template <int kRows>
 CUTE_DEVICE float sub_group_row_sums(sycl::sub_group const& sg, float const (&x)[kRows]) {
   static_assert(kRows >= 1 && kRows <= sub_group_size && (kRows & (kRows - 1)) == 0,
@@ -286,7 +291,8 @@ CUTE_DEVICE float sub_group_row_sums(sycl::sub_group const& sg, float const (&x)
   CUTE_UNROLL
   for (int mask = sub_group_size / 2, rows = kRows; mask >= 1; mask /= 2) {
     if (rows == 1) {
-      acc[0] += sycl::permute_group_by_xor(sg, acc[0], mask);
+      const uint32_t bits = sycl::bit_cast<uint32_t>(acc[0]);
+      acc[0] += sycl::bit_cast<float>(sycl::permute_group_by_xor(sg, bits, mask));
       continue;
     }
     /* Lanes with this mask bit set keep the upper half of the rows and send the lower half.
@@ -440,14 +446,16 @@ CUTE_DEVICE void recurrent_gdn_kernel(
   static_assert(kVectorizedMtp ? v_dim_per_sg <= 2 * sub_group_size
                                : v_dim_per_sg <= sub_group_size,
                 "v_dim_per_sg must fit in the sub-group output batches");
-  /* The 8-row MTP tiles reduce their rows kSumRows at a time (sub_group_row_sums): sum g
-   * leaves row g * kSumRows + j on lanes [j * kLanesPerRow, (j + 1) * kLanesPerRow). Lane l
-   * owns row out_row of sum out_sum: it holds that row's v, and its w and output come from that
-   * sum. More rows per sum spill the 8-row tile at head_k_dim 128. The 4-row tiles and the
-   * 8-row bf16 state tile with precomputed gates (spills) keep reduce_over_group. */
+  /* The 8-row tiles reduce their rows kSumRows at a time (sub_group_row_sums): sum g leaves
+   * row g * kSumRows + j on lanes [j * kLanesPerRow, (j + 1) * kLanesPerRow). Lane l owns row
+   * out_row of sum out_sum: it holds that row's v, and its w and output come from that sum. More
+   * rows per sum spill the 8-row tile at head_k_dim 128. Not used by the 4-row tiles, one-token
+   * launches from head_k_dim 128, the 8-row bf16 state MTP tile with precomputed gates (spills)
+   * and the bf16 state decode loop. */
   constexpr int kSumRows = 4;
-  constexpr bool kRowSums = kMultiToken && !kVectorizedMtp && v_dim_per_sg > kSumRows &&
-                            !(GatePolicy::kPrecomputed && kBf16State);
+  constexpr bool kRowSums = !kVectorizedMtp && !kBf16Decode && v_dim_per_sg > kSumRows &&
+                            (kMultiToken || KBucket < kHintedKBucket) &&
+                            !(kMultiToken && GatePolicy::kPrecomputed && kBf16State);
   constexpr int kSums = kRowSums ? v_dim_per_sg / kSumRows : 1;
   constexpr int kLanesPerRow = kRowSums ? sub_group_size / kSumRows : 1;
   constexpr int kLanesPerOut = kLanesPerRow / kSums;
@@ -1184,7 +1192,9 @@ void launch_recurrent(
  *
  * q, k, v and the gates of all kTokens tokens are loaded first. Then each state row takes its
  * kTokens updates and is stored at once, while the loads of the Window rows behind it and the
- * stores of the rows before it are in flight. State stores take the kStoreMsg cache policy.
+ * stores of the rows before it are in flight; a tile with 16 rows per sub-group, all in the
+ * window, takes kMtpRowMajorRowsPerStep rows per step instead. State stores take the kStoreMsg
+ * cache policy.
  *
  * Lane l owns columns [8 l, 8 l + 8) of every row, and the per-row arithmetic and its order are
  * those of recurrent_gdn_kernel on DecodeTileMtpVectorized: outputs and states match that tile
@@ -1211,6 +1221,8 @@ struct MtpRowMajorTile {
 using MtpRowMajorTileWide = MtpRowMajorTile<128, 16, 512, 16>;
 static constexpr int kMtpRowMajorMinTokens = 4;
 static constexpr int kMtpRowMajorMaxTokens = 6;
+// Rows per row-major step, reduced by one sub_group_row_sums per token.
+static constexpr int kMtpRowMajorRowsPerStep = 4;
 
 template <typename T, typename GatePolicy, class Tile, int kTokens, StateMsg kStoreMsg>
 class MtpRowMajorKernel;
@@ -1230,6 +1242,14 @@ CUTE_DEVICE void mtp_row_major_kernel(
   using StoreAtom = StateStoreAtom<kStoreMsg>;
   // Rows of one output batch: 16, or all of the sub-group's rows when it has fewer.
   constexpr int kBatchRows = v_dim_per_sg < sub_group_size ? v_dim_per_sg : sub_group_size;
+  /* Multi-row steps: step g updates rows g + kStride * r, r < kRowsPerStep, and
+   * sub_group_row_sums leaves row r's total on lanes [r * kStride, (r + 1) * kStride). Lane l
+   * works on row g + kStride * (l / kStride), which is its output row l when g == l % kStride:
+   * no output shuffle. Other tiles go row by row. */
+  constexpr int kRowsPerStep =
+      v_dim_per_sg == sub_group_size && window == v_dim_per_sg ? kMtpRowMajorRowsPerStep : 1;
+  constexpr int kStride = sub_group_size / kRowsPerStep;
+  static_assert(sub_group_size % kRowsPerStep == 0, "whole steps per SG16 batch");
 
   auto item = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
   auto sg = item.get_sub_group();
@@ -1307,8 +1327,10 @@ CUTE_DEVICE void mtp_row_major_kernel(
     load_row(j, j);
   }
 
-  // v of every token: lane l holds row 16 w + l of word w.
-  constexpr int kVWords = (v_dim_per_sg + sub_group_size - 1) / sub_group_size;
+  // v of every token: lane l holds row 16 w + l of word w (multi-row steps: row
+  // g + kStride * (l / kStride) of step g).
+  constexpr int kVWords = kRowsPerStep > 1 ? kStride
+                                           : (v_dim_per_sg + sub_group_size - 1) / sub_group_size;
   float v_rows[kTokens][kVWords];
   CUTE_UNROLL
   for (int t = 0; t < kTokens; ++t) {
@@ -1316,9 +1338,14 @@ CUTE_DEVICE void mtp_row_major_kernel(
                             static_cast<int64_t>(vh) * head_v_dim + row_base;
     CUTE_UNROLL
     for (int word = 0; word < kVWords; ++word) {
-      v_rows[t][word] =
-          lane_has_row ? to_float(p.v[vo_base + static_cast<int64_t>(word * sub_group_size) + sg_local_id])
-                       : 0.0f;
+      if constexpr (kRowsPerStep > 1) {
+        v_rows[t][word] = to_float(p.v[vo_base + word + kStride * (sg_local_id / kStride)]);
+      } else {
+        v_rows[t][word] = lane_has_row ? to_float(p.v[vo_base +
+                                                      static_cast<int64_t>(word * sub_group_size) +
+                                                      sg_local_id])
+                                       : 0.0f;
+      }
     }
   }
   // Row row_offset's v at token t, the same value on every lane.
@@ -1423,58 +1450,118 @@ CUTE_DEVICE void mtp_row_major_kernel(
     }
   }
 
-  /* Row by row: kTokens updates (pred = alpha * S @ k; S = alpha * S + beta * (v - pred) (X) k;
-   * o = S @ q), the row's store, the load of the row one window ahead. Lane l keeps o of row
-   * 16 b + l until its SG16 batch of rows is complete. */
-  float o_mine[kTokens];
-  /* One instance per row, by a pack expansion: a loop this long is only partly unrolled, and a
-   * run-time row index moves the window out of registers into private memory. */
-  auto update_row = [&](auto row_tag) {
-    constexpr int j = decltype(row_tag)::value;
-    float (&s)[kBucket] = S_win[j % window];
-    CUTE_UNROLL
-    for (int t = 0; t < kTokens; ++t) {
-      float dot = 0.0f;
-      CUTE_UNROLL
-      for (int i = 0; i < kBucket; ++i) {
-        dot += s[i] * k_reg[t][i];
-      }
-      const float pred = alpha[t] * sycl::reduce_over_group(sg, dot, sycl::plus<>());
-      const float w = beta[t] * (v_of(t, j) - pred);
-      CUTE_UNROLL
-      for (int i = 0; i < kBucket; ++i) {
-        s[i] = alpha[t] * s[i] + w * k_reg[t][i];
-      }
-      dot = 0.0f;
-      CUTE_UNROLL
-      for (int i = 0; i < kBucket; ++i) {
-        dot += s[i] * q_reg[t][i];
-      }
-      const float o = sycl::reduce_over_group(sg, dot, sycl::plus<>());
-      // The batch's first row initializes every lane.
-      if (j % sub_group_size == 0 || sg_local_id == j % sub_group_size) {
-        o_mine[t] = o;
-      }
-    }
-    if (commit) {
-      using namespace cute;
-      const size_t s_off = static_cast<size_t>(row_base + j) * head_k_dim + k_col0;
-      copy(StoreAtom{}, make_tensor(make_rmem_ptr(s), Layout<Int<kBucket>>{}),
-           make_tensor(make_gmem_ptr(out_base + s_off), Layout<Int<kBucket>>{}));
-    }
-    if (j + window < v_dim_per_sg) {
-      load_row(j % window, j + window);
-    }
-    if (j % sub_group_size == kBatchRows - 1) {
+  if constexpr (kRowsPerStep > 1) {
+    float o_lane[kTokens];
+    auto update_step = [&](auto step_tag) {
+      constexpr int g = decltype(step_tag)::value;
       CUTE_UNROLL
       for (int t = 0; t < kTokens; ++t) {
-        store_out(seq_bos + t, j - (kBatchRows - 1), o_mine[t]);
+        float dots[kRowsPerStep];
+        CUTE_UNROLL
+        for (int r = 0; r < kRowsPerStep; ++r) {
+          dots[r] = 0.0f;
+          CUTE_UNROLL
+          for (int i = 0; i < kBucket; ++i) {
+            dots[r] += S_win[g + kStride * r][i] * k_reg[t][i];
+          }
+        }
+        const float pred = alpha[t] * sub_group_row_sums(sg, dots);
+        const float w_lane = beta[t] * (v_rows[t][g] - pred);
+        CUTE_UNROLL
+        for (int r = 0; r < kRowsPerStep; ++r) {
+          const float w = sycl::group_broadcast(sg, w_lane, r * kStride);
+          CUTE_UNROLL
+          for (int i = 0; i < kBucket; ++i) {
+            S_win[g + kStride * r][i] = alpha[t] * S_win[g + kStride * r][i] + w * k_reg[t][i];
+          }
+        }
+        CUTE_UNROLL
+        for (int r = 0; r < kRowsPerStep; ++r) {
+          dots[r] = 0.0f;
+          CUTE_UNROLL
+          for (int i = 0; i < kBucket; ++i) {
+            dots[r] += S_win[g + kStride * r][i] * q_reg[t][i];
+          }
+        }
+        const float o = sub_group_row_sums(sg, dots);
+        // The first step initializes every lane.
+        if (g == 0 || sg_local_id % kStride == g) {
+          o_lane[t] = o;
+        }
       }
+      if (commit) {
+        using namespace cute;
+        CUTE_UNROLL
+        for (int r = 0; r < kRowsPerStep; ++r) {
+          const size_t s_off =
+              static_cast<size_t>(row_base + g + kStride * r) * head_k_dim + k_col0;
+          copy(StoreAtom{},
+               make_tensor(make_rmem_ptr(S_win[g + kStride * r]), Layout<Int<kBucket>>{}),
+               make_tensor(make_gmem_ptr(out_base + s_off), Layout<Int<kBucket>>{}));
+        }
+      }
+    };
+    [&]<int... kSteps>(std::integer_sequence<int, kSteps...>) {
+      (update_step(std::integral_constant<int, kSteps>{}), ...);
+    }(std::make_integer_sequence<int, kStride>{});
+    CUTE_UNROLL
+    for (int t = 0; t < kTokens; ++t) {
+      store_out(seq_bos + t, 0, o_lane[t]);
     }
-  };
-  [&]<int... kRows>(std::integer_sequence<int, kRows...>) {
-    (update_row(std::integral_constant<int, kRows>{}), ...);
-  }(std::make_integer_sequence<int, v_dim_per_sg>{});
+  } else {
+    /* Row by row: kTokens updates (pred = alpha * S @ k; S = alpha * S + beta * (v - pred) (X) k;
+     * o = S @ q), the row's store, the load of the row one window ahead. Lane l keeps o of row
+     * 16 b + l until its SG16 batch of rows is complete. */
+    float o_mine[kTokens];
+    /* One instance per row, by a pack expansion: a loop this long is only partly unrolled, and a
+     * run-time row index moves the window out of registers into private memory. */
+    auto update_row = [&](auto row_tag) {
+      constexpr int j = decltype(row_tag)::value;
+      float (&s)[kBucket] = S_win[j % window];
+      CUTE_UNROLL
+      for (int t = 0; t < kTokens; ++t) {
+        float dot = 0.0f;
+        CUTE_UNROLL
+        for (int i = 0; i < kBucket; ++i) {
+          dot += s[i] * k_reg[t][i];
+        }
+        const float pred = alpha[t] * sycl::reduce_over_group(sg, dot, sycl::plus<>());
+        const float w = beta[t] * (v_of(t, j) - pred);
+        CUTE_UNROLL
+        for (int i = 0; i < kBucket; ++i) {
+          s[i] = alpha[t] * s[i] + w * k_reg[t][i];
+        }
+        dot = 0.0f;
+        CUTE_UNROLL
+        for (int i = 0; i < kBucket; ++i) {
+          dot += s[i] * q_reg[t][i];
+        }
+        const float o = sycl::reduce_over_group(sg, dot, sycl::plus<>());
+        // The batch's first row initializes every lane.
+        if (j % sub_group_size == 0 || sg_local_id == j % sub_group_size) {
+          o_mine[t] = o;
+        }
+      }
+      if (commit) {
+        using namespace cute;
+        const size_t s_off = static_cast<size_t>(row_base + j) * head_k_dim + k_col0;
+        copy(StoreAtom{}, make_tensor(make_rmem_ptr(s), Layout<Int<kBucket>>{}),
+             make_tensor(make_gmem_ptr(out_base + s_off), Layout<Int<kBucket>>{}));
+      }
+      if (j + window < v_dim_per_sg) {
+        load_row(j % window, j + window);
+      }
+      if (j % sub_group_size == kBatchRows - 1) {
+        CUTE_UNROLL
+        for (int t = 0; t < kTokens; ++t) {
+          store_out(seq_bos + t, j - (kBatchRows - 1), o_mine[t]);
+        }
+      }
+    };
+    [&]<int... kRows>(std::integer_sequence<int, kRows...>) {
+      (update_row(std::integral_constant<int, kRows>{}), ...);
+    }(std::make_integer_sequence<int, v_dim_per_sg>{});
+  }
 }
 
 template <typename T, typename GatePolicy, class Tile, int kTokens,
@@ -1523,6 +1610,12 @@ constexpr int64_t mtp_chunk_f32_max_heads(int tokens) {
                        : std::numeric_limits<int64_t>::max();
 }
 
+/* The fp32 chunk form on DPAS (mtp_chunk_kernel with an fp32 state): the head limit per token
+ * count up to which it takes the launch from the vector form above (0: never). */
+constexpr int64_t mtp_chunk_dpas_f32_max_heads(int tokens) {
+  return tokens == 7 ? 128 : 0;
+}
+
 template <typename T, typename GatePolicy, class Tile, int kTokens>
 struct MtpChunkF32Kernel {
   RecurrentParams<T, float, typename GatePolicy::GateT, typename GatePolicy::DtBiasT> p;
@@ -1556,8 +1649,8 @@ void launch_mtp_chunk_f32(
                       MtpChunkF32Kernel<T, GatePolicy, Tile, kTokens>{p});
 }
 
-/* MTP over a bf16 state in chunk form (xe35_recurrent_gated_delta_rule_mtp_chunk.hpp): one
- * work-group per v-head, a 16-row state block per sub-group. */
+/* MTP over a bf16 or fp32 state in chunk form (xe35_recurrent_gated_delta_rule_mtp_chunk.hpp):
+ * one work-group per v-head, a 16-row state block per sub-group. */
 using DecodeTileMtpChunk = MtpChunkTile<128, 1, 256>;
 /* L1-only state loads: no L2 allocation, so the launch evicts no dirty lines of other kernels. */
 using DecodeTileMtpChunkStateL1 = MtpChunkTile<128, 1, 256, cute::XeLoadCachePolicy::kCA_UC_UC>;
@@ -1574,13 +1667,14 @@ static constexpr cute::XeStoreCachePolicy kMtpChunkShortStateStore =
 using DecodeTileMtpChunkRowBlocksStateL1 =
     MtpChunkTile<64, 2, 512, cute::XeLoadCachePolicy::kCA_UC_UC>;
 using DecodeTileMtpChunkRowBlocks = MtpChunkTile<64, 2, 512>;
+using DecodeTileMtpChunkF32 = MtpChunkTile<128, 1, 512, cute::XeLoadCachePolicy::kCA_UC_UC>;
 static constexpr int64_t kMtpChunkRowBlocksMinHeads = 192;
 
-template <typename T, typename GatePolicy, int kChunk, class Tile, bool kIdentitySlots,
-          bool kZeroInit,
+template <typename T, typename StateT, typename GatePolicy, int kChunk, class Tile,
+          bool kIdentitySlots, bool kZeroInit,
           cute::XeStoreCachePolicy kStateStorePolicy = cute::XeStoreCachePolicy::kDefault>
 struct RecurrentGdnMtpChunkKernel {
-  RecurrentParams<T, T, typename GatePolicy::GateT, typename GatePolicy::DtBiasT> p;
+  RecurrentParams<T, StateT, typename GatePolicy::GateT, typename GatePolicy::DtBiasT> p;
   int batch_size;
   int block_batches_log2;
 
@@ -1605,12 +1699,12 @@ constexpr int kMtpChunkBlockBatches = 1 << kMtpChunkBlockBatchesLog2;
 constexpr int kMtpChunkBlockMinVHeads = 64;
 constexpr int kMtpChunkBlockMinBatches = 64;
 
-template <typename T, typename GatePolicy, int kChunk, class Tile, bool kIdentitySlots,
-          bool kZeroInit,
+template <typename T, typename StateT, typename GatePolicy, int kChunk, class Tile,
+          bool kIdentitySlots, bool kZeroInit,
           cute::XeStoreCachePolicy kStateStorePolicy = cute::XeStoreCachePolicy::kDefault>
 void launch_mtp_chunk(
     sycl::queue& queue,
-    RecurrentParams<T, T, typename GatePolicy::GateT, typename GatePolicy::DtBiasT> const& p,
+    RecurrentParams<T, StateT, typename GatePolicy::GateT, typename GatePolicy::DtBiasT> const& p,
     const int batch_size) {
   const int num_v_buckets = (p.head_v_dim + Tile::v_dim_per_group - 1) / Tile::v_dim_per_group;
   sycl::range<3> local(1, 1, Tile::group_size);
@@ -1623,8 +1717,8 @@ void launch_mtp_chunk(
       (batch_size >> block_batches_log2) + ((batch_size & (block_batches - 1)) != 0);
   sycl::range<3> global(num_blocks, p.num_v_heads, num_v_buckets * block_batches);
   deepklox::nd_launch(queue, global * local, local,
-                      RecurrentGdnMtpChunkKernel<T, GatePolicy, kChunk, Tile, kIdentitySlots,
-                                                 kZeroInit, kStateStorePolicy>{
+                      RecurrentGdnMtpChunkKernel<T, StateT, GatePolicy, kChunk, Tile,
+                                                 kIdentitySlots, kZeroInit, kStateStorePolicy>{
                           p, batch_size, block_batches_log2});
 }
 
@@ -1795,6 +1889,26 @@ cutlass::Status recurrent_kernel_launcher(
             p.num_spec_tokens >= kMtpChunkF32MinTokens &&
             p.num_spec_tokens <= kMtpChunkF32MaxTokens &&
             heads <= mtp_chunk_f32_max_heads(p.num_spec_tokens);
+        /* The fp32 state on DPAS (xe35_recurrent_gated_delta_rule_mtp_chunk.hpp): 7 tokens up
+         * to mtp_chunk_dpas_f32_max_heads, 64 B aligned q / k bases and state slots, and a q / k
+         * pitch the block-2D loads can hold. */
+        auto base_aligned64 = [](const void* ptr) {
+          return reinterpret_cast<uintptr_t>(ptr) % kMtpChunkBaseAlign == 0;
+        };
+        const bool chunk_dpas_f32 =
+            !capture && p.query_start_loc == nullptr && p.has_initial_state == nullptr &&
+            p.head_k_dim == kMtpChunkHeadDim && p.head_v_dim == kMtpChunkHeadDim &&
+            heads <= mtp_chunk_dpas_f32_max_heads(p.num_spec_tokens) && base_aligned64(p.q) &&
+            base_aligned64(p.k) &&
+            int64_t(p.num_k_heads) * kMtpChunkHeadDim * int64_t(sizeof(T)) <=
+                kMtpChunkMaxQkPitchBytes &&
+            slot_aligned(p.ssm_state, p.ssm_state_stride_0, kMtpChunkBaseAlign) &&
+            slot_aligned(p.ssm_state_in, p.ssm_state_in_stride_0, kMtpChunkBaseAlign);
+        if (chunk_dpas_f32) {
+          launch_mtp_chunk<T, StateT, GatePolicy, kMtpChunkMaxTokens, DecodeTileMtpChunkF32,
+                           kIdentitySlots, false>(queue, p, batch_size);
+          return cutlass::Status::kSuccess;
+        }
         if (chunk_f32) {
           auto run_chunk = [&](auto tokens) {
             constexpr int kTokens = decltype(tokens)::value;
@@ -1910,11 +2024,11 @@ cutlass::Status recurrent_kernel_launcher(
                 if (p.num_spec_tokens > kMtpChunkShortTokens &&
                     heads >= kMtpChunkRowBlocksMinHeads) {
                   if (heads <= kMtpChunkStateL1MaxHeads) {
-                    launch_mtp_chunk<T, GatePolicy, kMtpChunkMaxTokens,
+                    launch_mtp_chunk<T, StateT, GatePolicy, kMtpChunkMaxTokens,
                                      DecodeTileMtpChunkRowBlocksStateL1, kIdentitySlots,
                                      kZeroInit>(queue, p, batch_size);
                   } else {
-                    launch_mtp_chunk<T, GatePolicy, kMtpChunkMaxTokens,
+                    launch_mtp_chunk<T, StateT, GatePolicy, kMtpChunkMaxTokens,
                                      DecodeTileMtpChunkRowBlocks, kIdentitySlots, kZeroInit>(
                         queue, p, batch_size);
                   }
@@ -1924,14 +2038,16 @@ cutlass::Status recurrent_kernel_launcher(
               if (p.num_spec_tokens <= kMtpChunkShortTokens) {
                 constexpr cute::XeStoreCachePolicy kStore =
                     kIdentitySlots ? cute::XeStoreCachePolicy::kDefault : kMtpChunkShortStateStore;
-                launch_mtp_chunk<T, GatePolicy, kMtpChunkShortTokens, DecodeTileMtpChunkStateL1,
-                                 kIdentitySlots, kZeroInit, kStore>(queue, p, batch_size);
+                launch_mtp_chunk<T, StateT, GatePolicy, kMtpChunkShortTokens,
+                                 DecodeTileMtpChunkStateL1, kIdentitySlots, kZeroInit, kStore>(
+                    queue, p, batch_size);
               } else if (heads <= kMtpChunkStateL1MaxHeads) {
-                launch_mtp_chunk<T, GatePolicy, kMtpChunkMaxTokens, DecodeTileMtpChunkStateL1,
-                                 kIdentitySlots, kZeroInit>(queue, p, batch_size);
+                launch_mtp_chunk<T, StateT, GatePolicy, kMtpChunkMaxTokens,
+                                 DecodeTileMtpChunkStateL1, kIdentitySlots, kZeroInit>(
+                    queue, p, batch_size);
               } else {
-                launch_mtp_chunk<T, GatePolicy, kMtpChunkMaxTokens, LargeTile, kIdentitySlots,
-                                 kZeroInit>(queue, p, batch_size);
+                launch_mtp_chunk<T, StateT, GatePolicy, kMtpChunkMaxTokens, LargeTile,
+                                 kIdentitySlots, kZeroInit>(queue, p, batch_size);
               }
               return cutlass::Status::kSuccess;
             }
@@ -2017,8 +2133,28 @@ cutlass::Status recurrent_kernel_launcher(
     }
     return small_tile ? run_mtp(DecodeTileSmall{}) : run_mtp(DecodeTileMtp{});
   } else {
+    // bf16 state d32x4 path: every lane slice (and so every slot base) must be 16 B aligned.
+    auto slots_aligned = [&p](size_t bytes) {
+      return reinterpret_cast<uintptr_t>(p.ssm_state) % bytes == 0 &&
+             (static_cast<size_t>(p.ssm_state_stride_0) * sizeof(StateT)) % bytes == 0;
+    };
+    const bool bf16_hinted = std::is_same_v<StateT, cutlass::bfloat16_t> &&
+                             p.head_k_dim == 128 && slots_aligned(8 * sizeof(StateT));
+    /* In waves of DecodeTileBf16 (one sub-group per v_dim_per_sg state rows): a thin last wave
+     * (more than one, at most 1.5 waves) of whole DecodeTileBf16Rows16 work-groups takes that
+     * tile, which fits in one wave; other thin waves and at most half a wave take the four-row
+     * tile. */
+    const WaveFill fill =
+        bf16_hinted ? wave_fill(heads * ((p.head_v_dim + DecodeTileBf16::v_dim_per_sg - 1) /
+                                         DecodeTileBf16::v_dim_per_sg),
+                                int64_t(xe_core_count_of(queue.get_device())) *
+                                    kSubgroupsPerXeCore128Grf,
+                                kBf16DecodeThinWaveMaxQuarterWaves)
+                    : WaveFill{false, false};
+    const bool rows16 =
+        fill.thin_second_wave && p.head_v_dim % DecodeTileBf16Rows16::v_dim_per_group == 0;
     if constexpr (!kIdentitySlots && std::is_same_v<T, cutlass::bfloat16_t>) {
-      if (try_launch_gdn_decode_slm_rmw<StateT, GatePolicy>(queue, p, batch_size)) {
+      if (!rows16 && try_launch_gdn_decode_slm_rmw<StateT, GatePolicy>(queue, p, batch_size)) {
         return cutlass::Status::kSuccess;
       }
     }
@@ -2066,15 +2202,9 @@ cutlass::Status recurrent_kernel_launcher(
       }
     }
     if constexpr (std::is_same_v<StateT, cutlass::bfloat16_t>) {
-      // d32x4 path: every lane slice (and so every slot base) must be 16 B aligned. A sub-group's
-      // 16 slices are contiguous, 256 B, so they are whole 64 B lines only from a 64 B aligned
-      // slot: the L2-uncached stores need that, the other slots take write-back stores.
-      constexpr size_t kSlice = 8 * sizeof(StateT);
-      auto slots_aligned = [&p](size_t bytes) {
-        return reinterpret_cast<uintptr_t>(p.ssm_state) % bytes == 0 &&
-               (static_cast<size_t>(p.ssm_state_stride_0) * sizeof(StateT)) % bytes == 0;
-      };
-      if (p.head_k_dim == 128 && slots_aligned(kSlice)) {
+      // A sub-group's 16 slices are contiguous, 256 B: whole 64 B lines only from a 64 B
+      // aligned slot. The L2-uncached stores need that, the other slots take write-back stores.
+      if (bf16_hinted) {
         const bool write_back =
             heads <= kBf16L2WriteBackMaxHeads || !slots_aligned(kStateLineBytes);
         // The tile, and the write-back and the L2-uncached messages it takes.
@@ -2084,20 +2214,13 @@ cutlass::Status recurrent_kernel_launcher(
         using WriteBackLookahead =
             std::integral_constant<StateMsg, StateMsg::kL2WriteBackLookahead>;
         using BypassLookahead = std::integral_constant<StateMsg, StateMsg::kL2BypassLookahead>;
-        /* In waves of DecodeTileBf16 (one sub-group per v_dim_per_sg state rows), the four-row
-         * tile wins when it fits in one wave of its own (at most half a wave) and when the
-         * last wave would be thin (more than one, at most 1.5 waves). */
-        const int64_t subgroups = heads * ((p.head_v_dim + DecodeTileBf16::v_dim_per_sg - 1) /
-                                           DecodeTileBf16::v_dim_per_sg);
-        const WaveFill fill =
-            wave_fill(subgroups,
-                      int64_t(xe_core_count_of(queue.get_device())) * kSubgroupsPerXeCore128Grf,
-                      kBf16DecodeThinWaveMaxQuarterWaves);
         // Work-groups of DecodeTileBf16; the lookahead takes whole ones only (the measured shapes).
         const int64_t items =
             heads * ((p.head_v_dim + DecodeTileBf16::v_dim_per_group - 1) /
                      DecodeTileBf16::v_dim_per_group);
-        if (fill.half_wave || fill.thin_second_wave) {
+        if (rows16) {
+          launch_bf16(DecodeTileBf16Rows16{}, WriteBack{}, Bypass{});
+        } else if (fill.half_wave || fill.thin_second_wave) {
           launch_bf16(DecodeTileSmall{}, WriteBack{}, Bypass{});
         } else if (items > kBf16LookaheadMinItems &&
                    p.head_v_dim % DecodeTileBf16::v_dim_per_group == 0) {

@@ -271,8 +271,9 @@ std::string decline_reason(
   }
   if ((conv == nullptr && (!q.is_contiguous() || !k.is_contiguous())) ||
       !v.is_contiguous() || !raw_gate.is_contiguous() ||
-      !raw_beta.is_contiguous() || !output.is_contiguous() ||
-      !dt_bias.is_contiguous()) {
+      !(raw_beta.is_contiguous() ||
+        (conv != nullptr && beta_rows_readable(raw_beta))) ||
+      !output.is_contiguous() || !dt_bias.is_contiguous()) {
     return "activation tensors must be contiguous";
   }
   if (conv != nullptr) {
@@ -340,6 +341,73 @@ bool kda_spans_overlap(const at::Tensor& a, const at::Tensor& b) {
   return spans_overlap(a, b);
 }
 
+void flash_kda_check_checkpoints(
+    const FlashKdaCheckpoints& checkpoints,
+    const at::Tensor& output,
+    const at::Tensor& q,
+    const at::Tensor& k,
+    const at::Tensor& v,
+    const at::Tensor& raw_gate,
+    const at::Tensor& raw_beta,
+    const at::Tensor& a_log,
+    const at::Tensor& dt_bias,
+    const at::Tensor& cu_seqlens,
+    const at::Tensor& state_indices,
+    const at::Tensor& recurrent_state,
+    int64_t batch_size,
+    int64_t num_heads,
+    int64_t head_dim) {
+  const at::Tensor& cs = checkpoints.state;
+  TORCH_CHECK(checkpoints.every > 0 && checkpoints.every % 16 == 0 &&
+                  checkpoints.every <= std::numeric_limits<int32_t>::max(),
+              "checkpoint_every_n_tokens must be a positive multiple of 16 "
+              "that fits in int32");
+  TORCH_CHECK(cs.device() == q.device() && cs.dim() == 4 &&
+                  cs.size(1) == num_heads && cs.size(2) == head_dim &&
+                  cs.size(3) == head_dim &&
+                  cs.scalar_type() == recurrent_state.scalar_type(),
+              "checkpoint_state must be [N, H, V, K] typed like the state");
+  TORCH_CHECK(cs.size(0) <= std::numeric_limits<int32_t>::max() &&
+                  cs.stride(3) == 1 && cs.stride(2) == head_dim &&
+                  cs.stride(1) == head_dim * head_dim,
+              "checkpoint_state must have contiguous [H, V, K] rows");
+  TORCH_CHECK(cs.size(0) <= 1 ||
+                  cs.stride(0) >= num_heads * head_dim * head_dim,
+              "checkpoint_state rows must not overlap");
+  TORCH_CHECK(is_aligned(cs, 64) &&
+                  (cs.stride(0) * cs.element_size()) % 64 == 0,
+              "checkpoint_state base or row stride is not 64-byte aligned");
+  // Conservative: anything inside the span of checkpoint_state (including
+  // the gaps between strided rows) counts as overlapping. The state pool
+  // may share it: only the batch's live slots must stay apart.
+  for (const at::Tensor* t : std::initializer_list<const at::Tensor*>{
+           &output, &q, &k, &v, &raw_gate, &raw_beta, &a_log, &dt_bias,
+           &cu_seqlens, &state_indices, &checkpoints.cu_starts,
+           &checkpoints.indices}) {
+    TORCH_CHECK(!spans_overlap(cs, *t),
+                "checkpoint_state must not overlap out or the inputs");
+  }
+  for (const at::Tensor* t : {&checkpoints.cu_starts, &checkpoints.indices}) {
+    TORCH_CHECK(t->device() == q.device() && t->scalar_type() == at::kInt &&
+                    t->dim() == 1 && t->is_contiguous(),
+                "checkpoint_cu_starts and checkpoint_indices must be "
+                "contiguous int32 vectors on the device");
+  }
+  // Read by every grid point, so no store of this launch may hit them.
+  for (const at::Tensor* t :
+       {&checkpoints.cu_starts, &checkpoints.indices}) {
+    TORCH_CHECK(!spans_overlap(*t, output) &&
+                    !spans_overlap(*t, recurrent_state),
+                "checkpoint_cu_starts and checkpoint_indices must not "
+                "overlap out or the state pool");
+  }
+  TORCH_CHECK(checkpoints.cu_starts.numel() == batch_size + 1,
+              "checkpoint_cu_starts must have B + 1 entries");
+  TORCH_CHECK(checkpoints.indices.numel() <=
+                  std::numeric_limits<int32_t>::max(),
+              "checkpoint_indices has too many entries");
+}
+
 bool flash_kda_xe3(
     sycl::queue& queue,
     at::Tensor& output,
@@ -366,55 +434,10 @@ bool flash_kda_xe3(
   // kda_prefill has already checked the device; only build and input
   // eligibility remain.
   if (checkpoints != nullptr) {
-    const at::Tensor& cs = checkpoints->state;
-    TORCH_CHECK(checkpoints->every > 0 && checkpoints->every % 16 == 0 &&
-                    checkpoints->every <= std::numeric_limits<int32_t>::max(),
-                "checkpoint_every_n_tokens must be a positive multiple of 16 "
-                "that fits in int32");
-    TORCH_CHECK(cs.device() == q.device() && cs.dim() == 4 &&
-                    cs.size(1) == num_heads && cs.size(2) == head_dim &&
-                    cs.size(3) == head_dim &&
-                    cs.scalar_type() == recurrent_state.scalar_type(),
-                "checkpoint_state must be [N, H, V, K] typed like the state");
-    TORCH_CHECK(cs.size(0) <= std::numeric_limits<int32_t>::max() &&
-                    cs.stride(3) == 1 && cs.stride(2) == head_dim &&
-                    cs.stride(1) == head_dim * head_dim,
-                "checkpoint_state must have contiguous [H, V, K] rows");
-    TORCH_CHECK(cs.size(0) <= 1 ||
-                    cs.stride(0) >= num_heads * head_dim * head_dim,
-                "checkpoint_state rows must not overlap");
-    TORCH_CHECK(is_aligned(cs, 64) &&
-                    (cs.stride(0) * cs.element_size()) % 64 == 0,
-                "checkpoint_state base or row stride is not 64-byte aligned");
-    // Conservative: anything inside the span of checkpoint_state (including
-    // the gaps between strided rows) counts as overlapping. The state pool
-    // may share it: only the batch's live slots must stay apart.
-    for (const at::Tensor* t : std::initializer_list<const at::Tensor*>{
-             &output, &q, &k, &v, &raw_gate, &raw_beta, &a_log, &dt_bias,
-             &cu_seqlens, &state_indices, &checkpoints->cu_starts,
-             &checkpoints->indices}) {
-      TORCH_CHECK(!spans_overlap(cs, *t),
-                  "checkpoint_state must not overlap out or the inputs");
-    }
-    for (const at::Tensor* t : {&checkpoints->cu_starts, &checkpoints->indices}) {
-      TORCH_CHECK(t->device() == q.device() && t->scalar_type() == at::kInt &&
-                      t->dim() == 1 && t->is_contiguous(),
-                  "checkpoint_cu_starts and checkpoint_indices must be "
-                  "contiguous int32 vectors on the device");
-    }
-    // Read by every grid point, so no store of this launch may hit them.
-    for (const at::Tensor* t :
-         {&checkpoints->cu_starts, &checkpoints->indices}) {
-      TORCH_CHECK(!spans_overlap(*t, output) &&
-                      !spans_overlap(*t, recurrent_state),
-                  "checkpoint_cu_starts and checkpoint_indices must not "
-                  "overlap out or the state pool");
-    }
-    TORCH_CHECK(checkpoints->cu_starts.numel() == batch_size + 1,
-                "checkpoint_cu_starts must have B + 1 entries");
-    TORCH_CHECK(checkpoints->indices.numel() <=
-                    std::numeric_limits<int32_t>::max(),
-                "checkpoint_indices has too many entries");
+    flash_kda_check_checkpoints(*checkpoints, output, q, k, v, raw_gate,
+                                raw_beta, a_log, dt_bias, cu_seqlens,
+                                state_indices, recurrent_state, batch_size,
+                                num_heads, head_dim);
   }
   const bool fused =
       runs_fused(queue, mode, batch_size, num_tokens, num_heads,
@@ -560,6 +583,8 @@ bool flash_kda_xe3(
       conv.x_stride = conv_params->x_stride;
       conv.has_init = conv_params->has_init;
       conv.beta_bf16 = raw_beta.scalar_type() == at::kBFloat16;
+      conv.beta_stride = static_cast<int>(
+          raw_beta.size(0) <= 1 ? num_heads : raw_beta.stride(0));
       // K1 reads the conv halo through the same slot: skip sequences whose
       // slot lies outside either pool.
       p.num_slots = static_cast<int>(

@@ -3,7 +3,6 @@
 
 import torch
 
-from . import _C
 
 
 def ple_gate(
@@ -20,7 +19,7 @@ def ple_gate(
     Key/value may have padded rows but need unit inner strides. Hidden states
     and all three norm weights must be contiguous.
     """
-    return _C.ple_gate(
+    return torch.ops.deepklox.ple_gate(
         key,
         value,
         hidden,

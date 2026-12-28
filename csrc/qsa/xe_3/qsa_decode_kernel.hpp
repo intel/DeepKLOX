@@ -40,16 +40,22 @@ inline constexpr int kDecodeGrfSize = 512;
 
 // LOCAL: local partitions per work-group (1, 2, 4, 8 or 16).  Blocks: the
 // selection holds compression blocks (BlockSelection).  ElementKV: bf16 or
-// e4m3 K/V cache.
+// e4m3 K/V cache.  SingleSlice: keep all 12 bf16 heads in one sub-group so K/V
+// are read once per partition instead of twice across two 6-head slices.
 template <int HeadGroupNum, int LOCAL, bool FastDiv = false,
           bool Blocks = false, class ElementKV = cutlass::bfloat16_t,
-          bool ShortK = false, bool WideK = false>
+          bool ShortK = false, bool WideK = false, bool SingleSlice = false>
 class qsa_decode_kernel_t {
 public:
   static constexpr int HEADS_PER_SG =
-      HeadGroupNum == 3
-          ? 3
-          : ((HeadGroupNum == 4 || HeadGroupNum == 8) ? 4 : kDecodeHeadsPerSg);
+      (SingleSlice && HeadGroupNum == 12 &&
+       std::is_same_v<ElementKV, cutlass::bfloat16_t>)
+          ? 12
+          : (HeadGroupNum == 3
+                 ? 3
+                 : ((HeadGroupNum == 4 || HeadGroupNum == 8)
+                        ? 4
+                        : kDecodeHeadsPerSg));
   static_assert(HeadGroupNum % HEADS_PER_SG == 0);
   using Attn = RowAttn<HEADS_PER_SG, ElementKV>;
   static constexpr int T = kTileTokens;
@@ -290,8 +296,10 @@ template <int HeadGroupNum, int LOCAL, bool Blocks, class ElementKV>
 void launch_decode(const QsaSparseAttnParams &p) {
   if constexpr (HeadGroupNum == 12 &&
                 std::is_same_v<ElementKV, cutlass::bfloat16_t>) {
-    if (p.rows == 40 && p.num_kv_heads == 1 && p.page_shift < 0) {
-      using Kernel = qsa_decode_kernel_t<HeadGroupNum, LOCAL, true, Blocks>;
+    if (p.rows == 40 && p.num_kv_heads == 1 && p.page_shift < 0 &&
+        (LOCAL != 8 || p.single_slice)) {
+      using Kernel = qsa_decode_kernel_t<HeadGroupNum, LOCAL, true, Blocks,
+                                         ElementKV, false, false, LOCAL == 8>;
       typename Kernel::Params fast{};
       if constexpr (Blocks)
         fast = static_cast<const QsaSparseAttnBlockParams &>(p);
@@ -302,6 +310,18 @@ void launch_decode(const QsaSparseAttnParams &p) {
       fast.page_divisor_shift = divmod.shift_right;
       launch_kernel<Kernel, kDecodeGrfSize>(
           fast, compat::dim3(p.rows, p.num_kv_heads, p.n_splits),
+          Kernel::SharedStorageSize);
+      return;
+    }
+  }
+  if constexpr (HeadGroupNum == 12 && LOCAL == 8 &&
+                std::is_same_v<ElementKV, cutlass::bfloat16_t>) {
+    if (p.single_slice) {
+      using Kernel = qsa_decode_kernel_t<HeadGroupNum, LOCAL, false, Blocks,
+                                         ElementKV, false, false, true>;
+      launch_kernel<Kernel, kDecodeGrfSize>(
+          static_cast<const typename Kernel::Params &>(p),
+          compat::dim3(p.rows, p.num_kv_heads, p.n_splits),
           Kernel::SharedStorageSize);
       return;
     }

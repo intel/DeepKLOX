@@ -4,7 +4,6 @@ from typing import Optional, Tuple
 
 import torch
 
-from . import _C
 
 
 def kpool_fwht_quant_fp8(q: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
@@ -17,7 +16,7 @@ def kpool_fwht_quant_fp8(q: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
     Returns:
         ``(q_fp8 [rows, 128] float8_e4m3fn, q_scale [rows, 1] float32)``.
     """
-    return _C.kpool_fwht_quant_fp8(q)
+    return torch.ops.deepklox.kpool_fwht_quant_fp8(q)
 
 
 def kpool_compress_and_write_cache(
@@ -52,7 +51,7 @@ def kpool_compress_and_write_cache(
         ``(compressed_k, compressed_scale)`` when ``return_compressed``, else
         ``None``.
     """
-    k, s = _C.kpool_compress_and_write_cache(
+    k, s = torch.ops.deepklox.kpool_compress_and_write_cache(
         kv_cache,
         slot_k,
         slot_score,
@@ -98,7 +97,7 @@ def kpool_compress_prefill_and_write_cache(
         pool_size: tokens per pool.
         round_scale: use a power-of-two (ue8m0) scale.
     """
-    _C.kpool_compress_prefill_and_write_cache(
+    torch.ops.deepklox.kpool_compress_prefill_and_write_cache(
         kv_cache, key, gate_score, ape, slot_mapping, pool_size, round_scale
     )
 
@@ -123,7 +122,7 @@ def kpool_seed_tail_cache(
             ``[0, num_blocks * kpool)``.
         kpool: tokens per pool.
     """
-    _C.kpool_seed_tail_cache(tail_kv_cache, key, gate_score, tslot, kpool)
+    torch.ops.deepklox.kpool_seed_tail_cache(tail_kv_cache, key, gate_score, tslot, kpool)
 
 
 def kpool_decode_update_and_write_cache(
@@ -168,7 +167,7 @@ def kpool_decode_update_and_write_cache(
         pool_size: tokens per pool.
         round_scale: use a power-of-two (ue8m0) scale.
     """
-    _C.kpool_decode_update_and_write_cache(
+    torch.ops.deepklox.kpool_decode_update_and_write_cache(
         kv_cache,
         tail_kv_cache,
         tail_slot_mapping,
@@ -200,4 +199,4 @@ def kpool_expand_pools_and_append_tail(
     Returns:
         ``[rows, n_groups * pool_size + pool_size - 1]`` int32, -1 where unset.
     """
-    return _C.kpool_expand_pools_and_append_tail(pool_ids, seq_lens, pool_size)
+    return torch.ops.deepklox.kpool_expand_pools_and_append_tail(pool_ids, seq_lens, pool_size)

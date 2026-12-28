@@ -14,7 +14,7 @@ For the Python API, fusions, and general limitations, see [docs/gdn.md](../../..
 | Upstreamable Xe3P CuTe atoms | `csrc/gdn/xe_3/v2/cute_ext/*.hpp` | 5 files | — | — | Shared by Prefill & StepDpas |
 | Shared gate math | `csrc/gdn/xe_3/v2/gdn_gate_math.hpp` | 43 | — | — | Shared by all 5 kernels |
 | Shared prefill helpers | `csrc/gdn/xe_3/v2/gdn_prefill_common.hpp` | 1,021 | — | — | Shared by all 3 prefill kernels |
-| Prefill SmallBatch (P1+P2) | `csrc/gdn/xe_3/v2/gdn_prefill_smallbatch.hpp` | 806 | 512 | 96 KiB / 0 B | `B*HK <= X/2`, `L >= 256`, `G=3`, `D=128` |
+| Prefill SmallBatch (P1+P2) | `csrc/gdn/xe_3/v2/gdn_prefill_smallbatch.hpp` (+ `gdn_prefill_smallbatch_ckpt_xe3.cpp`) | 845 + 72 | 512 | 96 KiB / 0 B | `B*HK < X/2` (`<= X/3` and `B=1` or eager host offsets with 64 B-aligned checkpoints), `L >= 256`, `G=3`, `D=128` |
 | Prefill MidBatch (`VS=1,2`) | `csrc/gdn/xe_3/v2/gdn_prefill_midbatch.hpp` | 890 | 512 | 182.0 KiB | `X/2 <= B*HK < 3X/4` (`L>=256`) or `B*HK >= 3X/4` (`64<=L<1024`) |
 | Prefill FullChip (16C+16P) | `csrc/gdn/xe_3/v2/gdn_prefill_fullchip.hpp` | 830 | 512 | 183.9 KiB (`G=2`) / 214.5 KiB (`G=3`) | `G=3` (`B*HK>=3X/4, L>=1024`) & even `G=2,4,8,...` (`VS=1,2`, `u>=X/4, L>=128`) |
 | Decode (`T=1`) | `csrc/gdn/xe_3/v2/gdn_decode_slm_rmw.hpp` | 413 | 192 | 1.6 KiB | `T=1`, `K=128`, `V%32==0`, `B*HV >= 4X` |
@@ -57,23 +57,29 @@ upstream-ready headers live under `csrc/gdn/xe_3/v2/cute_ext/` in
 
 ### Prefill (`csrc/gdn/xe_3/gdn_prefill_xe3.cpp`)
 
-For `K = 128`, `V = 128`, no checkpoints, 64 B-aligned state and Q/K/V, and a
-16 B-aligned output. `X` is the device's Xe-core count (`xe_core_count_of`), queried at run
-time; the persistent grids take one WG per Xe-core:
+For `K = 128`, `V = 128`, 64 B-aligned state and Q/K/V, and a 16 B-aligned
+output. FullChip and MidBatch run without checkpoints; SmallBatch also stores
+64 B-aligned FlashInfer-layout checkpoints (fp32 or bf16 rows). `X` is the
+device's Xe-core count (`xe_core_count_of`), queried at run time; the
+persistent grids take one WG per Xe-core:
 
 **`G = 3` (`HV = 3 * HK`, e.g. Qwen3.5-27B/122B, Qwen3.8-Flash-Next):**
 1. **FullChip (`G = 3`)** (`GdnPrefillFullChipKernel<StateT, 3, 1>`):
-   `B * HK >= 3X/4` and `eff_max_len >= 1024`. Grid = `min(B * HK, X)` persistent WGs (1 WG/XeCore).
+   `B * HK >= 3X/4` and `eff_max_len >= 1024` (no checkpoints). Grid = `min(B * HK, X)` persistent WGs (1 WG/XeCore).
 2. **MidBatch (`VSplits = 2`)** (`GdnPrefillMidBatchKernel<StateT, 3, 2>`):
-   `X/2 <= B * HK < 3X/4` and `eff_max_len >= 256`. Grid = `min(B * HK * 2, X)` WGs.
+   `X/2 <= B * HK < 3X/4` and `eff_max_len >= 256` (no checkpoints). Grid = `min(B * HK * 2, X)` WGs.
 3. **MidBatch (`VSplits = 1`)** (`GdnPrefillMidBatchKernel<StateT, 3, 1>`):
    `B * HK >= 3X/4` and `64 <= eff_max_len < 1024`, and `B * HK <= X` (one round)
-   below `eff_max_len = 256`. Grid = `min(B * HK, X)` WGs.
+   below `eff_max_len = 256` (no checkpoints). Grid = `min(B * HK, X)` WGs.
 4. **SmallBatch** (`GdnPrefillSmallBatchP1Kernel` + `GdnPrefillSmallBatchP2Kernel`):
-   `B * HK <= X/2` and `eff_max_len >= 256`. The chunk window holds at most 3/2 of the
-   device's L2 (`l2_bytes_of`).
+   `B * HK < X/2` (or `3 * B * HK <= X` and `B = 1` or eager `cu_seqlens_cpu`,
+   one P2 wave of `6 * B * HK <= 2 * X` WGs with exact window sizing, when
+   checkpoints are requested) and `eff_max_len >= 256`, with or without
+   64 B-aligned state checkpoints (checkpointed P2 instances live in their own
+   TU, `gdn_prefill_smallbatch_ckpt_xe3.cpp`). The chunk window holds at most
+   3/2 of the device's L2 (`l2_bytes_of`).
 
-**Even `G` (`HV % (2 * HK) == 0`, i.e. `G = 2, 4, 8, ...` — Qwen3.5-9B/35B, Qwen3-Next-80B, Qwen3.5-397B, Kimi-Linear), with `u = B * (HV / 2)` 2-V-head work units (`n_vgroups = G / 2` WGs per K-head):**
+**Even `G` (`HV % (2 * HK) == 0`, i.e. `G = 2, 4, 8, ...` — Qwen3.5-9B/35B, Qwen3-Next-80B, Qwen3.5-397B, Kimi-Linear; no checkpoints), with `u = B * (HV / 2)` 2-V-head work units (`n_vgroups = G / 2` WGs per K-head):**
 1. **FullChip (`G = 2, VSplits = 1`)** (`GdnPrefillFullChipKernel<StateT, 2, 1>`):
    `u > X/2` and `eff_max_len >= 128`. Grid = `min(u, X)` persistent WGs.
 2. **FullChip Bridge (`G = 2, VSplits = 2`)** (`GdnPrefillFullChipKernel<StateT, 2, 2>`):
@@ -81,8 +87,9 @@ time; the persistent grids take one WG per Xe-core:
    Grid = `min(u * 2, X)` persistent WGs (one full wave at `u = X/2`).
 
 **Fallback**: all other head dims, unsupported `HV / HK` ratios, checkpointed
-calls, unaligned buffers, short/tiny-batch regimes, or a device that reports
-no Xe-cores or no L2 fall through to the existing chunked/recurrent prefill path.
+calls outside SmallBatch (or with unaligned checkpoint buffers), unaligned
+buffers, short/tiny-batch regimes, or a device that reports no Xe-cores or no
+L2 fall through to the existing chunked/recurrent prefill path.
 
 ### Decode, MTP, and Verify
 
@@ -129,7 +136,7 @@ Each 64-token chunk is processed using the WY reassociation:
    - GEMM 4: `O = G2 * f2 + U @ M^T` (stored to global memory in BF16)
    - GEMM 5: `H = exp(g_last) * H + (U * f3) @ K_VNNI`
 
-### 4.2 SmallBatch (`B * HK <= X/2`, `L >= 256`)
+### 4.2 SmallBatch (`B * HK < X/2`, or `<= X/3` with `B = 1` / eager host offsets for checkpoints; `L >= 256`)
 
 Two-kernel L2-resident windowed pipeline (both **512 GRF**):
 
@@ -137,11 +144,15 @@ Two-kernel L2-resident windowed pipeline (both **512 GRF**):
   window of chunks in parallel across `(seq, hk, win_c)` and writes the
   compact 11,072 B `GdnSlotLayout` slots into an L2-resident torch-allocated
   workspace. Window size is capped so the workspace fits cleanly in L2.
-- **P2 (`GdnPrefillSmallBatchP2Kernel`, 16 SGs, 0 B SLM)**: Each WG owns one
-  `(seq, hv)` pair, splits `V = 128` across 16 SGs (8 V-rows/SG), keeps
-  `H[8]` in FP32 registers across the entire sequence, and streams `K^T`,
-  `Q^T`, `V`, `K_VNNI`, and the L2-resident slots per chunk. Uses shared
-  `load_state_tile_8x128` / `store_state_tile_8x128` helpers.
+- **P2 (`GdnPrefillSmallBatchP2Kernel`, 8 SGs × 2 V-splits, 0 B SLM)**: Each WG
+  owns one `(seq, hv, v_split)` half (`64` V-rows across 8 SGs, 8 V-rows/SG),
+  keeps `H[8]` in FP32 registers across each window, and streams `K^T`, `Q^T`,
+  `V`, `K_VNNI`, and the L2-resident slots per chunk. Uses shared
+  `load_state_tile_8x128` / `store_state_tile_8x128` helpers. Checkpointed
+  calls with 64 B-aligned `state_checkpoints` run the `Ckpt = true` P2
+  instances (compiled in `gdn_prefill_smallbatch_ckpt_xe3.cpp`, supporting
+  both fp32 and bf16 checkpoint rows across single and multiple windows) to
+  store `H[8]` directly from registers at each full-chunk checkpoint boundary.
 
 ### 4.3 MidBatch (`VSplits = 1` or `2`)
 

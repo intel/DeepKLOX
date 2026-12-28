@@ -293,16 +293,22 @@ struct AutoFamily {
   int64_t g1_part_wave_max_tokens = 0;
 };
 inline constexpr AutoFamily kAutoFamilies[] = {
-    // 16 K heads, fused gating.
+    // 16 K heads, either gating.
     {false, 16, 2, true, 0},
     {false, 16, 3, true, 0},
     {false, 16, 8, true, 0},
     {true, 16, 2, true, 0},
     {true, 16, 3, true, 0},
+    {false, 16, 2, false, 0},
+    {false, 16, 3, false, 0},
+    {false, 16, 8, false, 0},
+    {true, 16, 2, false, 0, 0, 0, 0, 1, 8192},
+    {true, 16, 3, false, 0},
     // A bf16 state at ratio 8, up to a mean of 768 tokens and lower on many
     // sequences (kBf16WideRatio*): 4 work-groups repeat each K head's shared
     // work.
     {true, 16, 8, true, 0, 0, 0, 768},
+    {true, 16, 8, false, 0, 0, 0, 768},
     // 8 K heads, ratio 3, either gating.
     {false, 8, 3, true, 0},
     {false, 8, 3, false, 0, 0, 0, 0, 0, 0, 0, 8192},

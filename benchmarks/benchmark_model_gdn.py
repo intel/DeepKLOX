@@ -19,6 +19,11 @@ the next. One row per case: time per model pass and per layer.
                      plain + q/k/v copies)
               gdn    gated_delta_rule_mtp
 
+  any phase  stream per layer: in_proj GEMM, conv, GDN (decode, verify or chunk
+                     prefill), gated RMSNorm, out_proj GEMM; each layer's state
+                     in a pool of --pool-mult x B slots (--ops stream; decode
+                     uses the varlen update, prefill fresh sequences)
+
 "gdn" runs on q/k/v the conv made beforehand. Gating is fused into the GDN
 kernels (raw a/b in). The q/k L2 norm runs in the GDN kernel (--l2norm gdn) or
 in the conv (--l2norm conv; both: each). The fused prefill op takes only the L2
@@ -65,6 +70,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import importlib
 import os
 import sys
 from pathlib import Path
@@ -79,6 +85,7 @@ import torch
 try:
     from benchmarks.gdn_bench_common import (
         SMALL_TENSOR_BYTES,
+        XE3P_CONV_KERNELS,
         Shape,
         blocks,
         conv_backend,
@@ -107,6 +114,7 @@ try:
 except ModuleNotFoundError:
     from gdn_bench_common import (
         SMALL_TENSOR_BYTES,
+        XE3P_CONV_KERNELS,
         Shape,
         blocks,
         conv_backend,
@@ -133,6 +141,7 @@ except ModuleNotFoundError:
         writeback_median,
     )
 import deepklox
+from deepklox import causal_conv1d_varlen, causal_conv1d_varlen_update
 from deepklox.gdn_interface import (
     _prefill_backend,
     causal_conv1d_fn,
@@ -141,8 +150,47 @@ from deepklox.gdn_interface import (
     chunk_gated_delta_rule_with_conv,
     gated_delta_rule_decode,
     gated_delta_rule_mtp,
+    gated_delta_rule_prepare_verify_tensor,
+    gated_delta_rule_verify_state_size,
+    gated_delta_rule_verify,
     prepack_causal_conv1d_weight,
 )
+
+# The serving stack's gated RMSNorm kernel; without it the stream has no norm.
+RMSNormGated = None
+NORM_SOURCE = "none"
+for _module in (
+    "vllm.third_party.flash_linear_attention.ops.layernorm_guard",
+    "vllm.model_executor.layers.fla.ops.layernorm_guard",
+):
+    try:
+        RMSNormGated = importlib.import_module(_module).RMSNormGated
+    except ImportError:
+        continue
+    NORM_SOURCE = _module
+    break
+
+
+def gated_norm(width, dtype, device):
+    """The serving stack's gated RMSNorm over rows of width, or None without it."""
+    if RMSNormGated is None:
+        return None
+    return RMSNormGated(
+        width,
+        eps=1e-6,
+        norm_before_gate=True,
+        device=device,
+        dtype=dtype,
+        activation="silu",
+    )
+
+
+def norm_bytes(n, s, e):
+    """The gated RMSNorm's output and fp32 rstd for n tokens, when it runs."""
+    if RMSNormGated is None:
+        return 0
+    return blocks(n * s.HV * s.V * e, n * s.HV * 4)
+
 
 # The capability check of an Xe3p kernel with no fallback ("causal_conv1d_update
 # on Xe3p supports bf16 x, ..."), a RuntimeError from its TORCH_CHECK.
@@ -184,6 +232,25 @@ def failure(exc):
 # ----------------------------------------------------------------------------
 # Timing
 # ----------------------------------------------------------------------------
+# The gdn group's native conv update, taken for configs the sycl-tla conv kernels
+# do not serve.
+_NATIVE_CONV_KERNEL = "CausalConvUpdateKernel"
+
+
+def _is_conv_kernel(name):
+    return (
+        any(h in name for h in XE3P_CONV_KERNELS)
+        or "CausalConv1d" in name
+        or _NATIVE_CONV_KERNEL in name
+    )
+
+
+def _is_gdn_kernel(name):
+    """The GDN kernels of a stream row: the GDN namespace's, less the conv kernels
+    that live in it."""
+    return "deepklox::gdn::" in name and not _is_conv_kernel(name)
+
+
 def finish(row, fn, args, ntok, timing):
     """Time one pass over the layers: "device" times it with bench_gpu_time into
     median_us / p20_us / p80_us, and per layer per_layer_us / _p20_us / _p80_us;
@@ -220,6 +287,13 @@ def finish(row, fn, args, ntok, timing):
     )
     if row["op"] != "gdn":
         row["conv_backend"] = conv_backend(kernels)
+    if row["op"] == "stream":
+        convs = [k for k, _ in kernels if _is_conv_kernel(k)]
+        if convs and not any(_NATIVE_CONV_KERNEL in k for k in convs):
+            row["conv_backend"] = "sycl-tla"
+    if row["op"] == "stream":
+        row["gdn_kernel_us"] = sum(us for k, us in kernels if _is_gdn_kernel(k)) / n
+        row["conv_kernel_us"] = sum(us for k, us in kernels if _is_conv_kernel(k)) / n
     return row
 
 
@@ -458,6 +532,10 @@ def skip_mem(rows, need_of, args):
 # ----------------------------------------------------------------------------
 def prefill_shape(rows, args, dtype, s, B, S, timing):
     """B sequences of S tokens through every layer."""
+    stream_rows = [r for r in rows if r["op"] == "stream"]
+    rows = [r for r in rows if r["op"] != "stream"]
+    if stream_rows:
+        run_shape(stream_rows, prefill_stream, (args, dtype, s, B, S), timing)
     device = args.device
     T = B * S
     e = torch.finfo(dtype).bits // 8
@@ -564,6 +642,10 @@ def decode_shape(rows, args, dtype, s, B, T, timing):
     state_dtype = getattr(torch, args.state_dtype)
     se = torch.finfo(state_dtype).bits // 8
     plain = T > 1 or args.decode_conv == "plain"
+    stream_rows = [r for r in rows if r["op"] == "stream"]
+    rows = [r for r in rows if r["op"] != "stream"]
+    if stream_rows:
+        run_shape(stream_rows, decode_stream, (args, dtype, s, B, T), timing)
     rows = skip_mem(
         rows,
         lambda r: decode_mem_bytes(args.layers, B, T, s, e, se, r["op"], plain)
@@ -630,6 +712,356 @@ def decode_shape(rows, args, dtype, s, B, T, timing):
     run_norms(rows, layers, conv, gdn, args, B * T, timing)
 
 
+def in_cols_of(args, s):
+    """The in_proj width of a stream row: --in-cols, else the shape's q, k, v,
+    z, b and a columns rounded up to a multiple of 8."""
+    if args.in_cols is not None:
+        return args.in_cols
+    width = 2 * s.H * s.K + 2 * s.HV * s.V + 2 * s.HV
+    return -(-width // 8) * 8  # the conv reads q/k/v rows at a 16-byte stride
+
+
+def prefill_stream_mem_bytes(L, B, S, s, e, se, hidden, in_cols, pool_mult):
+    """Peak device bytes of one prefill stream row: L layers of the gates, the
+    in/out projection weights, the conv and state pools; plus the shared
+    activations, the q/k/v the conv returns, one GDN call's workspace and the
+    gathered initial and final states; the gated RMSNorm's output when it runs."""
+    T = B * S
+    slots = B * pool_mult
+    layer = blocks(
+        T * s.HV * e,
+        T * s.HV * e,
+        T * s.HV * s.V * e,
+        (hidden * in_cols + s.HV * s.V * hidden) * e,
+        s.dim * s.W * e,
+        slots * (s.W - 1) * s.dim * e,
+        slots * s.HV * s.K * s.V * se,
+    )
+    shared = blocks(T * hidden * e, T * in_cols * e, T * hidden * e, T * s.HV * s.V * e)
+    return (
+        L * layer
+        + shared
+        + norm_bytes(T, s, e)
+        + qkv_bytes(T, s, e)
+        + prefill_workspace_bytes(
+            T, B, s, e, False, torch.bfloat16 if se == 2 else torch.float32
+        )
+        + 2 * blocks(B * s.HV * s.K * s.V * se)
+        + SMALL_TENSOR_BYTES
+        + get_l2_flush_size()
+    )
+
+
+def prefill_stream(rows, args, dtype, s, B, S, timing):
+    """The prefill "stream" row: per layer what the model runs around the
+    chunked delta rule: in_proj GEMM, the varlen conv on the q/k/v slices of its
+    output, the gathered (here zero) initial state, chunk_gated_delta_rule
+    with the final state, its write back into the layer's state pool, the gated
+    RMSNorm when the serving stack's kernel is installed and out_proj GEMM. Each
+    layer has its own weights and conv and state pools of pool_mult x B slots,
+    sequence b in slot b x pool_mult. gdn_kernel_us is the chunk kernels' time
+    per layer, conv_kernel_us the conv kernels'."""
+    device = args.device
+    T = B * S
+    e = torch.finfo(dtype).bits // 8
+    state_dtype = getattr(torch, args.state_dtype)
+    se = torch.finfo(state_dtype).bits // 8
+    rows = skip_mem(
+        rows,
+        lambda r: prefill_stream_mem_bytes(
+            args.layers,
+            B,
+            S,
+            s,
+            e,
+            se,
+            args.hidden,
+            in_cols_of(args, s),
+            args.pool_mult,
+        )
+        + writeback_bytes(args),
+        args,
+    )
+    if not rows:
+        return
+    torch.manual_seed(0)
+    mult = args.pool_mult
+    qsl = torch.arange(0, T + 1, S, dtype=torch.int32, device=device)
+    cu = qsl.to(torch.int64)
+    cu_cpu = cu.cpu()
+    slot = torch.arange(B, dtype=torch.int32, device=device) * mult
+    slot_long = slot.to(torch.int64)
+    fresh = torch.zeros(B, dtype=torch.bool, device=device)
+    scale = s.K**-0.5
+    key_width, value_width = s.H * s.K, s.HV * s.V
+    layers = []
+    for _ in range(args.layers):
+        w = torch.randn(s.dim, s.W, dtype=dtype, device=device).mul_(0.3)
+        layers.append(
+            dict(
+                w_tm=prepack_causal_conv1d_weight(w),
+                cstate=conv_state(B * mult, s, s.W - 1, dtype, device),
+                a=torch.randn(T, s.HV, dtype=dtype, device=device).mul_(0.1),
+                b=torch.randn(T, s.HV, dtype=dtype, device=device),
+                A_log=torch.randn(s.HV, device=device).mul_(0.1),
+                dt_bias=torch.randn(s.HV, device=device).mul_(0.1),
+                out=torch.empty(T, s.HV, s.V, dtype=dtype, device=device),
+                pool=torch.zeros(
+                    B * mult, s.HV, s.V, s.K, dtype=state_dtype, device=device
+                ),
+                w_in=torch.randn(
+                    args.hidden, in_cols_of(args, s), dtype=dtype, device=device
+                ).mul_(0.02),
+                w_out=torch.randn(
+                    s.HV * s.V, args.hidden, dtype=dtype, device=device
+                ).mul_(0.02),
+            )
+        )
+    x = torch.randn(T, args.hidden, dtype=dtype, device=device)
+    y_in = torch.empty(T, in_cols_of(args, s), dtype=dtype, device=device)
+    y_out = torch.empty(T, args.hidden, dtype=dtype, device=device)
+    norm = gated_norm(s.V, dtype, device)
+    z = None if norm is None else torch.randn(T * s.HV, s.V, dtype=dtype, device=device)
+
+    def stream():
+        for p in layers:
+            torch.mm(x, p["w_in"], out=y_in)
+            q, k, v = causal_conv1d_varlen(
+                [
+                    y_in[:, :key_width],
+                    y_in[:, key_width : 2 * key_width],
+                    y_in[:, 2 * key_width : 2 * key_width + value_width],
+                ],
+                p["w_tm"],
+                qsl,
+                conv_states=p["cstate"].transpose(-1, -2),
+                cache_indices=slot,
+                has_initial_state=fresh,
+                activation="silu",
+            )
+            init = p["pool"].index_select(0, slot_long).contiguous()
+            init.masked_fill_(~fresh[:, None, None, None], 0)
+            _, final = chunk_gated_delta_rule(
+                q=q.view(T, s.H, s.K),
+                k=k.view(T, s.H, s.K),
+                v=v.view(T, s.HV, s.V),
+                g=p["a"],
+                beta=p["b"],
+                scale=scale,
+                initial_state=init,
+                output_final_state=True,
+                cu_seqlens=cu,
+                cu_seqlens_cpu=cu_cpu,
+                use_qk_l2norm_in_kernel=True,
+                output=p["out"],
+                use_fused_gdn_gating=True,
+                A_log=p["A_log"],
+                dt_bias=p["dt_bias"],
+            )
+            p["pool"].index_copy_(0, slot_long, final)
+            o = p["out"]
+            if norm is not None:
+                o = norm(o.view(T * s.HV, s.V), z=z)
+            torch.mm(o.view(T, s.HV * s.V), p["w_out"], out=y_out)
+
+    for r in rows:
+        r["layer_op"] = "stream" if norm is not None else "stream-nonorm"
+    time_rows(rows, {"stream": stream}, args, T, timing)
+
+
+def stream_mem_bytes(L, B, T, s, e, se, hidden, in_cols, pool_mult):
+    """Peak device bytes of one stream row: L layers of the decode layer's
+    buffers without its state, the in/out projection weights, the scattered
+    conv and state pools and, for MTP, the replay log; plus the shared
+    activations, the q/k/v a conv call returns, its [B, dim] output and the
+    gated RMSNorm's output when it runs."""
+    n = B * T
+    layer = blocks(
+        n * s.dim * e,
+        s.dim * s.W * e,
+        s.dim * s.W * e,
+        B * pool_mult * (s.W - 2 + T) * s.dim * e,
+        n * s.HV * e,
+        n * s.HV * e,
+        n * s.HV * s.V * e,
+        (hidden * in_cols + s.HV * s.V * hidden) * e,
+        B * pool_mult * s.HV * s.K * s.V * se,
+        B * (T - 1) * gated_delta_rule_verify_state_size(s.HV, s.V) * 4 if T > 1 else 0,
+    )
+    shared = blocks(n * hidden * e, n * in_cols * e, n * hidden * e, n * s.HV * s.V * e)
+    return (
+        L * layer
+        + shared
+        + norm_bytes(n, s, e)
+        + qkv_bytes(n, s, e)
+        + blocks(n * s.dim * e)
+        + SMALL_TENSOR_BYTES
+        + get_l2_flush_size()
+    )
+
+
+def decode_stream(rows, args, dtype, s, B, T, timing):
+    """The "stream" row: each layer is what the model runs around GDN, so the
+    GDN kernel sees the cache state the model gives it: in_proj GEMM, the conv
+    update (decode: the varlen update on the q/k/v slices; MTP: the update with
+    the q/k/v split), GDN
+    (decode, or the replay-log verify for T > 1), the gated RMSNorm when the
+    serving stack's kernel is installed, out_proj GEMM. Each layer has its own
+    weights and conv and state pools of pool_mult x B slots with sequence b in
+    slot b * pool_mult, as a serving pool scatters them. gdn_kernel_us is the GDN
+    kernel's own time per layer."""
+    device = args.device
+    e = torch.finfo(dtype).bits // 8
+    state_dtype = getattr(torch, args.state_dtype)
+    se = torch.finfo(state_dtype).bits // 8
+    rows = skip_mem(
+        rows,
+        lambda r: stream_mem_bytes(
+            args.layers,
+            B,
+            T,
+            s,
+            e,
+            se,
+            args.hidden,
+            in_cols_of(args, s),
+            args.pool_mult,
+        )
+        + writeback_bytes(args),
+        args,
+    )
+    if not rows:
+        return
+    torch.manual_seed(0)
+    M, mult = B * T, args.pool_mult
+    scale = s.K**-0.5
+    idx = torch.arange(B, dtype=torch.int32, device=device) * mult
+    # One accepted count per MTP step: the conv rolls back to it, the verify
+    # replays its accepted updates (count - 1).
+    accepted = torch.full((B,), min(3, T), dtype=torch.int32, device=device)
+    layers = []
+    for _ in range(args.layers):
+        p = decode_layer(s, B, T, dtype, state_dtype, device)
+        p["cstate"] = conv_state(B * mult, s, s.W - 2 + T, dtype, device)
+        p["st"] = torch.empty(
+            B * mult, s.HV, s.V, s.K, dtype=state_dtype, device=device
+        ).normal_(0, 0.01)
+        p["w_in"] = torch.randn(
+            args.hidden, in_cols_of(args, s), dtype=dtype, device=device
+        ).mul_(0.02)
+        p["w_out"] = torch.randn(
+            s.HV * s.V, args.hidden, dtype=dtype, device=device
+        ).mul_(0.02)
+        if T > 1:
+            p["vst"] = gated_delta_rule_prepare_verify_tensor(
+                B * (T - 1), s.HV, s.V, device=device
+            )
+        layers.append(p)
+    x = torch.randn(M, args.hidden, dtype=dtype, device=device)
+    y_in = torch.empty(M, in_cols_of(args, s), dtype=dtype, device=device)
+    y_out = torch.empty(M, args.hidden, dtype=dtype, device=device)
+    norm = gated_norm(s.V, dtype, device)
+    z = None if norm is None else torch.randn(M * s.HV, s.V, dtype=dtype, device=device)
+    slots = torch.full((B, T), -1, dtype=torch.int32, device=device)
+    slots[:, 0] = idx
+    log_slots = torch.arange(B * max(T - 1, 1), dtype=torch.int32, device=device).view(
+        B, -1
+    )
+    fill = torch.zeros(B, dtype=torch.int32, device=device)
+    replay = accepted - 1
+
+    key_width, value_width = s.H * s.K, s.HV * s.V
+    qkvz = y_in  # the in_proj output the conv reads
+    q_out = torch.empty(B, 1, s.H, s.K, dtype=dtype, device=device)
+    k_out = torch.empty_like(q_out)
+    v_out = torch.empty(B, 1, s.HV, s.V, dtype=dtype, device=device)
+
+    def conv(p):
+        # As vLLM calls them: decode, the varlen update on the three q/k/v
+        # slices of the projection, writing q/k/v in place; MTP, the update with
+        # the q/k/v split.
+        if T == 1:
+            causal_conv1d_varlen_update(
+                [
+                    qkvz[:, :key_width],
+                    qkvz[:, key_width : 2 * key_width],
+                    qkvz[:, 2 * key_width : 2 * key_width + value_width],
+                ],
+                p["cstate"].transpose(-1, -2),
+                p["w_tm"],
+                conv_state_indices=idx,
+                activation="silu",
+                out=[q_out.view(B, -1), k_out.view(B, -1), v_out.view(B, -1)],
+            )
+            return q_out, k_out, v_out
+        return causal_conv1d_update(
+            qkvz[:, : 2 * key_width + value_width].contiguous().view(B, T, -1),
+            p["cstate"],
+            p["w"],
+            None,
+            "silu",
+            conv_state_indices=idx,
+            num_accepted_tokens=accepted,
+            apply_qkv_split=True,
+            weight_tap_major=p["w_tm"],
+            **s.head_kwargs(),
+        )
+
+    def gdn(p, qkv, num_replay):
+        q, k, v = qkv
+        if T > 1:
+            gated_delta_rule_verify(
+                q,
+                k,
+                v,
+                p["st"],
+                slots,
+                p["A_log"],
+                p["a"],
+                p["dt_bias"],
+                p["b"],
+                output=p["out"],
+                verify_state=p["vst"],
+                log_slots=log_slots,
+                num_replay=num_replay,
+                use_qk_l2norm=True,
+            )
+        else:
+            gated_delta_rule_decode(
+                q=q,
+                k=k,
+                v=v,
+                state=None,
+                scale=scale,
+                output=p["out"],
+                use_qk_l2norm=True,
+                initial_state=p["st"],
+                initial_state_indices=idx,
+                A_log=p["A_log"],
+                a=p["a"],
+                dt_bias=p["dt_bias"],
+                b=p["b"],
+            )
+
+    def stream():
+        for p in layers:
+            torch.mm(x, p["w_in"], out=y_in)
+            gdn(p, conv(p), replay)
+            o = p["out"]
+            if norm is not None:
+                o = norm(o.view(M * s.HV, s.V), z=z)
+            torch.mm(o.view(M, s.HV * s.V), p["w_out"], out=y_out)
+
+    if T > 1:  # fill each layer's replay log; the timed passes replay it
+        for p in layers:
+            torch.mm(x, p["w_in"], out=y_in)
+            gdn(p, conv(p), fill)
+        torch.xpu.synchronize(device)
+    for r in rows:
+        r["layer_op"] = "stream" if norm is not None else "stream-nonorm"
+    time_rows(rows, {"stream": stream}, args, M, timing)
+
+
 # ----------------------------------------------------------------------------
 # Driver
 # ----------------------------------------------------------------------------
@@ -672,6 +1104,8 @@ CSV_FIELDS = [
     "host_us",
     "est_gib",
     "peak_gib",
+    "gdn_kernel_us",
+    "conv_kernel_us",
     "kernels",
     "note",
 ]
@@ -698,8 +1132,10 @@ def base_row(args, phase, op, B, S, s, l2norm):
         layer_op="-",
         state_layout="vllm",
         state_dtype=args.state_dtype,
-        initial_state=args.prefill_initial_state if phase == "prefill" else "-",
-        decode_conv=args.decode_conv if phase == "decode" else "-",
+        initial_state=(
+            args.prefill_initial_state if phase == "prefill" and op != "stream" else "-"
+        ),
+        decode_conv=args.decode_conv if phase == "decode" and op != "stream" else "-",
         conv_backend="-",
     )
 
@@ -717,8 +1153,10 @@ def build_shapes(args, dtype):
                         base_row(args, "prefill", op, B, S, s, n)
                         for n in norms
                         for op in args.ops
+                        if op != "stream" or n == "gdn"
                     ]
-                    yield prefill_shape, (args, dtype, s, B, S), rows
+                    if rows:
+                        yield prefill_shape, (args, dtype, s, B, S), rows
         if args.scenario in ("decode", "all"):
             for T in args.decode_tokens:
                 for B in args.decode_batch_sizes:
@@ -727,8 +1165,10 @@ def build_shapes(args, dtype):
                         base_row(args, phase, op, B, T, s, n)
                         for n in nn
                         for op in args.ops
+                        if op != "stream" or n == "gdn"
                     ]
-                    yield decode_shape, (args, dtype, s, B, T), rows
+                    if rows:
+                        yield decode_shape, (args, dtype, s, B, T), rows
 
 
 def finished(row, timing):
@@ -777,6 +1217,12 @@ def fmt(row):
     op = f" | {row['layer_op']}" if row["layer_op"] != "-" else ""
     conv = f" | conv {row['conv_backend']}" if row["conv_backend"] != "-" else ""
     e2e = f" | {_e2e(row)}" if "e2e_us" in row else ""
+    gk = (
+        f" | gdn kernel {row['gdn_kernel_us']:.2f} us, conv kernel "
+        f"{row['conv_kernel_us']:.2f} us"
+        if "gdn_kernel_us" in row
+        else ""
+    )
     mem = (
         f" | mem {row['peak_gib']:.1f}/{row['est_gib']:.1f} GiB"
         if "peak_gib" in row and "est_gib" in row
@@ -786,7 +1232,7 @@ def fmt(row):
         f"{head}{op} | model {row['median_us']:10.1f} us (p20 {row['p20_us']:.1f}, "
         f"p80 {row['p80_us']:.1f}) | wb {writeback_cell(row['writeback_us'], '7.1f')} us | "
         f"layer {row['per_layer_us']:8.2f} us | "
-        f"{row['mtok_s']:9.3f} Mtok/s{conv}{e2e}{mem}"
+        f"{row['mtok_s']:9.3f} Mtok/s{conv}{gk}{e2e}{mem}"
     )
 
 
@@ -819,9 +1265,22 @@ def main():
         "--ops",
         type=str_list,
         default=["layer", "conv", "gdn"],
-        help="subset of layer,conv,gdn",
+        help="subset of layer,conv,gdn,stream (stream: decode, MTP and prefill rows)",
     )
     p.add_argument("--layers", type=int, default=36, help="model layers")
+    p.add_argument("--hidden", type=int, default=2560, help="stream op: model width")
+    p.add_argument(
+        "--in-cols",
+        type=int,
+        default=None,
+        help="stream op: in_proj output width (default: the shape's q, k, v, z, b, a)",
+    )
+    p.add_argument(
+        "--pool-mult",
+        type=int,
+        default=8,
+        help="stream op: state pool = B x this many slots, sequence b in slot b x this",
+    )
     p.add_argument("--device", default="xpu")
     p.add_argument("--num-k-heads", type=int, default=None)
     p.add_argument("--num-v-heads", type=int_list, default=None, help="Hv list")
@@ -924,12 +1383,18 @@ def main():
             value = getattr(ss, name)
             setattr(args, name, list(value) if isinstance(value, tuple) else value)
     if not args.ops:
-        p.error("--ops needs at least one of layer,conv,gdn")
-    bad = set(args.ops) - {"layer", "conv", "gdn"}
+        p.error("--ops needs at least one of layer,conv,gdn,stream")
+    bad = set(args.ops) - {"layer", "conv", "gdn", "stream"}
     if bad:
         p.error(f"unknown --ops {sorted(bad)}")
+    if "stream" in args.ops and args.l2norm == "conv":
+        p.error("--ops stream needs the L2 norm in GDN: --l2norm gdn or both")
+    if "stream" in args.ops and args.dtype != "bfloat16":
+        p.error("--ops stream runs the model's bf16 conv: --dtype bfloat16")
     for name in (
         "layers",
+        "hidden",
+        "pool_mult",
         "e2e_iters",
         "num_k_heads",
         "head_k_dim",
@@ -947,6 +1412,13 @@ def main():
     ):
         if min(getattr(args, name), default=1) < 1:
             p.error(f"--{name.replace('_', '-')} values must be at least 1")
+    if args.in_cols is not None:
+        qkv = max(
+            2 * args.num_k_heads * args.head_k_dim + hv * args.head_v_dim
+            for hv in args.num_v_heads
+        )
+        if args.in_cols < qkv or args.in_cols % 8:
+            p.error(f"--in-cols must be a multiple of 8 and at least the q/k/v {qkv}")
     if not torch.xpu.is_available():
         raise RuntimeError("XPU device is required")
 
@@ -961,7 +1433,8 @@ def main():
         f"shape_set={args.shape_set} layers={args.layers} gating=fused l2norm={args.l2norm} "
         f"prefill_op={args.prefill_op} "
         f"decode_conv={args.decode_conv} state_dtype={args.state_dtype} "
-        f"prefill_initial_state={args.prefill_initial_state} {bench_mode_line(args)}"
+        f"prefill_initial_state={args.prefill_initial_state} norm={NORM_SOURCE} "
+        f"{bench_mode_line(args)}"
         + (f" e2e_iters={args.e2e_iters}" if args.e2e else "")
     )
 

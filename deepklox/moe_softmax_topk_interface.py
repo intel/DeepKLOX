@@ -4,7 +4,6 @@ from typing import Optional
 
 import torch
 
-from . import _C
 
 
 def moe_softmax_topk(
@@ -15,7 +14,7 @@ def moe_softmax_topk(
     renormalize: bool,
     bias: Optional[torch.Tensor] = None,
 ) -> None:
-    _C.moe_softmax_topk(
+    torch.ops.deepklox.moe_softmax_topk(
         topk_weights,
         topk_indices,
         gating_output,

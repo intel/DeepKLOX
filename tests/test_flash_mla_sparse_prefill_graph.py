@@ -249,5 +249,10 @@ def test_flash_mla_sparse_prefill_graph_replay(feature):
         got = static_out.clone()
         expected = run().clone()
         torch.testing.assert_close(got, expected, atol=0.0, rtol=0.0)
+        if feature == "v41_mxfp8_h64_splitk_decode_b4_k2048":
+            # Repeat with fixed inputs to catch intermittent multi-tile scale errors.
+            for _ in range(32):
+                graph.replay()
+                torch.testing.assert_close(static_out, expected, atol=0.0, rtol=0.0)
     torch.set_default_device("cpu")
     torch.xpu.empty_cache()

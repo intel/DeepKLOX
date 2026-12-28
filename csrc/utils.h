@@ -41,6 +41,10 @@ static inline bool is_cri_sku1(const sycl::queue& queue) {
          dev.get_info<sycl::ext::intel::info::device::device_id>() == 0x674c;
 }
 
+static inline bool is_cri_variant1(const sycl::queue& queue) {
+  return is_cri_sku1(queue);
+}
+
 // Number of Xe cores on the device a queue targets. 
 static inline int query_sm_count(const sycl::queue& queue) {
   const sycl::device dev = queue.get_device();

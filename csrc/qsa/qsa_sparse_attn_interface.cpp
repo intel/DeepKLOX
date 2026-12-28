@@ -68,6 +68,7 @@ struct QsaLaunch {
   int n_splits;     // global partitions (work-groups) per row and KV head
   int local_splits; // partitions inside each work-group (decode)
   bool short_k = false;
+  bool single_slice = false;
   bool forced_override = false;
 };
 
@@ -170,7 +171,7 @@ QsaLaunch split_partitions(int64_t base, int num_tiles, int64_t head_group,
 //   * above 1024 rows or 2048 pairs the prefill kernel.
 QsaLaunch choose_bf16_kernel(int64_t rows, int64_t num_kv_heads, int num_tiles,
                              int64_t head_group, bool sparse_context,
-                             bool block_rows) {
+                             bool deep_sparse, bool block_rows) {
   const int64_t base = rows * num_kv_heads;
   const int slices = head_slices(head_group);
   if (slices == 2 && block_rows && base == 8 && num_tiles >= 64)
@@ -186,6 +187,11 @@ QsaLaunch choose_bf16_kernel(int64_t rows, int64_t num_kv_heads, int num_tiles,
   if ((!sparse_context && base > 80) || rows > 320)
     return decode(16 / slices);
   if (base <= 48 || (!sparse_context && base <= 64)) {
+    if (deep_sparse && slices == 2 && base > 32) {
+      QsaLaunch l = decode(8);
+      l.single_slice = l.local_splits == 8;
+      return l;
+    }
     const int parts = std::min(8, num_tiles);
     const int local =
         slices == 2 && sparse_context
@@ -230,8 +236,8 @@ QsaLaunch choose_fp8_kernel(int64_t rows, int64_t num_kv_heads, int num_tiles,
 // row per request.
 QsaLaunch select_qsa_kernel(bool kv_fp8, bool kv_mxfp4, int64_t rows,
                             int64_t num_kv_heads, int64_t head_group,
-                            int64_t topk, int64_t max_context,
-                            bool block_rows) {
+                            int64_t topk, int64_t max_context, bool block_rows,
+                            int64_t num_requests) {
   QsaLaunch launch;
   if (decode_override(launch)) {
     launch.forced_override = true;
@@ -254,6 +260,16 @@ QsaLaunch select_qsa_kernel(bool kv_fp8, bool kv_mxfp4, int64_t rows,
     // MXFP4 BDPAS kernel targets one full wave (every sub-group slot of every
     // Xe-core in 512-GRF mode).
     const int64_t base = rows * num_kv_heads;
+    // Few KV streams (requests x KV heads; MTP verify rows of one request
+    // share most blocks): the batch is latency-bound, so take one sub-group
+    // per global split (no SLM combine) and about one wave of sub-groups,
+    // merged by qsa_merge_splitkv.
+    if (head_group == 8 && base >= 2 && base <= 64 &&
+        num_requests * num_kv_heads <= 32 && num_tiles >= 32) {
+      const int splits = int(std::min<int64_t>(
+          32, kOneWaveSubgroups / std::max<int64_t>(base, 32)));
+      return {QsaKernel::kDecodeMxfp4, std::min(splits, kMaxSplits), 1};
+    }
     if (base < 32)
       return split_partitions(base, num_tiles, head_group,
                               QsaKernel::kDecodeMxfp4,
@@ -267,8 +283,9 @@ QsaLaunch select_qsa_kernel(bool kv_fp8, bool kv_mxfp4, int64_t rows,
   if (kv_fp8)
     return choose_fp8_kernel(rows, num_kv_heads, num_tiles, head_group,
                              sparse_context);
+  const bool deep_sparse = 4 * topk <= max_context;
   QsaLaunch bf16 = choose_bf16_kernel(rows, num_kv_heads, num_tiles, head_group,
-                                      sparse_context, block_rows);
+                                      sparse_context, deep_sparse, block_rows);
   // TP1's two interleaved KV heads at 65-96 (row, KV head) pairs keep 4 K
   // loads in flight: issuing all 16 first is slower there.
   const int64_t base = rows * num_kv_heads;
@@ -572,11 +589,13 @@ at::Tensor run_sparse_attention(
       kv_fp8, kv_mxfp4, params.rows, params.num_kv_heads,
       params.num_heads / params.num_kv_heads, params.topk,
       int64_t(params.page_table_width) * params.page_size,
-      expansion != nullptr && params.rows == params.num_requests);
+      expansion != nullptr && params.rows == params.num_requests,
+      params.num_requests);
   at::Tensor partial_o, partial_lse;
   params.local_splits = launch.local_splits;
   params.forced_override = launch.forced_override;
   params.short_k = launch.short_k;
+  params.single_slice = launch.single_slice;
   // Above 320 rows the grid runs in several waves, where each sub-group
   // keeps all of a tile's K loads in flight.
   params.wide_k = launch.kernel == QsaKernel::kDecode && params.rows > 320;

@@ -163,6 +163,14 @@ def test_rejects_strided_output():
         moe_softmax_topk(weights, indices, gating, 0, True, None)
 
 
+def test_rejects_softmax_func_outside_int_range():
+    gating = torch.empty(2, 32, dtype=torch.float32, device="xpu")
+    weights = torch.empty(2, 4, dtype=torch.float32, device="xpu")
+    indices = torch.empty(2, 4, dtype=torch.int32, device="xpu")
+    with pytest.raises(RuntimeError, match="softmax_func is out of range"):
+        moe_softmax_topk(weights, indices, gating, 2**32 + 1, False, None)
+
+
 def test_rejects_cpu_output():
     gating = torch.empty(2, 32, dtype=torch.float32, device="xpu")
     weights = torch.empty(2, 4, dtype=torch.float32)

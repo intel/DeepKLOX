@@ -156,6 +156,30 @@ gated_delta_rule_decode(
     const std::string &norm_activation                  // "silu" or "sigmoid"
 );
 
+// Decode causal_conv1d_update (split, no norm) and gated_delta_rule_decode
+// (fused gating, L2 norm) in one call; Xe3p only. Returns {output}.
+std::vector<at::Tensor>
+gated_delta_rule_decode_with_conv(
+    const at::Tensor &x,                                 // [B, dim] or [B, 1, dim]
+    const at::Tensor &weight,                            // [dim, conv_width]
+    const std::optional<at::Tensor> &bias,               // [dim]
+    const std::string &activation,
+    at::Tensor &conv_state,                              // [pool, dim, conv_width - 1], rolled in place
+    const at::Tensor &A_log,                             // [HV]
+    const at::Tensor &a,                                 // [B, 1, HV]
+    const at::Tensor &dt_bias,                           // [HV]
+    const at::Tensor &b,                                 // [B, 1, HV]
+    at::Tensor &initial_state,                           // [pool, HV, V, K], updated in place
+    const at::Tensor &cache_indices,                     // [B], int32: -1 or distinct slots < pool
+    const std::optional<at::Tensor> &out_,               // [B, 1, HV, V]
+    int64_t num_k_heads,
+    int64_t num_v_heads,
+    int64_t head_k_dim,
+    int64_t head_v_dim,
+    double scale,                                        // 0 selects 1 / sqrt(K)
+    const std::optional<at::Tensor> &weight_tap_major    // [conv_width, dim]
+);
+
 
 // ============================================================================
 // MTP Decode: gated_delta_rule_mtp
@@ -239,6 +263,8 @@ gated_delta_rule_mtp(
 // contract.
 //   q, k: [B, T, H, K] bf16 (varlen [1, total, H, K] with cu_seqlens [B + 1])
 //   v, output: [B, T, HV, V] bf16      a, b: [B, T, HV] bf16
+//   Gates: as in decode -- without A_log and dt_bias, a and b are the
+//   precomputed fp32 decay g (exp space) and post-sigmoid beta
 //   state: [pool, HV, V, K] fp32       state_slots: [B, width]
 //   verify_state: [pool, >= gated_delta_rule_verify_state_size()] fp32
 //   log_slots: [B, width - 1]          num_replay: [B]
@@ -252,8 +278,10 @@ int64_t gated_delta_rule_verify_state_size(int64_t num_v_heads,
 at::Tensor
 gated_delta_rule_verify(const at::Tensor &q, const at::Tensor &k,
                         const at::Tensor &v, at::Tensor &state,
-                        const at::Tensor &state_slots, const at::Tensor &A_log,
-                        const at::Tensor &a, const at::Tensor &dt_bias,
+                        const at::Tensor &state_slots,
+                        const std::optional<at::Tensor> &A_log,
+                        const at::Tensor &a,
+                        const std::optional<at::Tensor> &dt_bias,
                         const at::Tensor &b, std::optional<at::Tensor> &out_,
                         const std::optional<at::Tensor> &verify_state,
                         const std::optional<at::Tensor> &log_slots,

@@ -47,52 +47,16 @@ struct GreedyDivmods {
   cutlass::FastDivmod normal_n_tiles, mid_n_tiles, tiny_n_tiles, tiles_per_expert;
 };
 
-// MID MASK: the host's mid decision per M/e, one bit per kMidMaskRowsPerBit rows from
-// kMidMaskFirstM: bit b set = an expert with M in [first + b * rows, first + (b + 1) * rows)
-// runs MID. 128 bits cover M/e 129 to 1152; outside that, never mid. All zero = mid OFF.
-// Four plain uint32 words, not an array, so the mask stays in registers; built from the two
-// 64-bit halves the tables write, avoiding a uint64 member whose alignment would pad the struct.
-inline constexpr int32_t kMidMaskFirstM = 129;
-inline constexpr int32_t kMidMaskRowsPerBit = 8;
-inline constexpr int32_t kMidMaskEndM = kMidMaskFirstM + 128 * kMidMaskRowsPerBit;
-struct MidMask {
-  uint32_t bits_0_to_31 = 0, bits_32_to_63 = 0, bits_64_to_95 = 0, bits_96_to_127 = 0;
-  constexpr MidMask() = default;
-  constexpr MidMask(uint64_t low_half, uint64_t high_half)
-      : bits_0_to_31(static_cast<uint32_t>(low_half)),
-        bits_32_to_63(static_cast<uint32_t>(low_half >> 32)),
-        bits_64_to_95(static_cast<uint32_t>(high_half)),
-        bits_96_to_127(static_cast<uint32_t>(high_half >> 32)) {}
-  constexpr uint64_t low_half() const { return uint64_t{bits_32_to_63} << 32 | bits_0_to_31; }
-  constexpr uint64_t high_half() const { return uint64_t{bits_96_to_127} << 32 | bits_64_to_95; }
-};
-// Unsigned compare also covers M below the first row (M - first wraps). The range check is
-// ANDed in rather than short-circuited, to avoid a branch in the dynamic-M scan.
-CUTE_HOST_DEVICE constexpr bool mid_mask_has(MidMask const &mid_mask, int32_t M) {
-  const uint32_t bit = static_cast<uint32_t>(M - kMidMaskFirstM) / uint32_t{kMidMaskRowsPerBit};
-  const uint32_t low_word = (bit & 32u) ? mid_mask.bits_32_to_63 : mid_mask.bits_0_to_31;
-  const uint32_t high_word = (bit & 32u) ? mid_mask.bits_96_to_127 : mid_mask.bits_64_to_95;
-  const uint32_t word = (bit & 64u) ? high_word : low_word;
-  return ((word >> (bit & 31u)) & static_cast<uint32_t>(bit < 128u)) != 0u;
-}
-
-// Stands in for GreedyGrid::mid_mask on a grid that never reads it (a fixed Tiny / Mid / Normal
-// kind, or a NoMid flavor): converts from MidMask and drops it.
-struct EmptyMidMask {
-  constexpr EmptyMidMask() = default;
-  constexpr EmptyMidMask(MidMask const &) {}
-};
-
-// The kind decision, host and device: Tiny up to tiny_max, else Mid if the mask has M, else Normal.
-CUTE_HOST_DEVICE ExpertKind
-classify_expert(int32_t M, int32_t tiny_max, MidMask const &mid_mask) {
+// The kind decision, host and device: Tiny up to tiny_max, else Mid up to mid_max_m (0 = no Mid),
+// else Normal.
+CUTE_HOST_DEVICE ExpertKind classify_expert(int32_t M, int32_t tiny_max, int32_t mid_max_m) {
   if (M <= 0) {
     return ExpertKind::Empty;
   }
   if (M <= tiny_max) {
     return ExpertKind::Tiny;
   }
-  return mid_mask_has(mid_mask, M) ? ExpertKind::Mid : ExpertKind::Normal;
+  return M <= mid_max_m ? ExpertKind::Mid : ExpertKind::Normal;
 }
 
 // A TINY expert's small-M band tile: its bucket slot (GreedyGrid::tiny_bucket_of_slot) and the tile count.
@@ -210,6 +174,18 @@ struct GreedyTiles {
   }
   // The workgroup's thread count, the same for every bucket.
   static constexpr int kThreads = int(cute::size(Mma<TileId::NormalExpertLargeBucket>{}.get_thr_layout_vmnk()));
+  // SLM floats of the gate/up quant store's stage (moe_store_gate_up_mx_staged): the largest
+  // bucket whose subgroups are under 64 columns wide (one MX group's gate and up), else 0.
+  static constexpr int32_t kQuantStageWords = []<size_t... I>(std::index_sequence<I...>) {
+    int32_t words = 0;
+    ((words = cute::max(words, kBucketN<static_cast<TileId>(I)> /
+                                           int32_t(get<2>(decltype(Mma<static_cast<TileId>(I)>{}.get_thr_layout_vmnk().shape()){})) <
+                                       64
+                                   ? kBucketM<static_cast<TileId>(I)> * kBucketN<static_cast<TileId>(I)>
+                                   : 0)),
+     ...);
+    return words;
+  }(std::make_index_sequence<sizeof...(MmasInTileIdOrder)>{});
 };
 
 // One expert's tiles, decided once from its M (GreedyGrid::expert_tiles): its kind, its grid
@@ -273,8 +249,10 @@ struct GreedyMPlan {
 // time, so only that kind's rules compile in. Each kind tiles N at its large bucket's width; a
 // NORMAL expert's floor (TinyExpertSmallBucket) is narrower and runs its normal-width N tile as
 // tiny-width sub-tiles (GreedyTileScheduler). NoMid (Config::no_mid): a narrow-N flavor without
-// the Mid kind. EqualSplit (kGreedyEqualSplitFor): whether NORMAL experts may take the equal split.
-template <GreedyKind KKind, bool NoMid, bool EqualSplit, class Tiles>
+// the Mid kind. TallMidM (kGreedyTallMidMFor): the tallest Mid limit the host sends above
+// kMidMaxM, 0 for none. EqualSplit (kGreedyEqualSplitFor): whether NORMAL experts may take the
+// equal split.
+template <GreedyKind KKind, bool NoMid, int32_t TallMidM, bool EqualSplit, class Tiles>
 struct GreedyGrid {
   static constexpr GreedyKind kKind = KKind;
   static constexpr bool kHasTinyExperts = KKind == GreedyKind::All || KKind == GreedyKind::Tiny;
@@ -336,24 +314,28 @@ struct GreedyGrid {
                 "a flavor without a Mid kind fills its Mid buckets with the normal tiles");
   static_assert(!NoMid || KKind != GreedyKind::Mid, "a flavor without a Mid kind has no Mid-kind kernel");
 
-  // Only a grid that actually classifies at run time (the All kind, with a Mid kind to classify
-  // into) reads its mid mask; every other grid's member is the empty stand-in (EmptyMidMask), so
-  // there is nothing to copy in by value.
-  static constexpr bool kReadsMidMask = KKind == GreedyKind::All && !NoMid;
-  using MidMaskMember = cute::conditional_t<kReadsMidMask, MidMask, EmptyMidMask>;
+  // The host's default tallest Mid expert (mid_max_m): one large mid tile with 512-wide normal and
+  // 256-wide mid tiles, else 760 rows.
+  static constexpr int32_t kMidMaxM =
+      Tiles::template kBucketN<TileId::NormalExpertLargeBucket> == 512 &&
+              Tiles::template kBucketN<TileId::MidExpertLargeBucket> == 256
+          ? Tiles::template kBucketM<TileId::MidExpertLargeBucket>
+          : 760;
+  // The tallest Mid expert the host may send (mid_max_m is clamped to it).
+  static constexpr int32_t kMidMaxRows = cute::max(kMidMaxM, TallMidM);
 
   int32_t num_experts;
   int32_t normal_n_tiles, mid_n_tiles, tiny_n_tiles;   // each kind's N-tile count
   bool equal_mid_tail;                                 // MID tails take the equal pair
-  MidMaskMember mid_mask;   // by value: four words in registers, only when kReadsMidMask
+  int32_t mid_max_m;                                   // All kind: the tallest Mid expert (0 = no Mid)
 
-  CUTE_HOST_DEVICE GreedyGrid(int32_t experts, int32_t N, int32_t K, MidMask const &mask)
+  CUTE_HOST_DEVICE GreedyGrid(int32_t experts, int32_t N, int32_t K, int32_t mid_max_rows)
       : num_experts(experts),
         normal_n_tiles(n_tiles_of<TileId::NormalExpertLargeBucket>(N)),
         mid_n_tiles(n_tiles_of<TileId::MidExpertLargeBucket>(N)),
         tiny_n_tiles(n_tiles_of<TileId::TinyExpertLargeBucket>(N)),
         equal_mid_tail(deepklox::moe::kernel::equal_mid_tail(experts, N, K)),
-        mid_mask(mask) {}
+        mid_max_m(cute::min(mid_max_rows, kMidMaxRows)) {}
 
   // The expert kind of M. A uniform-M kernel's kind is fixed at compile time.
   CUTE_HOST_DEVICE ExpertKind kind_of(int32_t M) const {
@@ -364,9 +346,9 @@ struct GreedyGrid {
     } else if constexpr (KKind == GreedyKind::Normal) {
       return (M <= 0) ? ExpertKind::Empty : ExpertKind::Normal;
     } else if constexpr (NoMid) {
-      return classify_expert(M, Bands::tiny_max, MidMask{});
+      return classify_expert(M, Bands::tiny_max, 0);
     } else {
-      return classify_expert(M, Bands::tiny_max, mid_mask);
+      return classify_expert(M, Bands::tiny_max, mid_max_m);
     }
   }
 
@@ -511,8 +493,8 @@ struct GreedyGrid {
 
   // expert_tiles(M).tiles() without deciding the buckets: the dynamic-M scan's step, run for every
   // expert the scan passes. Counts m_tiles straight from M instead of building the GreedyMPlan,
-  // which costs more on dynamic-M rows that scan many experts. test_greedy_tile_rules checks it
-  // equals expert_tiles(M).tiles() for every M.
+  // which costs more on dynamic-M rows that scan many experts. Must equal expert_tiles(M).tiles()
+  // for every M.
   CUTE_HOST_DEVICE uint32_t tile_count(int32_t M) const {
     const ExpertKind kind = kind_of(M);
     if (kind == ExpertKind::Empty) {
@@ -745,6 +727,18 @@ CUTE_HOST_DEVICE constexpr int32_t greedy_mix_plan_words(int32_t num_experts) {
 // through two SLM slots used in turn, so a slot is rewritten only after the barrier of the claim
 // in between (one slot races; sycl::group_broadcast goes through private memory).
 inline constexpr int32_t kGreedyClaimWords = 2;
+
+// The greedy kernel's SLM words: the decode plan (or one word), the mixed order's prefix and the
+// claim slots.
+CUTE_HOST_DEVICE constexpr int32_t greedy_scratch_words(int32_t num_experts, bool decode_plan, bool mix,
+                                                        bool work_stealing) {
+  return (decode_plan ? greedy_decode_plan_words(num_experts) : 1) + (mix ? greedy_mix_plan_words(num_experts) : 0) +
+         (work_stealing ? kGreedyClaimWords : 0);
+}
+// Where the staged gate/up quant tile (GreedyTiles::kQuantStageWords) starts, after those words.
+CUTE_HOST_DEVICE constexpr int32_t greedy_quant_stage_offset(int32_t scratch_words) {
+  return (scratch_words + 15) / 16 * 16;
+}
 
 // Whether a work-stealing kernel also compiles the decode plan, and so whether the host picks the
 // small-N plan (want_decode_plan): the scaled kernels only.

@@ -3,7 +3,6 @@
 from typing import Optional
 import torch
 
-from . import _C
 
 
 def _moe_gemm(
@@ -27,12 +26,15 @@ def _moe_gemm(
     # 0 = none, 1 = silu(gate) * up (moe_gemm activation="silu"): out is n // 2 wide, b is the
     # fused gate/up [gate | up] weight (n = 2 * intermediate).
     activation: int = 0,
+    out_scale: Optional[torch.Tensor] = None,
+    out_scale_desc: Optional[torch.Tensor] = None,
+    out_scale_rule: str = "ceil",
 ) -> torch.Tensor:
     """Shared body of moe_gemm and moe_probe._moe_gemm_probe:
     out[rows of expert e] = a[rows of e] @ b[e].T (+ bias[e]), or (activation=1) the
     fused gate/up activation of that GEMM, dispatched with the given tile-selection
     overrides (see deepklox.moe_probe.MidTiling / MemoryConfig)."""
-    if not hasattr(_C, "moe_gemm"):
+    if not hasattr(torch.ops.deepklox, "moe_gemm"):
         raise RuntimeError(
             "moe_gemm is not built; it needs an Xe3P (CRI) build with "
             "DEEPKLOX_ENABLED_KERNELS including moe_gemm")
@@ -60,7 +62,16 @@ def _moe_gemm(
     # activation applied column-pair-wise, n // 2 wide.
     out_n = n // 2 if activation else n
 
-    if out_dtype is None:
+    if out_scale is not None:
+        # MX quantized gate/up output in a's format: e4m3 bytes, or e2m1 packed two per byte.
+        if a.dtype == torch.uint8:
+            out_n //= 2
+        if out_dtype is not None and out_dtype != a.dtype:
+            raise ValueError(
+                f"with out_scale the output is in a's format ({a.dtype}); got out_dtype {out_dtype}"
+            )
+        out_dtype = a.dtype
+    elif out_dtype is None:
         # fp8 / packed 4-bit / int8 activations (the xe3 scaled paths) return
         # bf16; every other path keeps the activation dtype.
         if a.dtype in (torch.float8_e4m3fn, torch.float8_e5m2, torch.uint8, torch.int8):
@@ -71,12 +82,13 @@ def _moe_gemm(
     if out is None:
         out = torch.empty(a.shape[0], out_n, device=a.device, dtype=out_dtype)
 
-    _C.moe_gemm(
+    torch.ops.deepklox.moe_gemm(
         a, b, a_scale, b_scale, bias, out, m_groups,
         n, k, num_experts, -1 if uniform_m is None else uniform_m,
         mid_tiling, memory_config, activation,
         -1 if num_tokens is None else num_tokens,
         -1 if decode is None else int(decode),
+        out_scale, out_scale_desc, _scale_rule_code(out_scale_rule),
     )
 
     return out
@@ -96,6 +108,9 @@ def moe_gemm(
     num_tokens: Optional[int] = None,
     decode: Optional[bool] = None,
     activation: Optional[str] = None,
+    out_scale: Optional[torch.Tensor] = None,
+    out_scale_desc: Optional[torch.Tensor] = None,
+    out_scale_rule: str = "ceil",
 ) -> torch.Tensor:
     """MoE grouped GEMM on Xe3 (CRI): out[rows of expert e] = a[rows of e] @ b[e].T
     (+ bias[e]), or with activation="silu" the fused gate/up GEMM
@@ -210,6 +225,26 @@ def moe_gemm(
         activation epilogue reads); b_scale is packed by pack_moe_scales_xe3
         with gate_up=True; out is bf16 [total_m, n // 2]. Every dtype pair
         above except fp8 128x128 block scales and fp32 tensor scales; no bias.
+      out_scale: Optional, activation="silu" with MX scales only (mxfp8, mxfp4,
+        W4A8): quantize the output for gemm2 instead of writing bf16. The
+        silu(gate) * up value is rounded to bf16, then MX quantized per 32
+        columns in a's format: float8_e4m3fn [total_m, n // 2] for an e4m3 a,
+        uint8 [total_m, n // 4] packed e2m1 (low nibble the even column) for
+        mxfp4. Its e8m0 scales are written into out_scale, gemm2's padded
+        A-scale surface (float8_e8m0fnu [1, moe_scales.scale_a_max_elems]
+        for scale_k n // 64), padding rows and block tails zeroed.
+        Needs n // 2 % 32 == 0. out, when given, has that dtype and shape;
+        an e4m3 out starts on a 2-byte boundary (any fresh allocation does).
+      out_scale_desc: Required with out_scale: int32 [2, E + 1], where each
+        expert's rows and scale block start, built on the device from
+        m_counts by moe_a_scale_desc(m_counts, a.shape[0], n // 64,
+        torch.float8_e8m0fnu) (or moe_permute's expert_scale_desc for the
+        same geometry). Not checked against m_counts (that would sync the
+        stream).
+      out_scale_rule: The MXFP4 out_scale exponent per 32 values of |max|
+        amax: "ceil" (default) ceil(log2(amax / 6)); "ocp" (the OCP MX rule)
+        floor(log2(amax)) - 2, values above 6 times the scale saturating.
+        "ocp" needs an mxfp4 out_scale.
 
     Returns:
       The output tensor (`out`, or a newly allocated contiguous bf16
@@ -221,6 +256,8 @@ def moe_gemm(
         out=out, out_dtype=out_dtype, uniform_m=uniform_m,
         num_tokens=num_tokens, decode=decode,
         activation=_activation_code(activation),
+        out_scale=out_scale, out_scale_desc=out_scale_desc,
+        out_scale_rule=out_scale_rule,
     )
 
 
@@ -231,3 +268,12 @@ def _activation_code(activation: Optional[str]) -> int:
         return 1
     raise ValueError(f'activation must be None or "silu", got {activation!r}')
 
+
+
+_SCALE_RULES = {"ceil": 0, "ocp": 1}
+
+
+def _scale_rule_code(rule: str) -> int:
+    if rule not in _SCALE_RULES:
+        raise ValueError(f'out_scale_rule must be "ceil" or "ocp", got {rule!r}')
+    return _SCALE_RULES[rule]

@@ -19,6 +19,7 @@ import warnings
 
 import torch
 import pytest
+from torch.distributions import Normal, Uniform
 
 from .kernel_tiles import mtp_chunk_line_stores, mtp_chunk_shapes
 from .reference_delta_rule import (
@@ -30,7 +31,6 @@ from .reference_delta_rule import (
 )
 from .test_gdn_prefill_exact_path import _rel_rmse
 from ..utils import get_scope_params, get_test_scope
-from deepklox import gdn_interface
 from deepklox.gdn_interface import (
     chunk_gated_delta_rule,
     fused_gdn_gating,
@@ -112,18 +112,19 @@ def _ragged_lens(batch: int) -> list[int]:
 # ============================================================================
 
 
+# validate_args=False: the argument checks would wait on the device.
 def multidist_randn(
     num_dists, dim, mean_mean=0.0, mean_std=1.0, scale_lower=0.5, scale_upper=1.5
 ):
-    means = torch.distributions.Normal(mean_mean, mean_std).sample((num_dists,))
-    scales = torch.distributions.Uniform(scale_lower, scale_upper).sample((num_dists,))
-    data = torch.distributions.Normal(means, scales).sample((dim,))
+    means = Normal(mean_mean, mean_std, validate_args=False).sample((num_dists,))
+    scales = Uniform(scale_lower, scale_upper, validate_args=False).sample((num_dists,))
+    data = Normal(means, scales, validate_args=False).sample((dim,))
     return data.T.contiguous()
 
 
 def multidist_randu(num_dists, dim, mean_mean=0.0, mean_std=1.0, lower=-1.0, upper=1.0):
-    means = torch.distributions.Normal(mean_mean, mean_std).sample((num_dists,))
-    data = torch.distributions.Uniform(means + lower, means + upper).sample((dim,))
+    means = Normal(mean_mean, mean_std, validate_args=False).sample((num_dists,))
+    data = Uniform(means + lower, means + upper, validate_args=False).sample((dim,))
     return data.T.contiguous()
 
 
@@ -837,7 +838,7 @@ def test_prefill_backend_probes_the_current_device(monkeypatch):
         return index != (2,)
 
     monkeypatch.setattr(torch.xpu, "is_available", lambda: True)
-    monkeypatch.setattr(gdn_interface._C, "is_xe3p", is_xe3p, raising=False)
+    monkeypatch.setattr(torch.ops.deepklox, "is_xe3p", is_xe3p, raising=False)
 
     assert _prefill_backend() == "xe3p"
     assert _prefill_backend(torch.device("xpu")) == "xe3p"
@@ -2218,10 +2219,11 @@ def _test_checkpoint(
             checkpoint_every_n_tokens=checkpoint_every_n_tokens,
         )
         torch.xpu.synchronize()
-    # The rows are held to the two launches' prefix states at 1e-5 below, so
-    # the call must run them: the single launch rounds to bf16 at other points.
+    # The rows are held to their route's prefix states at 1e-5 below, so the
+    # call must run either SmallBatch or the two launches (not single launch).
     names = {e.name for e in prof.events()}
-    assert any(_FWD_O_KERNEL in n for n in names), sorted(names)[:20]
+    smallbatch = any("GdnPrefillSmallBatchP2Kernel" in n for n in names)
+    assert smallbatch or any(_FWD_O_KERNEL in n for n in names), sorted(names)[:20]
     assert not any("SingleLaunchPrefillKernel" in n for n in names), sorted(names)[:20]
     plain_o, plain_state = chunk_gated_delta_rule(
         q,
@@ -2238,10 +2240,14 @@ def _test_checkpoint(
 
     assert not state_checkpoints[:-1].isnan().any()
     assert state_checkpoints[-1].isnan().all()
-    # The uncheckpointed call may take the single launch, which rounds to
-    # bf16 at other points.
-    torch.testing.assert_close(our_o, plain_o, atol=2e-2, rtol=2e-2)
-    torch.testing.assert_close(our_state, plain_state, atol=1e-3, rtol=1e-3)
+    if smallbatch:
+        assert torch.equal(our_o, plain_o)
+        assert torch.equal(our_state, plain_state)
+    else:
+        # The uncheckpointed call may take the single launch or v2 prefill,
+        # which rounds to bf16 at other points.
+        torch.testing.assert_close(our_o, plain_o, atol=2e-2, rtol=2e-2)
+        torch.testing.assert_close(our_state, plain_state, atol=1e-3, rtol=1e-3)
 
     seq_offset = exclusive_cumsum(seq_lens)
     for seq_idx in range(num_seqs):
@@ -2252,17 +2258,19 @@ def _test_checkpoint(
             actual_ckpt = state_checkpoints[ckpt_cu_starts[seq_idx] + ckpt_idx]
             msg = f"seq={seq_idx}, ckpt={ckpt_idx}"
 
-            expected_ckpt = _chunked_final_state(
-                q[prefix],
-                k[prefix],
-                v[prefix],
-                alpha_t[prefix],
-                beta_t[prefix],
-                scale,
-            )
-            torch.testing.assert_close(
-                actual_ckpt, expected_ckpt, atol=1e-5, rtol=1e-5, msg=msg
-            )
+            if not smallbatch or prefix_len >= 256:
+                expected_ckpt = _chunked_final_state(
+                    q[prefix],
+                    k[prefix],
+                    v[prefix],
+                    alpha_t[prefix],
+                    beta_t[prefix],
+                    scale,
+                    launch_mode="auto" if smallbatch else "two",
+                )
+                torch.testing.assert_close(
+                    actual_ckpt, expected_ckpt, atol=1e-5, rtol=1e-5, msg=msg
+                )
 
             _, ref_state = blockwise_delta_rule(
                 q[prefix].float().cpu(),
@@ -2355,23 +2363,35 @@ def test_checkpoint_serving_call():
         device=device,
     )
 
-    output, state = chunk_gated_delta_rule(
-        q,
-        k,
-        v,
-        g=a,
-        beta=b,
-        scale=scale,
-        initial_state=pool,
-        initial_state_indices=indices,
-        output_final_state=True,
-        cu_seqlens=cu_seqlens,
-        state_checkpoints=rows[:-1],
-        checkpoint_cu_starts=torch.tensor(cu_starts, dtype=torch.int64, device=device),
-        checkpoint_every_n_tokens=every,
-        **kwargs,
-    )
     from torch.profiler import ProfilerActivity, profile
+
+    with profile(activities=[ProfilerActivity.XPU]) as ckpt_prof:
+        output, state = chunk_gated_delta_rule(
+            q,
+            k,
+            v,
+            g=a,
+            beta=b,
+            scale=scale,
+            initial_state=pool,
+            initial_state_indices=indices,
+            output_final_state=True,
+            cu_seqlens=cu_seqlens,
+            state_checkpoints=rows[:-1],
+            checkpoint_cu_starts=torch.tensor(
+                cu_starts, dtype=torch.int64, device=device
+            ),
+            checkpoint_every_n_tokens=every,
+            **kwargs,
+        )
+        torch.xpu.synchronize()
+    ckpt_names = {
+        e.name
+        for e in ckpt_prof.events()
+        if e.device_type == torch.autograd.DeviceType.XPU
+    }
+    assert ckpt_names, "the profiler records no XPU kernels; the route is unknown"
+    ckpt_v2 = any("GdnPrefillSmallBatchP2Kernel" in n for n in ckpt_names)
 
     with profile(activities=[ProfilerActivity.XPU]) as prof:
         plain_output, plain_state = chunk_gated_delta_rule(
@@ -2399,7 +2419,7 @@ def test_checkpoint_serving_call():
     }
     assert names, "the profiler records no XPU kernels; the route is unknown"
     plain_v2 = any("GdnPrefill" in n for n in names)
-    state_tol = 1e-2 if plain_v2 else 1e-3
+    state_tol = 1e-2 if plain_v2 != ckpt_v2 else 1e-3
     torch.testing.assert_close(state, plain_state, atol=state_tol, rtol=state_tol)
 
     starts = exclusive_cumsum(seq_lens)
@@ -2415,6 +2435,7 @@ def test_checkpoint_serving_call():
                 scale,
                 initial_state=pool,
                 initial_state_indices=indices[seq : seq + 1],
+                launch_mode="auto" if ckpt_v2 else "two",
                 **kwargs,
             )
             torch.testing.assert_close(
@@ -2491,7 +2512,8 @@ def test_checkpoint_context_parallel_split():
 
 def test_checkpoint_bf16_state():
     """A bf16 state: the checkpoints stay fp32, and each rounds to its
-    prefix's bf16 final state."""
+    prefix's bf16 final state on both the auto (SmallBatch) and two-launch
+    routes."""
     _backend_or_skip()
     torch.manual_seed(0)
     device = torch.device("xpu")
@@ -2504,45 +2526,85 @@ def test_checkpoint_bf16_state():
         beta = torch.rand(total, 6)
         initial_state = (torch.randn(len(seq_lens), 6, 128, 128) * 0.1).bfloat16()
     cu_starts = _checkpoint_cu_starts(seq_lens, every)
-    rows = torch.empty(cu_starts[-1], 6, 128, 128, device=device)
-    _, state = chunk_gated_delta_rule(
-        q,
-        k,
-        v,
-        g=g,
-        beta=beta,
-        scale=1.0,
-        initial_state=initial_state,
-        output_final_state=True,
-        cu_seqlens=torch.tensor(
-            exclusive_cumsum(seq_lens), dtype=torch.int64, device=device
-        ),
-        state_checkpoints=rows,
-        checkpoint_cu_starts=torch.tensor(cu_starts, dtype=torch.int64, device=device),
-        checkpoint_every_n_tokens=every,
+    cu_seqlens = torch.tensor(
+        exclusive_cumsum(seq_lens), dtype=torch.int64, device=device
     )
-    torch.xpu.synchronize()
-    assert state.dtype == torch.bfloat16
+    cu_seqlens_cpu = cu_seqlens.cpu()
+    ck_starts_t = torch.tensor(cu_starts, dtype=torch.int64, device=device)
     starts = exclusive_cumsum(seq_lens)
-    for seq, start in enumerate(starts[:-1]):
-        for j in range(cu_starts[seq + 1] - cu_starts[seq]):
-            prefix = slice(start, start + (j + 1) * every)
-            expected = _chunked_final_state(
-                q[prefix],
-                k[prefix],
-                v[prefix],
-                g[prefix],
-                beta[prefix],
-                1.0,
-                initial_state=initial_state[seq : seq + 1],
+    xe = torch.xpu.get_device_properties().gpu_subslice_count
+    auto_takes_sb = _C.is_xe3p() and 3 * len(seq_lens) * 2 <= xe
+    from torch.profiler import ProfilerActivity, profile
+
+    for launch_mode in ("auto", "two"):
+        is_sb = launch_mode == "auto" and auto_takes_sb
+        rows = torch.empty(cu_starts[-1], 6, 128, 128, device=device)
+        with profile(activities=[ProfilerActivity.XPU]) as prof:
+            _, state = chunk_gated_delta_rule(
+                q,
+                k,
+                v,
+                g=g,
+                beta=beta,
+                scale=1.0,
+                initial_state=initial_state,
+                output_final_state=True,
+                cu_seqlens=cu_seqlens,
+                cu_seqlens_cpu=cu_seqlens_cpu if launch_mode == "auto" else None,
+                state_checkpoints=rows,
+                checkpoint_cu_starts=ck_starts_t,
+                checkpoint_every_n_tokens=every,
+                launch_mode=launch_mode,
             )
-            torch.testing.assert_close(
-                rows[cu_starts[seq] + j],
-                expected,
-                atol=1e-5,
-                rtol=1e-5,
-                msg=f"seq={seq}, ckpt={j}",
-            )
+            torch.xpu.synchronize()
+        if is_sb:
+            names = {
+                e.name
+                for e in prof.events()
+                if e.device_type == torch.autograd.DeviceType.XPU and e.name
+            }
+            assert any("GdnPrefillSmallBatchP2Kernel" in n for n in names), names
+        assert state.dtype == torch.bfloat16
+        # Sequence 0 ends on a checkpoint boundary (384 = 3 * 128).
+        assert torch.equal(rows[cu_starts[0] + 2].to(torch.bfloat16), state[0])
+        for seq, start in enumerate(starts[:-1]):
+            ref_h = initial_state[seq].float().cpu()
+            prev_end = 0
+            for j in range(cu_starts[seq + 1] - cu_starts[seq]):
+                prefix_len = (j + 1) * every
+                prefix = slice(start, start + prefix_len)
+                actual = rows[cu_starts[seq] + j]
+                msg = f"mode={launch_mode}, seq={seq}, ckpt={j}"
+                if not is_sb or prefix_len >= 256:
+                    expected = _chunked_final_state(
+                        q[prefix],
+                        k[prefix],
+                        v[prefix],
+                        g[prefix],
+                        beta[prefix],
+                        1.0,
+                        initial_state=initial_state[seq : seq + 1],
+                        launch_mode="auto" if is_sb else "two",
+                    )
+                    torch.testing.assert_close(
+                        actual, expected, atol=1e-5, rtol=1e-5, msg=msg
+                    )
+                for t in range(start + prev_end, start + prefix_len):
+                    k_t = k[t].float().cpu().repeat_interleave(3, dim=0)
+                    v_t = v[t].float().cpu()
+                    g_t = g[t].float().cpu()[:, None, None]
+                    b_t = beta[t].float().cpu()[:, None]
+                    ref_h = ref_h * g_t
+                    delta = b_t * (v_t - (ref_h * k_t[:, None, :]).sum(dim=-1))
+                    ref_h = ref_h + delta[:, :, None] * k_t[:, None, :]
+                prev_end = prefix_len
+                torch.testing.assert_close(
+                    actual,
+                    ref_h.to(device),
+                    atol=_state_ref_atol(ref_h),
+                    rtol=0,
+                    msg=msg,
+                )
 
 
 _ROW_BOUND_CASES = {
@@ -4508,6 +4570,64 @@ def test_prefill_ragged_split_batch_captures_in_graph(monkeypatch):
     torch.testing.assert_close(moved_state, fresh_state, atol=0, rtol=0)
 
 
+@pytest.mark.skipif(
+    not hasattr(torch.xpu, "XPUGraph"), reason="torch.xpu graph capture unavailable"
+)
+def test_prefill_ragged_split_skips_recording_side_stream(monkeypatch):
+    """An eager call whose side stream from the pool is recording a graph runs
+    whole: none of its work goes into that graph, and it matches the fp32
+    reference."""
+    monkeypatch.delenv("DEEPKLOX_GDN_VALIDATE", raising=False)
+    seq_lens = [_SPLIT_LONG] + [_SPLIT_SHORT] * _SPLIT_NUM_SHORT
+    inputs = _split_inputs(seq_lens, initial_state="zeros")
+    _skip_unless_split_fills(len(seq_lens))
+    _, _, names = _run_seqs(inputs, seq_lens, 0, len(seq_lens))
+    assert _ran_split(names), f"expected the split, ran {sorted(names)}"
+    cu_cpu = torch.tensor(exclusive_cumsum(seq_lens), dtype=torch.int64)
+    cu = cu_cpu.to("xpu")
+
+    recording = torch.xpu.Stream()
+    graph = torch.xpu.XPUGraph()
+    with torch.xpu.graph(graph, stream=recording):
+        torch.empty(1, device="xpu").zero_()  # the graph is not empty
+        # The pool hands out its streams round-robin (capture start takes
+        # some): draw up to the recording stream, take one full turn to learn
+        # the pool size, then step it so the op's next pick is the recording
+        # stream.
+        for _ in range(64):
+            if torch.xpu.Stream() == recording:
+                break
+        pool = [torch.xpu.Stream()]
+        while pool[-1] != recording:
+            assert len(pool) <= 64, "stream pool did not wrap"
+            pool.append(torch.xpu.Stream())
+        eager = pool[0]
+        for _ in range(len(pool) - 1):
+            torch.xpu.Stream()
+        with torch.xpu.stream(eager):
+            out, state = chunk_gated_delta_rule(
+                *(inputs[n] for n in ("q", "k", "v", "g", "beta")),
+                scale=inputs["scale"],
+                initial_state=inputs["initial_state"],
+                cu_seqlens=cu,
+                cu_seqlens_cpu=cu_cpu,
+                output_final_state=True,
+            )
+        assert torch.xpu.Stream() == eager, "the op did not pick the recording stream"
+    torch.xpu.synchronize()
+    ref_out, ref_state = blockwise_delta_rule(
+        *(inputs[n].float().cpu() for n in ("q", "k", "v")),
+        seq_lens,
+        scale_factor=inputs["scale"],
+        alpha=inputs["g"].float().cpu(),
+        beta=inputs["beta"].float().cpu(),
+        state_dtype=torch.float32,
+    )
+    _assert_close_to_fp32_reference(
+        "eager", out, state, ref_out, ref_state.transpose(-1, -2)
+    )
+
+
 @pytest.mark.parametrize(
     "B_of_x, HK, HV, L, expected_kernel",
     [
@@ -4913,6 +5033,638 @@ def test_prefill_smallbatch_graph_replay_with_a_longer_sequence(monkeypatch):
         )
 
 
+@pytest.mark.parametrize(
+    "state_dtype, ckpt_dtype, seq_len, every, expected_p2",
+    [
+        # All four SmallBatch Ckpt=true P2 instances: single-window and
+        # multi-window (multi_win_bf16 keeps inter-window state in float).
+        (
+            torch.float32,
+            torch.float32,
+            384,
+            128,
+            "GdnPrefillSmallBatchP2Kernel<float, 2, true, float>",
+        ),
+        (
+            torch.bfloat16,
+            torch.float32,
+            384,
+            128,
+            "GdnPrefillSmallBatchP2Kernel<cutlass::bfloat16_t, 2, true, float>",
+        ),
+        (
+            torch.bfloat16,
+            torch.bfloat16,
+            384,
+            128,
+            "GdnPrefillSmallBatchP2Kernel<cutlass::bfloat16_t, 2, true, cutlass::bfloat16_t>",
+        ),
+        (
+            torch.float32,
+            torch.float32,
+            6400,
+            1600,
+            "GdnPrefillSmallBatchP2Kernel<float, 2, true, float>",
+        ),
+        (
+            torch.bfloat16,
+            torch.float32,
+            6400,
+            1600,
+            "GdnPrefillSmallBatchP2Kernel<float, 2, true, float>",
+        ),
+        (
+            torch.bfloat16,
+            torch.bfloat16,
+            6400,
+            1600,
+            "GdnPrefillSmallBatchP2Kernel<float, 2, true, cutlass::bfloat16_t>",
+        ),
+    ],
+)
+def test_prefill_smallbatch_checkpoints_all_instances(
+    state_dtype: torch.dtype,
+    ckpt_dtype: torch.dtype,
+    seq_len: int,
+    every: int,
+    expected_p2: str,
+):
+    """Every SmallBatch checkpoint P2 instance (fp32/bf16 state x fp32/bf16
+    rows, single-window and multi-window) writes exact checkpoints matching the
+    fp32 reference, preserves plain SmallBatch output and final state bit for
+    bit, and rounds bf16 rows once from the fp32 rows."""
+    if not torch.xpu.is_available() or not _C.is_xe3p():
+        pytest.skip("Xe3P only")
+    from torch.profiler import ProfilerActivity, profile
+
+    device = torch.device("xpu")
+    xe = torch.xpu.get_device_properties().gpu_subslice_count
+    hk = 8 if 3 * 8 <= xe else 2
+    hv = 3 * hk
+    if 3 * hk > xe:
+        pytest.skip(f"device has too few Xe-cores ({xe}) for hk={hk}")
+
+    torch.manual_seed(71)
+    q = torch.randn(seq_len, hk, 128, dtype=torch.bfloat16, device=device) * 0.2
+    k = torch.randn(seq_len, hk, 128, dtype=torch.bfloat16, device=device) * 0.2
+    v = torch.randn(seq_len, hv, 128, dtype=torch.bfloat16, device=device) * 0.2
+    a = torch.randn(seq_len, hv, dtype=torch.float32, device=device) * 0.5
+    b = torch.randn(seq_len, hv, dtype=torch.float32, device=device) * 0.5
+    A_log = torch.randn(hv, dtype=torch.float32, device=device) * 0.3
+    dt_bias = torch.randn(hv, dtype=torch.bfloat16, device=device) * 0.3
+    init_state = (
+        torch.randn(1, hv, 128, 128, dtype=torch.float32, device=device) * 0.1
+    ).to(state_dtype)
+    cu = torch.tensor([0, seq_len], dtype=torch.int64, device=device)
+    scale = 128**-0.5
+
+    n_ck = seq_len // every
+    ck_starts = torch.tensor([0, n_ck], dtype=torch.int64, device=device)
+    # Leading and trailing NaN sentinel rows must remain untouched.
+    padded_rows = torch.full(
+        (n_ck + 2, hv, 128, 128), float("nan"), dtype=ckpt_dtype, device=device
+    )
+    out = torch.empty(seq_len, hv, 128, dtype=torch.bfloat16, device=device)
+    state = torch.empty(1, hv, 128, 128, dtype=state_dtype, device=device)
+
+    common = dict(
+        g=a,
+        beta=b,
+        scale=scale,
+        initial_state=init_state,
+        output_final_state=True,
+        cu_seqlens=cu,
+        use_qk_l2norm_in_kernel=True,
+        use_fused_gdn_gating=True,
+        A_log=A_log,
+        dt_bias=dt_bias,
+    )
+    with profile(activities=[ProfilerActivity.XPU]) as prof:
+        chunk_gated_delta_rule(
+            q,
+            k,
+            v,
+            output=out,
+            output_state=state,
+            state_checkpoints=padded_rows[1:-1],
+            checkpoint_cu_starts=ck_starts,
+            checkpoint_every_n_tokens=every,
+            **common,
+        )
+        torch.xpu.synchronize()
+    xpu_names = [
+        e.name
+        for e in prof.events()
+        if e.device_type == torch.autograd.DeviceType.XPU and e.name
+    ]
+    assert any("GdnPrefillSmallBatchP1Kernel" in n for n in xpu_names), xpu_names
+    p1_count = sum("GdnPrefillSmallBatchP1Kernel" in n for n in xpu_names)
+    if seq_len == 384 or p1_count >= 2:
+        assert any(expected_p2 in n for n in xpu_names), (
+            f"expected {expected_p2}, saw {sorted(set(xpu_names))}"
+        )
+    else:
+        # Larger-L2 device kept 6400 tokens in one window.
+        assert any("GdnPrefillSmallBatchP2Kernel" in n for n in xpu_names), xpu_names
+    assert not any(_FWD_O_KERNEL in n for n in xpu_names), xpu_names
+    assert not any("SingleLaunchPrefillKernel" in n for n in xpu_names), xpu_names
+
+    # Output and final state must equal plain SmallBatch bit for bit.
+    plain_out, plain_state = chunk_gated_delta_rule(q, k, v, **common)
+    torch.xpu.synchronize()
+    assert torch.equal(out, plain_out)
+    assert torch.equal(state, plain_state)
+
+    assert padded_rows[0].isnan().all() and padded_rows[-1].isnan().all()
+    rows = padded_rows[1:-1]
+    assert not rows.isnan().any()
+    # Last checkpoint lands on seq_len, so it must match final_state bit for bit.
+    assert torch.equal(rows[-1].to(state_dtype), state[0])
+
+    if ckpt_dtype == torch.bfloat16:
+        # bf16 checkpoint rows must be the fp32 rows rounded once, bit for bit.
+        fp32_rows = torch.full(
+            (n_ck, hv, 128, 128), float("nan"), dtype=torch.float32, device=device
+        )
+        fp32_out, fp32_state = chunk_gated_delta_rule(
+            q,
+            k,
+            v,
+            state_checkpoints=fp32_rows,
+            checkpoint_cu_starts=ck_starts,
+            checkpoint_every_n_tokens=every,
+            **common,
+        )
+        torch.xpu.synchronize()
+        assert torch.equal(out, fp32_out)
+        assert torch.equal(state, fp32_state)
+        assert torch.equal(rows, fp32_rows.to(torch.bfloat16))
+
+    # Compare every checkpoint row against the independent fp32 token reference,
+    # advancing the reference state segment by segment across intervals.
+    ref_st = init_state.float().cpu()
+    for j in range(n_ck):
+        seg = slice(j * every, (j + 1) * every)
+        _, ref_st, _ = verify_delta_rule_varlen(
+            q[seg],
+            k[seg],
+            v[seg],
+            a[seg],
+            b[seg],
+            A_log,
+            dt_bias,
+            [every],
+            scale,
+            start=ref_st,
+            use_l2_norm=True,
+        )
+        torch.testing.assert_close(
+            rows[j].float(),
+            ref_st[0].to(device),
+            atol=_state_ref_atol(ref_st[0]),
+            rtol=0,
+            msg=f"ckpt={j} (plen={(j + 1) * every})",
+        )
+
+
+def test_prefill_smallbatch_checkpoint_cutoffs_and_fallback():
+    """Both sides of the SmallBatch checkpoint cutoffs (L 192 vs 256,
+    3*B*HK <= X vs > X, B > 1 with vs without cu_seqlens_cpu, 64 B-aligned vs
+    off-line checkpoint buffer, 0 rows, and forced launch_mode) route to the
+    expected kernel and stay accurate."""
+    if not torch.xpu.is_available() or not _C.is_xe3p():
+        pytest.skip("Xe3P only")
+    from torch.profiler import ProfilerActivity, profile
+
+    device = torch.device("xpu")
+    xe = torch.xpu.get_device_properties().gpu_subslice_count
+    if xe < 6:
+        pytest.skip(f"device has too few Xe-cores ({xe}) for SmallBatch checkpoints")
+    torch.manual_seed(73)
+
+    def run_and_profile(
+        B: int,
+        hk: int,
+        L: int,
+        every: int = 64,
+        *,
+        off_line: bool = False,
+        zero_rows: bool = False,
+        host_offsets: bool = False,
+        launch_mode: str = "auto",
+    ):
+        hv = 3 * hk
+        T = B * L
+        q = torch.randn(T, hk, 128, dtype=torch.bfloat16, device=device) * 0.2
+        k = torch.randn(T, hk, 128, dtype=torch.bfloat16, device=device) * 0.2
+        v = torch.randn(T, hv, 128, dtype=torch.bfloat16, device=device) * 0.2
+        g = torch.exp(-torch.rand(T, hv, dtype=torch.float32, device=device) * 0.1)
+        beta = torch.sigmoid(torch.randn(T, hv, dtype=torch.float32, device=device))
+        cu = torch.arange(0, (B + 1) * L, L, dtype=torch.int64, device=device)
+        cu_cpu = cu.cpu() if host_offsets else None
+        n_ck = 0 if zero_rows else (L // every)
+        slot = hv * 128 * 128
+        pad = 4 if off_line else 0
+        raw = torch.full(
+            (B * n_ck * slot + pad,), float("nan"), dtype=torch.float32, device=device
+        )
+        rows = raw[pad:].view(B * n_ck, hv, 128, 128)
+        if not zero_rows:
+            assert (rows.data_ptr() % 64 == 0) != off_line
+        ck_starts = (
+            torch.zeros(B + 1, dtype=torch.int64, device=device)
+            if zero_rows
+            else torch.arange(0, (B + 1) * n_ck, n_ck, dtype=torch.int64, device=device)
+        )
+        with profile(activities=[ProfilerActivity.XPU]) as prof:
+            out, state = chunk_gated_delta_rule(
+                q,
+                k,
+                v,
+                g=g,
+                beta=beta,
+                scale=128**-0.5,
+                output_final_state=True,
+                cu_seqlens=cu,
+                cu_seqlens_cpu=cu_cpu,
+                use_qk_l2norm_in_kernel=True,
+                state_checkpoints=rows,
+                checkpoint_cu_starts=ck_starts,
+                checkpoint_every_n_tokens=every,
+                launch_mode=launch_mode,
+            )
+            torch.xpu.synchronize()
+        names = {
+            e.name
+            for e in prof.events()
+            if e.device_type == torch.autograd.DeviceType.XPU and e.name
+        }
+        return out, state, rows, names
+
+    # L=192 stays off SmallBatch; L=256 takes SmallBatch Ckpt=true.
+    _, _, _, names_192 = run_and_profile(1, 2, 192)
+    assert not any("GdnPrefillSmallBatch" in n for n in names_192), names_192
+    _, state_256, rows_256, names_256 = run_and_profile(1, 2, 256)
+    assert any(
+        "GdnPrefillSmallBatchP2Kernel<float, 2, true, float>" in n for n in names_256
+    ), names_256
+    assert torch.equal(rows_256[-1], state_256[0])
+
+    # 3*B*HK <= X (floor(X/3)) with eager host offsets takes SmallBatch;
+    # 3*B*HK > X stays off.
+    b_below = xe // 3
+    b_at = b_below + 1
+    if b_below >= 1:
+        _, _, _, names_below = run_and_profile(b_below, 1, 256, host_offsets=True)
+        assert any(
+            "GdnPrefillSmallBatchP2Kernel<float, 2, true, float>" in n
+            for n in names_below
+        ), names_below
+    _, _, _, names_at = run_and_profile(b_at, 1, 256, host_offsets=True)
+    assert not any("GdnPrefillSmallBatch" in n for n in names_at), names_at
+
+    # B > 1 without cu_seqlens_cpu stays off SmallBatch; with cu_seqlens_cpu takes it.
+    if xe >= 6:
+        _, st_nohost, rows_nohost, names_nohost = run_and_profile(
+            2, 1, 256, host_offsets=False
+        )
+        assert not any("GdnPrefillSmallBatch" in n for n in names_nohost), names_nohost
+        assert torch.equal(rows_nohost[-1], st_nohost[-1])
+        _, st_host, rows_host, names_host = run_and_profile(
+            2, 1, 256, host_offsets=True
+        )
+        assert any(
+            "GdnPrefillSmallBatchP2Kernel<float, 2, true, float>" in n
+            for n in names_host
+        ), names_host
+        assert torch.equal(rows_host[-1], st_host[-1])
+
+    # Off-64B-line state_checkpoints falls back to v1 two-launch cleanly.
+    _, state_off, rows_off, names_off = run_and_profile(1, 2, 256, off_line=True)
+    assert not any("GdnPrefillSmallBatch" in n for n in names_off), names_off
+    assert any(_FWD_O_KERNEL in n for n in names_off), names_off
+    assert torch.equal(rows_off[-1], state_off[0])
+
+    # Zero-row checkpoint buffer takes plain SmallBatch P2 (Ckpt=false).
+    _, _, _, names_zero = run_and_profile(1, 2, 256, zero_rows=True)
+    assert any(
+        "GdnPrefillSmallBatchP2Kernel<float, 2, false, float>" in n for n in names_zero
+    ), names_zero
+
+    # Forced launch_mode="two" bypasses SmallBatch even inside the gate.
+    _, _, _, names_two = run_and_profile(1, 2, 256, launch_mode="two")
+    assert not any("GdnPrefillSmallBatch" in n for n in names_two), names_two
+    assert any(_FWD_O_KERNEL in n for n in names_two), names_two
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["negative-start", "fewer-rows", "no-rows", "short-buffer", "decreasing-starts"],
+)
+def test_prefill_smallbatch_checkpoint_row_bounds_and_ragged(case: str):
+    """Row-bounds guards, empty sequences, partial last chunks and sequences
+    shorter than checkpoint_every_n_tokens inside a SmallBatch-routed G=3
+    batch write only valid in-bounds rows and never touch sentinels."""
+    if not torch.xpu.is_available() or not _C.is_xe3p():
+        pytest.skip("Xe3P only")
+    from torch.profiler import ProfilerActivity, profile
+
+    device = torch.device("xpu")
+    hk, hv, every = 2, 6, 128
+    # Mean length >= 256 and 3 * B * hk <= X so every case routes to SmallBatch.
+    cases = {
+        "negative-start": ([512, 0, 300], [-2, 3, 3, 5], 5),
+        "fewer-rows": ([512, 64, 384], [0, 2, 4, 6], 6),
+        "no-rows": ([384, 256], [0, 0, 2], 3),
+        "short-buffer": ([384, 384], [0, 3, 6], 4),
+        "decreasing-starts": ([384, 256, 384], [0, 3, 1, 4], 4),
+    }
+    seq_lens, cu_starts, n_rows = cases[case]
+    xe = torch.xpu.get_device_properties().gpu_subslice_count
+    if 3 * len(seq_lens) * hk > xe:
+        pytest.skip(
+            f"device has too few Xe-cores ({xe}) for B={len(seq_lens)}, hk={hk}"
+        )
+    total = sum(seq_lens)
+    torch.manual_seed(79)
+    q = torch.randn(total, hk, 128, dtype=torch.bfloat16, device=device) * 0.2
+    k = torch.randn(total, hk, 128, dtype=torch.bfloat16, device=device) * 0.2
+    v = torch.randn(total, hv, 128, dtype=torch.bfloat16, device=device) * 0.2
+    g = torch.exp(-torch.rand(total, hv, dtype=torch.float32, device=device) * 0.1)
+    beta = torch.sigmoid(torch.randn(total, hv, dtype=torch.float32, device=device))
+    cu = torch.tensor(exclusive_cumsum(seq_lens), dtype=torch.int64, device=device)
+    scale = 128**-0.5
+
+    padded = torch.full(
+        (n_rows + 2, hv, 128, 128), float("nan"), dtype=torch.float32, device=device
+    )
+    with profile(activities=[ProfilerActivity.XPU]) as prof:
+        chunk_gated_delta_rule(
+            q,
+            k,
+            v,
+            g=g,
+            beta=beta,
+            scale=scale,
+            output_final_state=True,
+            cu_seqlens=cu,
+            cu_seqlens_cpu=cu.cpu(),
+            use_qk_l2norm_in_kernel=True,
+            state_checkpoints=padded[1:-1],
+            checkpoint_cu_starts=torch.tensor(
+                cu_starts, dtype=torch.int64, device=device
+            ),
+            checkpoint_every_n_tokens=every,
+        )
+        torch.xpu.synchronize()
+    names = {
+        e.name
+        for e in prof.events()
+        if e.device_type == torch.autograd.DeviceType.XPU and e.name
+    }
+    assert any(
+        "GdnPrefillSmallBatchP2Kernel<float, 2, true, float>" in n for n in names
+    ), names
+
+    assert padded[0].isnan().all() and padded[-1].isnan().all()
+    rows = padded[1:-1]
+
+    writers: list[list[tuple[int, int]]] = [[] for _ in range(n_rows)]
+    for s, n in enumerate(seq_lens):
+        end = max(0, min(cu_starts[s + 1], n_rows))
+        for j in range(n // every):
+            r = cu_starts[s] + j
+            if 0 <= r < end:
+                writers[r].append((s, (j + 1) * every))
+
+    seq_starts = exclusive_cumsum(seq_lens)
+    q_norm = torch.nn.functional.normalize(q.float().cpu(), dim=-1, eps=1e-6)
+    k_norm = torch.nn.functional.normalize(k.float().cpu(), dim=-1, eps=1e-6)
+    v_cpu = v.float().cpu()
+    g_cpu = g.cpu()
+    b_cpu = beta.cpu()
+    for r, ws in enumerate(writers):
+        if not ws:
+            assert rows[r].isnan().all(), f"{case}: unwritten row {r} was modified"
+        elif len(ws) > 1:
+            assert torch.isfinite(rows[r]).all(), f"{case}: shared row {r} not finite"
+        else:
+            s, plen = ws[0]
+            sl = slice(seq_starts[s], seq_starts[s] + plen)
+            _, ref_state = blockwise_delta_rule(
+                q_norm[sl],
+                k_norm[sl],
+                v_cpu[sl],
+                [plen],
+                scale_factor=scale,
+                alpha=g_cpu[sl],
+                beta=b_cpu[sl],
+                state_dtype=torch.float32,
+            )
+            torch.testing.assert_close(
+                rows[r],
+                ref_state[0].transpose(-1, -2).to(device),
+                atol=_state_ref_atol(ref_state[0]),
+                rtol=0,
+                msg=f"{case}: row {r} (seq {s}, plen {plen})",
+            )
+
+
+@pytest.mark.skipif(
+    not hasattr(torch.xpu, "XPUGraph"), reason="torch.xpu graph capture unavailable"
+)
+def test_prefill_smallbatch_checkpoint_graph_replay(monkeypatch):
+    """A single-sequence checkpointed SmallBatch call captures in an XPU graph;
+    after rewriting q/k/v, gates, initial_state and checkpoint_cu_starts in
+    place, a replay matches an eager call bit for bit on output, final state
+    and checkpoint rows (including unwritten rows and sentinels). A B > 1
+    recording call with cu_seqlens_cpu stays off SmallBatch."""
+    if not torch.xpu.is_available() or not _C.is_xe3p():
+        pytest.skip("Xe3P only")
+    from torch.profiler import ProfilerActivity, profile
+
+    monkeypatch.delenv("DEEPKLOX_GDN_VALIDATE", raising=False)
+    device = torch.device("xpu")
+    hk, hv, every = 2, 6, 64
+    xe = torch.xpu.get_device_properties().gpu_subslice_count
+    if 3 * hk > xe:
+        pytest.skip(f"device has too few Xe-cores ({xe}) for hk={hk}")
+    total = 384
+    n_rows = total // every
+    scale = 128**-0.5
+
+    torch.manual_seed(83)
+    q = torch.randn(total, hk, 128, dtype=torch.bfloat16, device=device) * 0.2
+    k = torch.randn(total, hk, 128, dtype=torch.bfloat16, device=device) * 0.2
+    v = torch.randn(total, hv, 128, dtype=torch.bfloat16, device=device) * 0.2
+    g = torch.exp(-torch.rand(total, hv, dtype=torch.float32, device=device) * 0.1)
+    beta = torch.sigmoid(torch.randn(total, hv, dtype=torch.float32, device=device))
+    init = torch.randn(1, hv, 128, 128, dtype=torch.float32, device=device) * 0.05
+    cu = torch.tensor([0, total], dtype=torch.int64, device=device)
+    ck_starts = torch.tensor([0, n_rows], dtype=torch.int64, device=device)
+    out = torch.empty(total, hv, 128, dtype=torch.bfloat16, device=device)
+    state = torch.empty(1, hv, 128, 128, dtype=torch.float32, device=device)
+    padded = torch.full(
+        (n_rows + 2, hv, 128, 128), float("nan"), dtype=torch.float32, device=device
+    )
+
+    def call():
+        chunk_gated_delta_rule(
+            q,
+            k,
+            v,
+            g=g,
+            beta=beta,
+            scale=scale,
+            initial_state=init,
+            output_final_state=True,
+            cu_seqlens=cu,
+            use_qk_l2norm_in_kernel=True,
+            output=out,
+            output_state=state,
+            state_checkpoints=padded[1:-1],
+            checkpoint_cu_starts=ck_starts,
+            checkpoint_every_n_tokens=every,
+        )
+
+    with profile(activities=[ProfilerActivity.XPU]) as prof:
+        call()
+        torch.xpu.synchronize()
+    names = {
+        e.name
+        for e in prof.events()
+        if e.device_type == torch.autograd.DeviceType.XPU and e.name
+    }
+    assert any(
+        "GdnPrefillSmallBatchP2Kernel<float, 2, true, float>" in n for n in names
+    ), names
+
+    side = torch.xpu.Stream()
+    side.wait_stream(torch.xpu.current_stream())
+    with torch.xpu.stream(side):
+        call()
+    torch.xpu.current_stream().wait_stream(side)
+    graph = torch.xpu.XPUGraph()
+    with torch.xpu.graph(graph, stream=side):
+        call()
+
+    # Rewrite inputs, initial state and checkpoint row bounds in place for replay.
+    torch.manual_seed(97)
+    q.copy_(torch.randn_like(q) * 0.2)
+    k.copy_(torch.randn_like(k) * 0.2)
+    v.copy_(torch.randn_like(v) * 0.2)
+    g.copy_(torch.exp(-torch.rand_like(g) * 0.1))
+    beta.copy_(torch.sigmoid(torch.randn_like(beta)))
+    init.copy_(torch.randn_like(init) * 0.05)
+    ck_starts.copy_(torch.tensor([2, 5], dtype=torch.int64, device=device))
+    out.fill_(float("nan"))
+    state.fill_(float("nan"))
+    padded.fill_(float("nan"))
+
+    with profile(activities=[ProfilerActivity.XPU]) as replay_prof:
+        graph.replay()
+        torch.xpu.synchronize()
+    replay_names = {
+        e.name
+        for e in replay_prof.events()
+        if e.device_type == torch.autograd.DeviceType.XPU and e.name
+    }
+    assert any(
+        "GdnPrefillSmallBatchP2Kernel<float, 2, true, float>" in n for n in replay_names
+    ), replay_names
+    assert padded[0].isnan().all() and padded[-1].isnan().all()
+    replay_out = out.clone()
+    replay_state = state.clone()
+    replay_rows = padded[1:-1].clone()
+
+    # Eager call on the exact rewritten inputs must match bit for bit.
+    eager_rows = torch.full_like(replay_rows, float("nan"))
+    eager_out, eager_state = chunk_gated_delta_rule(
+        q,
+        k,
+        v,
+        g=g,
+        beta=beta,
+        scale=scale,
+        initial_state=init,
+        output_final_state=True,
+        cu_seqlens=cu,
+        use_qk_l2norm_in_kernel=True,
+        state_checkpoints=eager_rows,
+        checkpoint_cu_starts=ck_starts,
+        checkpoint_every_n_tokens=every,
+    )
+    torch.xpu.synchronize()
+    assert torch.equal(replay_out, eager_out)
+    assert torch.equal(replay_state, eager_state)
+    torch.testing.assert_close(
+        replay_rows, eager_rows, atol=0, rtol=0, equal_nan=True
+    )
+    assert replay_rows[:2].isnan().all() and replay_rows[5:].isnan().all()
+    assert not replay_rows[2:5].isnan().any()
+
+    # A B > 1 recording call with cu_seqlens_cpu stays off SmallBatch.
+    b2_lens = [256, 256]
+    b2_total = sum(b2_lens)
+    b2_rows = b2_total // every
+    b2_q = torch.randn(b2_total, hk, 128, dtype=torch.bfloat16, device=device) * 0.2
+    b2_k = torch.randn(b2_total, hk, 128, dtype=torch.bfloat16, device=device) * 0.2
+    b2_v = torch.randn(b2_total, hv, 128, dtype=torch.bfloat16, device=device) * 0.2
+    b2_g = torch.exp(-torch.rand(b2_total, hv, dtype=torch.float32, device=device) * 0.1)
+    b2_beta = torch.sigmoid(torch.randn(b2_total, hv, dtype=torch.float32, device=device))
+    b2_cu = torch.tensor(exclusive_cumsum(b2_lens), dtype=torch.int64, device=device)
+    b2_cu_cpu = b2_cu.cpu()
+    b2_ck_starts = torch.tensor(
+        _checkpoint_cu_starts(b2_lens, every), dtype=torch.int64, device=device
+    )
+    b2_out = torch.empty(b2_total, hv, 128, dtype=torch.bfloat16, device=device)
+    b2_state = torch.empty(2, hv, 128, 128, dtype=torch.float32, device=device)
+    b2_pad = torch.full(
+        (b2_rows + 2, hv, 128, 128), float("nan"), dtype=torch.float32, device=device
+    )
+
+    def b2_call():
+        chunk_gated_delta_rule(
+            b2_q,
+            b2_k,
+            b2_v,
+            g=b2_g,
+            beta=b2_beta,
+            scale=scale,
+            output_final_state=True,
+            cu_seqlens=b2_cu,
+            cu_seqlens_cpu=b2_cu_cpu,
+            use_qk_l2norm_in_kernel=True,
+            output=b2_out,
+            output_state=b2_state,
+            state_checkpoints=b2_pad[1:-1],
+            checkpoint_cu_starts=b2_ck_starts,
+            checkpoint_every_n_tokens=every,
+        )
+
+    b2_side = torch.xpu.Stream()
+    b2_side.wait_stream(torch.xpu.current_stream())
+    with torch.xpu.stream(b2_side):
+        b2_call()
+    torch.xpu.current_stream().wait_stream(b2_side)
+    b2_graph = torch.xpu.XPUGraph()
+    with torch.xpu.graph(b2_graph, stream=b2_side):
+        b2_call()
+    b2_pad.fill_(float("nan"))
+    with profile(activities=[ProfilerActivity.XPU]) as b2_prof:
+        b2_graph.replay()
+        torch.xpu.synchronize()
+    b2_names = {
+        e.name
+        for e in b2_prof.events()
+        if e.device_type == torch.autograd.DeviceType.XPU and e.name
+    }
+    assert not any("GdnPrefillSmallBatch" in n for n in b2_names), b2_names
+    assert b2_pad[0].isnan().all() and b2_pad[-1].isnan().all()
+    assert not b2_pad[1:-1].isnan().any()
+    assert torch.equal(b2_pad[-2], b2_state[-1])
+
+
 # launch1_store_write_through: launch 1 stores A^-1 and o2 write-through while
 # its (chunk, k_head) items fit in kLaunch1WriteThroughRounds rounds of its
 # groups; DEEPKLOX_GDN_L1WT_MAX_ROUNDS overrides the bound, read once per
@@ -4961,6 +5713,53 @@ def test_prefill_launch1_store_follows_rounds_bound(max_rounds: str):
     _backend_or_skip()
     _run_child_test(
         "test_prefill_launch1_store_child", _L1WT_ENV, max_rounds, _L1WT_CHILD_ENV
+    )
+
+
+# launch1_stagger_ticks: the WG slots of a XeCore start launch 1 that many
+# clocks apart from four rounds of real (chunk, k_head) items up;
+# DEEPKLOX_GDN_L1_STAGGER_TICKS overrides the offset, read once per process
+# (empty = the default, 0 = no stagger, clamped to 100000).
+_L1STAGGER_ENV = "DEEPKLOX_GDN_L1_STAGGER_TICKS"
+_L1STAGGER_CHILD_ENV = "DEEPKLOX_GDN_L1_STAGGER_CHILD"
+# Hk16: half a round, one round, just past four rounds, a ragged batch, and a
+# batch whose padded rows reach four rounds while its chunks do not (64 vs 63).
+_L1STAGGER_SEQ_LENS = (
+    [8 * _CHUNK_SIZE],
+    [16 * _CHUNK_SIZE],
+    [64 * _CHUNK_SIZE + 1],
+    [16 * _CHUNK_SIZE, 47 * _CHUNK_SIZE + 3, _CHUNK_SIZE],
+    [32 * _CHUNK_SIZE, 31 * _CHUNK_SIZE],
+)
+
+
+def test_prefill_launch1_stagger_child():
+    """The body of test_prefill_launch1_stagger_keeps_results, run only in its
+    child process."""
+    if os.environ.get(_L1STAGGER_CHILD_ENV) != "1":
+        pytest.skip(
+            "runs only as the child of test_prefill_launch1_stagger_keeps_results"
+        )
+    for seq_lens in _L1STAGGER_SEQ_LENS:
+        names = _profiled_l2norm_prefill(list(seq_lens), 32, 128, seed=0)
+        assert _launch1_kernel_name(names), f"{seq_lens}: launch 1 did not run"
+
+
+@pytest.mark.parametrize(
+    "ticks", [pytest.param("", id="default"), "0", "6300", "200000"]
+)
+def test_prefill_launch1_stagger_keeps_results(ticks: str):
+    """The start offset only moves when work-groups start: with any
+    DEEPKLOX_GDN_L1_STAGGER_TICKS (default, off, another offset, past the
+    clamp), prefills below and past the four-round gate, a ragged batch and
+    a padded batch at the gate, match the reference. The offset is read once per process, so each
+    value runs in a child."""
+    _backend_or_skip()
+    _run_child_test(
+        "test_prefill_launch1_stagger_child",
+        _L1STAGGER_ENV,
+        ticks,
+        _L1STAGGER_CHILD_ENV,
     )
 
 
@@ -6236,13 +7035,13 @@ def _run_tiny_route_key_case(case, scale=None):
 
 def test_prefill_chunk_launch_mode_child():
     """Run only as the child of _chunk_single_launch_modes, with the tiny route
-    off: prints, for each fused-gating case with an initial state, whether the
-    chunked path took the single launch on this card."""
+    off: prints, for each case with an initial state, whether the chunked path
+    took the single launch on this card."""
     if os.environ.get(_LAUNCH_MODE_CHILD_ENV) != "1":
         pytest.skip("runs only as the child of _chunk_single_launch_modes")
     _backend_or_skip()
     for case in _TINY_ROUTE_KEY_CASES:
-        if case[0] and case[3]:
+        if case[3]:
             names = _run_tiny_route_key_case(case)[0]
             assert not any("RecurrentGdn" in n for n in names), (
                 "the tiny route is not off"
@@ -6253,9 +7052,9 @@ def test_prefill_chunk_launch_mode_child():
 
 @pytest.fixture(scope="module")
 def _chunk_single_launch_modes():
-    """Whether the chunked path takes the single launch for each fused-gating
-    case with an initial state. The launch mode depends on the card, so a child
-    with the tiny route off (the cutoff is read once per process) runs them."""
+    """Whether the chunked path takes the single launch for each case with an
+    initial state. The launch mode depends on the card, so a child with the
+    tiny route off (the cutoff is read once per process) runs them."""
     env = dict(os.environ, **{_RECURRENT_MAX_T_ENV: "0", _LAUNCH_MODE_CHILD_ENV: "1"})
     safe_path = ["-P"] if getattr(sys.flags, "safe_path", False) else []
     child = subprocess.run(
@@ -6296,12 +7095,18 @@ def test_prefill_tiny_route_keys_on_launch_mode_and_initial_state(case, request)
     _backend_or_skip()
     fused, num_v_heads, num_seqs, has_initial_state, state_dtype, seq_len = case
     single_launch = False
-    if fused and has_initial_state:
+    if has_initial_state:
         single_launch = request.getfixturevalue("_chunk_single_launch_modes")[
             _tiny_route_key_case_id(case)
         ]
+    # Precomputed gates keep their two-launch cutoff in either launch mode.
     takes_tiny_route = seq_len <= _tiny_route_max_tokens(
-        num_seqs, num_v_heads, fused, single_launch, has_initial_state, state_dtype
+        num_seqs,
+        num_v_heads,
+        fused,
+        fused and single_launch,
+        has_initial_state,
+        state_dtype,
     )
     names, ref_args, out, final = _run_tiny_route_key_case(case)
     if not any(
@@ -6786,6 +7591,8 @@ if get_test_scope() == "ci":
     del test_prefill_tiny_prefills_take_either_path
     del test_prefill_launch1_store_child
     del test_prefill_launch1_store_follows_rounds_bound
+    del test_prefill_launch1_stagger_child
+    del test_prefill_launch1_stagger_keeps_results
     del test_prefill_context_parallel_split_matches_reference
     del test_prefill_kernel_nonfull
     del test_chunked_prefill

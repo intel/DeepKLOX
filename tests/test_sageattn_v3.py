@@ -1018,6 +1018,25 @@ def test_pure_long_kv_hmt_selective_matches_reference(seq_q, seq_kv, layout):
         assert (out.double() - ref).abs().max().item() <= 2.0**-5
 
 
+@pytest.mark.parametrize("layout", ["HND", "NHD"])
+@pytest.mark.parametrize("seq_kv", [65471, 65473])
+def test_pure_long_kv_hmt_long_pair_boundary(seq_kv, layout):
+    # Both K lengths have a partial panel, but only the latter pads to 65536.
+    q, k, v = _long_kv_selective_inputs(seq_kv)
+    # Keep hot keys dominant even over 65K unselected keys.
+    q *= 2
+    scores = torch.matmul(q, k.transpose(-1, -2)) / math.sqrt(128)
+    ref = torch.matmul(torch.softmax(scores, dim=-1), v)
+
+    xq, xk, xv = (t.to(device="xpu", dtype=torch.bfloat16) for t in (q, k, v))
+    if layout == "NHD":
+        xq, xk, xv = (_nhd(t) for t in (xq, xk, xv))
+    out = sageattn_v3(xq, xk, xv, tensor_layout=layout, hmt=True, bf16_scores=True)
+    if layout == "NHD":
+        out = out.transpose(1, 2)
+    torch.testing.assert_close(out.float().cpu(), ref, rtol=0, atol=2.0**-5)
+
+
 @pytest.mark.parametrize("seq_q,seq_kv", _LONG_KV_HMT_SHAPES)
 def test_pure_long_kv_hmt_random_matches_reference(seq_q, seq_kv):
     q, k, v = _inputs(seq_q, seq_kv, heads=2, seed=seq_q * 7 + seq_kv)

@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: BSD-3-Clause
  **************************************************************************************************/
 #include <limits>
-#include <torch/extension.h>
+#include <torch/types.h>
 #include <ATen/xpu/XPUContext.h>
 
 #include "../namespace_config.h"

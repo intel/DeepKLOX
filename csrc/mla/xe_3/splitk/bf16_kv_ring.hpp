@@ -178,6 +178,8 @@ dequant_kv8_bf16_to_slm(const u32x8 &r0, const u32x8 &r1, const u32x8 &r2,
   }
   u32x2 sct{};
   XE_TRANSPOSE_U8_8x16::copy(sc_masked, sct);
+  // Finish packing both scale GRFs before scheduling the first BDPAS.
+  fence_sw();
 
   auto deq_pair = [&](auto c_tag, MmaVDeq::DVector &d0, MmaVDeq::DVector &d1,
                       MmaVDeq::DVector &d2, MmaVDeq::DVector &d3) {

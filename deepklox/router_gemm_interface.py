@@ -14,7 +14,6 @@ which the kernel expects in transposed [K, N] layout:
 
 import torch
 
-from . import _C
 
 
 def split_fp32_to_bf16x2(
@@ -64,4 +63,4 @@ def router_gemm_bf16x2(
     Returns:
         [M, N] FP32 output tensor
     """
-    return _C.router_gemm_bf16x2(a, b_high, b_low, scale)
+    return torch.ops.deepklox.router_gemm_bf16x2(a, b_high, b_low, scale)

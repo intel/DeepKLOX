@@ -34,6 +34,7 @@
 #include "gdn_prefill_xe3.h"
 #include "gdn_prefill_single_launch_conv_xe3.h"
 #include "utils.h"
+#include "gdn/gdn_host_checks.h"
 #include "gdn/kernels/gdn_attention/xe35_chunk_causal_conv1d_kernels.hpp"
 #include "gdn/kernels/gdn_attention/xe35_chunk_gated_delta_rule_kernels.hpp"
 
@@ -212,14 +213,14 @@ void launch_gdn_prefill(
   args.batch_size = batch_size;
   /* q/k/v/g/beta and output are all packed; the kernels pad only their own
    * workspaces, so a partial chunk copies nothing. */
-  args.total_seqlen = static_cast<int>(q.size(0));
-  args.total_virtual_seqlen = static_cast<int>(total_virtual);
+  args.total_seqlen = gdn_dim_i32(q.size(0), "q.size(0)");
+  args.total_virtual_seqlen = gdn_dim_i32(total_virtual, "total_virtual");
   args.packed_inputs = true;
-  args.num_k_heads = static_cast<int>(k.size(1));
-  args.num_v_heads = static_cast<int>(v.size(1));
-  args.head_k_dim = static_cast<int>(q.size(2));
-  args.head_v_dim = static_cast<int>(v.size(2));
-  args.ssm_state_stride_0 = static_cast<int>(final_state.stride(0));
+  args.num_k_heads = gdn_dim_i32(k.size(1), "k.size(1)");
+  args.num_v_heads = gdn_dim_i32(v.size(1), "v.size(1)");
+  args.head_k_dim = gdn_dim_i32(q.size(2), "q.size(2)");
+  args.head_v_dim = gdn_dim_i32(v.size(2), "v.size(2)");
+  args.ssm_state_stride_0 = gdn_dim_i32(final_state.stride(0), "final_state.stride(0)");
   /* Always nonzero here. With qk_prenormalized the kernel takes q as
    * normalized but unscaled and applies it to the output rows; otherwise its
    * norm prologue applies it to q. */
@@ -543,17 +544,20 @@ void chunk_gated_delta_rule(
           sycl::ext::oneapi::experimental::queue_state::executing &&
       find_ragged_split(host_starts, batch_size, q.size(0)).has_value();
 
-  /* Specialized Xe3P prefill kernels (D = 128, no checkpoints, launch_mode
-   * 'auto' only: 'single' and 'two' name the kernels that run). Their
+  /* Specialized Xe3P prefill kernels (D = 128, launch_mode 'auto' only:
+   * 'single' and 'two' name the kernels that run). FullChip and MidBatch run
+   * without checkpoints; SmallBatch also stores 64 B-aligned checkpoints. Their
    * persistent grids take one work-group per Xe-core, so every gate is a fill
    * of the device's Xe-core count X (xe_core_count_of):
    *   G == 3:
-   *     - FullChip<3>    : B * HK >= 3X/4, L >= 1024
+   *     - FullChip<3>    : B * HK >= 3X/4, L >= 1024 (no checkpoints)
    *     - MidBatch<3>    : (X/2 <= B * HK < 3X/4 && L >= 256) [VS=2] or
    *                        (B * HK >= 3X/4 && 64 <= L < 1024, and
-   *                         B * HK <= X below L = 256) [VS=1]
-   *     - SmallBatch     : B * HK <= X/2, L >= 256
-   *   Even G (G = 2, 4, 8, ...; HV % (2 * HK) == 0, units = B * (HV / 2)):
+   *                         B * HK <= X below L = 256) [VS=1] (no checkpoints)
+   *     - SmallBatch     : B * HK < X/2 (<= X/3 and B == 1 or eager host
+   *                        offsets with 64 B-aligned checkpoints), L >= 256
+   *   Even G (G = 2, 4, 8, ...; HV % (2 * HK) == 0, units = B * (HV / 2),
+   *           no checkpoints):
    *     - FullChip<2, 1> : units > X/2, L >= 128
    *     - FullChip<2, 2> : (3X/8 <= units <= X/2 && L >= 128) or
    *                        (X/4 <= units < 3X/8 && 128 <= L <= 1024)
@@ -565,8 +569,7 @@ void chunk_gated_delta_rule(
   const int64_t l2_bytes =
       deepklox::gdn::detail::l2_bytes_of(queue.get_device());
   if (launches == PrefillLaunches::kAuto && xe_cores > 0 && l2_bytes > 0 &&
-      !defer_to_ragged_split && !checkpoints.has_value() && q.size(2) == 128 &&
-      v.size(2) == 128 &&
+      !defer_to_ragged_split && q.size(2) == 128 && v.size(2) == 128 &&
       (v.size(1) == 3 * q.size(1) || v.size(1) % (2 * q.size(1)) == 0)) {
     const int64_t hk = q.size(1);
     const int64_t hv = v.size(1);
@@ -628,7 +631,7 @@ void chunk_gated_delta_rule(
           bp.carries_state = carries_state;
         };
     const bool is_bf16_state = (final_state.scalar_type() == at::kBFloat16);
-    if (!is_g3) {
+    if (!checkpoints.has_value() && !is_g3) {
       const int64_t units_g2 = batch_size * (hv / 2);
       const bool use_g2_vs1 = (2 * units_g2 > xe_cores && eff_max_len >= 128);
       const bool use_g2_vs2 =
@@ -670,7 +673,8 @@ void chunk_gated_delta_rule(
         (batch_size > 1 && max_seqlen <= 0)
             ? (q.size(0) + batch_size - 1) / batch_size
             : eff_max_len;
-    if (is_g3 && aligned_ok && 4 * bh >= 3 * xe_cores && g3_len >= 1024) {
+    if (!checkpoints.has_value() && is_g3 && aligned_ok &&
+        4 * bh >= 3 * xe_cores && g3_len >= 1024) {
       namespace fc = deepklox::gdn::prefill_fc;
       fc::FullChipParams fp{};
       fill_base(fp);
@@ -687,7 +691,7 @@ void chunk_gated_delta_rule(
     const bool use_mb_vs1 =
         (is_g3 && 4 * bh >= 3 * xe_cores && g3_len >= 64 && g3_len < 1024 &&
          (g3_len >= 256 || bh <= xe_cores));
-    if (aligned_ok && (use_mb_vs2 || use_mb_vs1)) {
+    if (!checkpoints.has_value() && aligned_ok && (use_mb_vs2 || use_mb_vs1)) {
       namespace mb = deepklox::gdn::prefill_mb;
       mb::MidBatchParams mp{};
       fill_base(mp);
@@ -708,8 +712,23 @@ void chunk_gated_delta_rule(
       }
       return;
     }
-    if (is_g3 && aligned_ok && 2 * bh <= xe_cores && g3_len >= 256) {
-      namespace sb = deepklox::gdn::prefill_sb;
+    namespace sb = deepklox::gdn::prefill_sb;
+    const bool has_ckpt_rows =
+        checkpoints.has_value() && checkpoints->state.size(0) > 0;
+    const bool ckpt_ok =
+        !has_ckpt_rows ||
+        (aligned(checkpoints->state.data_ptr(), 64) &&
+         checkpoints->every > 0 && checkpoints->every % sb::kChunkSize == 0);
+    const bool eager_host_offsets =
+        host_starts.has_value() &&
+        queue.ext_oneapi_get_state() ==
+            sycl::ext::oneapi::experimental::queue_state::executing;
+    // One P2 wave holds 2 * xe_cores WGs out of B * HV * 2 = 6 * bh; without
+    // exact sequence lengths, B > 1 sizes windows from total tokens.
+    const bool sb_bh_ok = checkpoints.has_value()
+        ? (3 * bh <= xe_cores && (batch_size == 1 || eager_host_offsets))
+        : (2 * bh < xe_cores);
+    if (is_g3 && aligned_ok && ckpt_ok && sb_bh_ok && g3_len >= 256) {
       /* The host loop below launches one window per auto_win chunks, so the
        * chunk count must cover the longest sequence. Only host offsets of an
        * eager call give that length exactly: while a graph records, the count
@@ -717,10 +736,6 @@ void chunk_gated_delta_rule(
        * lose its last chunks without an error. Elsewhere the count comes from the total
        * token count, an upper bound (a window past a sequence's end returns
        * at once). */
-      const bool eager_host_offsets =
-          host_starts.has_value() &&
-          queue.ext_oneapi_get_state() ==
-              sycl::ext::oneapi::experimental::queue_state::executing;
       const int64_t chunk_len_bound =
           (batch_size == 1 || eager_host_offsets) ? eff_max_len : q.size(0);
       const int max_chunks = static_cast<int>(
@@ -737,10 +752,6 @@ void chunk_gated_delta_rule(
           static_cast<int64_t>(batch_size) * hv * auto_win *
           static_cast<int64_t>(sb::SmallBatchLayout::kSlotBytes);
       auto ws_tensor = at::empty({ws_bytes}, q.options().dtype(at::kByte));
-      sb::SmallBatchParams sp{};
-      fill_base(sp);
-      sp.ws = ws_tensor.data_ptr<uint8_t>();
-      sp.max_chunks = max_chunks;
       // Keep inter-window state in FP32 when BF16 state spans multiple windows
       // so the final state is rounded to BF16 once at sequence completion.
       const bool multi_win_bf16 = is_bf16_state && (max_chunks > auto_win);
@@ -753,17 +764,49 @@ void chunk_gated_delta_rule(
                                   ? kernel_initial_state.value()
                                   : final_state);
         }
-        sp.state_in = nullptr;
-        sp.state_out = tmp_f32_state.data_ptr();
-        sp.state_stride_0 = tmp_f32_state.stride(0);
       }
-      for (int c_off = 0; c_off < max_chunks; c_off += auto_win) {
-        sp.chunk_off = c_off;
-        sp.win_chunks = std::min(auto_win, max_chunks - c_off);
-        if (is_bf16_state && !multi_win_bf16) {
-          sb::launch_prefill_smallbatch_window<sb::Bf16, 3, 2>(queue, sp);
-        } else {
-          sb::launch_prefill_smallbatch_window<float, 3, 2>(queue, sp);
+      if (has_ckpt_rows) {
+        sb::SmallBatchCkptParams sp{};
+        fill_base(sp);
+        sp.ws = ws_tensor.data_ptr<uint8_t>();
+        sp.max_chunks = max_chunks;
+        if (multi_win_bf16) {
+          sp.state_in = nullptr;
+          sp.state_out = tmp_f32_state.data_ptr();
+          sp.state_stride_0 = tmp_f32_state.stride(0);
+        }
+        sp.ckpt_state = checkpoints->state.data_ptr();
+        sp.ckpt_cu_starts = checkpoints->cu_starts.const_data_ptr<int64_t>();
+        sp.ckpt_rows = checkpoints->state.size(0);
+        sp.ckpt_stride = checkpoints->every / sb::kChunkSize;
+        const bool bf16_ckpt =
+            checkpoints->state.scalar_type() == at::kBFloat16;
+        const bool p2_bf16_state = is_bf16_state && !multi_win_bf16;
+        for (int c_off = 0; c_off < max_chunks; c_off += auto_win) {
+          sp.chunk_off = c_off;
+          sp.win_chunks = std::min(auto_win, max_chunks - c_off);
+          sb::launch_prefill_smallbatch_p1<3>(queue, sp);
+          sb::launch_prefill_smallbatch_p2_ckpt(queue, sp, p2_bf16_state,
+                                                bf16_ckpt);
+        }
+      } else {
+        sb::SmallBatchParams sp{};
+        fill_base(sp);
+        sp.ws = ws_tensor.data_ptr<uint8_t>();
+        sp.max_chunks = max_chunks;
+        if (multi_win_bf16) {
+          sp.state_in = nullptr;
+          sp.state_out = tmp_f32_state.data_ptr();
+          sp.state_stride_0 = tmp_f32_state.stride(0);
+        }
+        for (int c_off = 0; c_off < max_chunks; c_off += auto_win) {
+          sp.chunk_off = c_off;
+          sp.win_chunks = std::min(auto_win, max_chunks - c_off);
+          if (is_bf16_state && !multi_win_bf16) {
+            sb::launch_prefill_smallbatch_window<sb::Bf16, 3, 2>(queue, sp);
+          } else {
+            sb::launch_prefill_smallbatch_window<float, 3, 2>(queue, sp);
+          }
         }
       }
       if (multi_win_bf16) {
@@ -839,14 +882,18 @@ void chunk_gated_delta_rule(
   }
   /* The side stream takes the caller's priority. The pool is round-robin and
    * includes the default stream, so a stream equal to the current one is
-   * asked for once more; the split is skipped only if it still matches. */
+   * asked for once more; the split is skipped only if it still matches, or if
+   * the side stream already records a graph (another thread's capture). A
+   * capture that starts on it during this call is not detected. */
   const c10::xpu::XPUStream current = c10::xpu::getCurrentXPUStream();
   std::optional<c10::xpu::XPUStream> side;
   if (split.has_value()) {
     for (int i = 0; i < 2 && (!side || *side == current); ++i)
       side = c10::xpu::getStreamFromPool(current.priority(),
                                          current.device_index());
-    if (*side == current)
+    if (*side == current ||
+        side->queue().ext_oneapi_get_state() !=
+            sycl::ext::oneapi::experimental::queue_state::executing)
       split.reset();
   }
   if (!split.has_value()) {
@@ -910,21 +957,23 @@ ConvLaunchArgs make_conv_launch_args(
     int64_t total_virtual,
     int64_t max_seqlen_hint,
     bool conv_in_chunk_kernels) {
-  const int batch_size = static_cast<int>(query_start_loc.size(0) - 1);
+  const int batch_size =
+      gdn_dim_i32(query_start_loc.size(0) - 1, "query_start_loc.size(0) - 1");
   const int64_t total_tokens = x.size(1);
   ConvLaunchArgs args;
   auto& g = args.gdn;
   g.batch_size = batch_size;
-  g.total_seqlen = static_cast<int>(total_tokens);
+  g.total_seqlen = gdn_dim_i32(total_tokens, "total_tokens");
   /* The exact padded total when the caller has the lengths: the launcher's
    * fallback rule counts launch 1's items from it. */
-  g.total_virtual_seqlen = static_cast<int>(
-      total_virtual >= 0 ? total_virtual : padded_rows_bound(total_tokens, batch_size));
+  g.total_virtual_seqlen = gdn_dim_i32(
+      total_virtual >= 0 ? total_virtual : padded_rows_bound(total_tokens, batch_size),
+      "total_virtual");
   g.packed_inputs = true;
-  g.num_k_heads = static_cast<int>(num_k_heads);
-  g.num_v_heads = static_cast<int>(num_v_heads);
-  g.head_k_dim = static_cast<int>(head_k_dim);
-  g.head_v_dim = static_cast<int>(head_v_dim);
+  g.num_k_heads = gdn_dim_i32(num_k_heads, "num_k_heads");
+  g.num_v_heads = gdn_dim_i32(num_v_heads, "num_v_heads");
+  g.head_k_dim = gdn_dim_i32(head_k_dim, "head_k_dim");
+  g.head_v_dim = gdn_dim_i32(head_v_dim, "head_v_dim");
   // Launch 1 normalizes q/k and folds the scale into its q row factors.
   g.qk_prenormalized = false;
   // The in-kernel conv needs the int32 starts shared with the conv arguments.
@@ -939,10 +988,10 @@ ConvLaunchArgs make_conv_launch_args(
   c.num_v_heads = g.num_v_heads;
   c.head_k_dim = g.head_k_dim;
   c.head_v_dim = g.head_v_dim;
-  c.conv_width = static_cast<int>(weight.size(1));
+  c.conv_width = gdn_dim_i32(weight.size(1), "weight.size(1)");
   // x's rows are mixed_qkv's, x.stride(1) apart.
   c.mixed_qkvz_row_elems =
-      static_cast<int>(total_tokens > 1 ? x.stride(1) : x.size(0));
+      gdn_dim_i32(total_tokens > 1 ? x.stride(1) : x.size(0), "x row pitch");
   c.reorder_input = true;
   c.query_start_loc = g.query_start_loc;
   c.fuse_l2norm = false;
@@ -1306,7 +1355,8 @@ void chunk_gated_delta_rule_with_conv(
               "Xe3p chunk_gated_delta_rule_with_conv: launch_mode='two' needs "
               "conv_placement='chunk_kernels'");
   using T = cutlass::bfloat16_t;
-  const int batch_size = static_cast<int>(query_start_loc.size(0) - 1);
+  const int batch_size =
+      gdn_dim_i32(query_start_loc.size(0) - 1, "query_start_loc.size(0) - 1");
   const int64_t total_tokens = x.size(1);
 
   TORCH_CHECK(
@@ -1391,7 +1441,7 @@ void chunk_gated_delta_rule_with_conv(
   auto [c, g] = make_conv_launch_args(
       x, weight, query_start_loc, num_k_heads, num_v_heads, head_k_dim,
       head_v_dim, total_virtual, longest_seqlen, conv_in_chunk_kernels);
-  g.ssm_state_stride_0 = static_cast<int>(final_state.stride(0));
+  g.ssm_state_stride_0 = gdn_dim_i32(final_state.stride(0), "final_state.stride(0)");
   g.scale = scale;
   // Head-major raw gates, what the conv front-end hands over.
   g.A_log = gating.A_log.const_data_ptr<float>();
@@ -1427,9 +1477,9 @@ void chunk_gated_delta_rule_with_conv(
       ? has_initial_state->data_ptr<bool>() : nullptr;
   c.token_indx = nullptr;
   c.conv_state = conv_states.data_ptr();
-  c.conv_state_stride_slot = static_cast<int>(conv_states.stride(0));
-  c.conv_state_stride_tap = static_cast<int>(conv_states.stride(2));
-  c.conv_state_stride_chan = static_cast<int>(conv_states.stride(1));
+  c.conv_state_stride_slot = gdn_dim_i32(conv_states.stride(0), "conv_states.stride(0)");
+  c.conv_state_stride_tap = gdn_dim_i32(conv_states.stride(2), "conv_states.stride(2)");
+  c.conv_state_stride_chan = gdn_dim_i32(conv_states.stride(1), "conv_states.stride(1)");
   c.z = nullptr;
   c.conv_weight_tap_major_tmp = nullptr;
   c.activation = use_silu ? deepklox::gdn::ConvAct::silu : deepklox::gdn::ConvAct::none;
@@ -1499,8 +1549,7 @@ void chunk_gated_delta_rule_with_conv(
 // cheaper where it takes the single launch, and, at larger head counts, cheaper
 // again without an initial state to load. Entry i covers up to
 // kRecurrentTotalHeadsBuckets[i] total heads; the last, every larger count.
-// Precomputed gates take the single launch only for sequences far longer than
-// MTP covers, so their tables do not split by launch mode; the single launch
+// Precomputed gates use one table in either launch mode; the single launch
 // always carries an initial state.
 static constexpr int64_t kRecurrentTotalHeadsBuckets[] = {
     32, 64, 128, 256, 512, 1024, 2048, 4096};
@@ -1608,9 +1657,8 @@ bool can_run_chunk_gated_delta_rule_recurrent(
         initial_state.has_value());
   };
   const int two_launch_max = max_tokens(false);
-  /* Only fused gating with an initial state can take the chunked single
-   * launch at these lengths. Build its plan only when the launch mode changes
-   * the answer. */
+  /* Only fused gating with an initial state has a single-launch cutoff.
+   * Build its plan only when the launch mode changes the answer. */
   if (!gating.has_value() || !initial_state.has_value()) {
     return max_seqlen <= two_launch_max;
   }
@@ -1668,8 +1716,8 @@ void chunk_gated_delta_rule_recurrent(
       initial_state.has_value() ? has_initial_state : nullptr,
       /*zero_initial_state=*/!initial_state.has_value(),
       batch_size != 1 ? query_start_loc.const_data_ptr<int>() : nullptr,
-      static_cast<int>(batch_size),
-      static_cast<int>(batch_size != 1 ? max_seqlen : q.size(0)),
+      gdn_dim_i32(batch_size, "cu_seqlens.size(0) - 1"),
+      gdn_dim_i32(batch_size != 1 ? max_seqlen : q.size(0), "max_seqlen"),
       scale, use_qk_l2norm);
 }
 

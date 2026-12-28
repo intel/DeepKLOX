@@ -1085,7 +1085,11 @@ at::Tensor kda_prefill_with_conv(
     const at::Tensor& state_indices,
     double lower_bound,
     const c10::optional<at::Tensor>& v_conv_weight_tap_major,
-    const c10::optional<at::Tensor>& out) {
+    const c10::optional<at::Tensor>& out,
+    const c10::optional<at::Tensor>& checkpoint_state,
+    const c10::optional<at::Tensor>& checkpoint_cu_starts,
+    const c10::optional<at::Tensor>& checkpoint_indices,
+    int64_t checkpoint_every_n_tokens) {
 #if !defined(DEEPKLOX_ENABLED_KERNELS_CAUSAL_CONV1D)
     TORCH_CHECK(false,
                 "kda_prefill_with_conv: rebuild with DEEPKLOX_ENABLED_KERNELS "
@@ -1134,6 +1138,30 @@ at::Tensor kda_prefill_with_conv(
                           cu_seqlens.scalar_type() == at::kInt,
                       op, ": cu_seqlens must be a 1-D int32 [B + 1] tensor");
     const int64_t B = cu_seqlens.numel() - 1;
+    const bool want_checkpoints = checkpoint_state.has_value();
+    TORCH_CHECK_VALUE(want_checkpoints == checkpoint_cu_starts.has_value() &&
+                          want_checkpoints == checkpoint_indices.has_value(),
+                      op, ": checkpoint_state, checkpoint_cu_starts and "
+                      "checkpoint_indices go together");
+    TORCH_CHECK_VALUE(want_checkpoints || checkpoint_every_n_tokens == 0, op,
+                      ": checkpoint_every_n_tokens needs checkpoint_state");
+    // The overlap checks below read checkpoint_state as [M, H, D, D] rows.
+    TORCH_CHECK_VALUE(
+        !want_checkpoints ||
+            (checkpoint_state->dim() == 4 &&
+             checkpoint_state->sizes().slice(1) == at::IntArrayRef({H, D, D}) &&
+             checkpoint_state->scalar_type() == initial_state.scalar_type()),
+        op,
+        ": checkpoint_state must be [M, H, D, D] with initial_state's "
+        "dtype");
+    FLASH_NAMESPACE::FlashKdaCheckpoints checkpoints;
+    if (want_checkpoints) {
+        // flash_kda_xe3 validates the grid tensors (int32 only: narrowing
+        // int64 would wrap out-of-range rows onto valid ones).
+        checkpoints = FLASH_NAMESPACE::FlashKdaCheckpoints{
+            *checkpoint_state, *checkpoint_cu_starts, *checkpoint_indices,
+            checkpoint_every_n_tokens};
+    }
     const auto bf16 = at::kBFloat16;
     const auto f32 = at::kFloat;
     TORCH_CHECK_VALUE(
@@ -1175,7 +1203,9 @@ at::Tensor kda_prefill_with_conv(
         TORCH_CHECK_VALUE(t->device() == dev, op,
                           ": all tensors must be on qkv's device");
     }
-    for (const auto* t : {&has_initial_state, &v_conv_weight_tap_major, &out}) {
+    for (const auto* t :
+         {&has_initial_state, &v_conv_weight_tap_major, &out,
+          &checkpoint_state, &checkpoint_cu_starts, &checkpoint_indices}) {
         TORCH_CHECK_VALUE(!t->has_value() || (*t)->device() == dev, op,
                           ": all tensors must be on qkv's device");
     }
@@ -1202,6 +1232,15 @@ at::Tensor kda_prefill_with_conv(
     TORCH_CHECK_VALUE(slots_contiguous(initial_state), op,
                       ": initial_state slots must be contiguous [H, D, D] "
                       "and must not overlap");
+    if (want_checkpoints) {
+        TORCH_CHECK_VALUE(
+            checkpoint_state->size(0) <=
+                    std::numeric_limits<int32_t>::max() &&
+                slots_contiguous(*checkpoint_state),
+            op,
+            ": checkpoint_state slots must be contiguous [H, D, D], must not "
+            "overlap, and may hold at most INT32_MAX slots");
+    }
     // The conv kernels read the old taps of a slot while writing its new ones,
     // and a tap row (padding included) must end before the next tap starts.
     TORCH_CHECK_VALUE(conv_state.stride(2) == 1 &&
@@ -1243,6 +1282,29 @@ at::Tensor kda_prefill_with_conv(
                 inputs.push_back(&**t);
             }
         }
+        if (want_checkpoints) {
+            // FlashKDA reads the grid after the conv writes conv_state.
+            inputs.push_back(&*checkpoint_cu_starts);
+            inputs.push_back(&*checkpoint_indices);
+        }
+        if (want_checkpoints) {
+            // Written in place while every input is read. As in kda_prefill,
+            // checkpoint_state may be the recurrent-state pool itself (the
+            // destination rows are then other slots than the batch's), and
+            // conv_state may interleave with it row by row.
+            for (const at::Tensor* t : inputs) {
+                TORCH_CHECK_VALUE(!may_overlap(*checkpoint_state, *t), op,
+                                  ": checkpoint_state must not overlap any "
+                                  "input");
+            }
+            TORCH_CHECK_VALUE(!pools_overlap(conv_state, *checkpoint_state),
+                              op,
+                              ": checkpoint_state must not overlap conv_state");
+            if (out.has_value()) {
+                TORCH_CHECK_VALUE(!may_overlap(*checkpoint_state, *out), op,
+                                  ": checkpoint_state must not overlap out");
+            }
+        }
         for (const at::Tensor* pool : {static_cast<const at::Tensor*>(
                                            &conv_state),
                                        static_cast<const at::Tensor*>(
@@ -1272,7 +1334,10 @@ at::Tensor kda_prefill_with_conv(
 
     const at::Tensor cu = cu_seqlens.contiguous();
     const at::Tensor g_c = g.contiguous();
-    const at::Tensor beta_c = beta.contiguous();
+    // The fused route reads row-strided beta (a column slice of the
+    // projection) in place; kda_prefill needs it contiguous.
+    const at::Tensor beta_f = FLASH_NAMESPACE::beta_rows_readable(beta)
+        ? beta : beta.contiguous();
     // Every kernel skips a slot outside its own pool. With int32 indices and
     // pools of one size they all skip the same sequences; otherwise mask the
     // slots outside either pool to -1 (the conv pad slot) first.
@@ -1311,6 +1376,18 @@ at::Tensor kda_prefill_with_conv(
     conv.x_stride = qkv.stride(0);
     conv.has_init = hi.has_value() ? hi->data_ptr<bool>() : nullptr;
     conv.num_slots = conv_state.size(0);
+    // The grid is checked here, before any conv kernel writes conv_state
+    // (flash_kda_xe3 and kda_prefill check it again when they run).
+    if (want_checkpoints) {
+        try {
+            FLASH_NAMESPACE::flash_kda_check_checkpoints(
+                checkpoints, output_for_check(), q_raw, k_raw,
+                v_raw.view({T, H, D}), g_c, beta_f, A_log, dt_bias, cu, idx,
+                initial_state, B, H, D);
+        } catch (const c10::Error& e) {
+            TORCH_CHECK_VALUE(false, op, ": ", e.what_without_backtrace());
+        }
+    }
 
     at::Tensor v;
     bool fuse = conv_fuse_route(backend, T, B, H);
@@ -1320,14 +1397,15 @@ at::Tensor kda_prefill_with_conv(
         // conv_state below, so only check eligibility here; flash_kda_xe3
         // re-checks the same arguments when it runs.
         const std::string why = FLASH_NAMESPACE::flash_kda_decline_reason(
-            queue, output_for_check(), q_raw, k_raw, v, g_c, beta_c,
+            queue, output_for_check(), q_raw, k_raw, v, g_c, beta_f,
             initial_state, dt_bias, lb, cu, idx, B, T, H, D, mode, &conv);
-        // With the backend unset, whatever FlashKDA declines runs unfused;
-        // a selected FlashKDA backend never falls back.
+        // With the backend unset, whatever the fused route declines runs
+        // unfused, checkpoints included (that route checks plain FlashKDA,
+        // which stores them, below); a selected FlashKDA backend never falls
+        // back.
         if (!why.empty()) {
-            TORCH_CHECK_VALUE(
-                !FLASH_NAMESPACE::is_flashkda_backend(backend), op,
-                ": flashkda declined: ", why);
+            TORCH_CHECK_VALUE(!FLASH_NAMESPACE::is_flashkda_backend(backend),
+                              op, ": flashkda declined: ", why);
             fuse = false;
             if (!out.has_value()) {
                 // Only checked; kda_prefill allocates its own output.
@@ -1337,10 +1415,13 @@ at::Tensor kda_prefill_with_conv(
     }
 
     if (!fuse) {
+        // kda_prefill needs a contiguous beta.
+        const at::Tensor beta_c = beta_f.contiguous();
         const at::Tensor q = at::empty({T, H, D}, qkv.options());
         const at::Tensor k = at::empty({T, H, D}, qkv.options());
         v = v.defined() ? v : at::empty({T, H, D}, qkv.options());
-        if (FLASH_NAMESPACE::is_flashkda_backend(backend)) {
+        // kda_prefill stores checkpoints only through FlashKDA.
+        if (FLASH_NAMESPACE::is_flashkda_backend(backend) || want_checkpoints) {
             // kda_prefill runs FlashKDA, which validates after the conv. It
             // hands FlashKDA fp32 beta logits, so check with those.
             const at::Tensor beta_f32 = beta_c.scalar_type() == at::kFloat
@@ -1367,7 +1448,17 @@ at::Tensor kda_prefill_with_conv(
             q, k, v, g_c, beta_c, cu, A_log, dt_bias, lower_bound,
             c10::nullopt, initial_state, idx, /*use_qk_l2norm=*/true,
             output.defined() ? c10::optional<at::Tensor>(output)
-                             : c10::nullopt));
+                             : c10::nullopt,
+            want_checkpoints
+                ? c10::optional<at::Tensor>(*checkpoint_state)
+                : c10::nullopt,
+            want_checkpoints
+                ? c10::optional<at::Tensor>(*checkpoint_cu_starts)
+                : c10::nullopt,
+            want_checkpoints
+                ? c10::optional<at::Tensor>(*checkpoint_indices)
+                : c10::nullopt,
+            checkpoint_every_n_tokens));
     }
 
     if (T > 0) {
@@ -1383,9 +1474,9 @@ at::Tensor kda_prefill_with_conv(
     // contract, so reject here (a non-strict return would skip the kernels
     // and still commit conv_state).
     FLASH_NAMESPACE::flash_kda_xe3(
-        queue, output, q_raw, k_raw, v, g_c, beta_c, initial_state, A_log,
+        queue, output, q_raw, k_raw, v, g_c, beta_f, initial_state, A_log,
         dt_bias, lb, cu, idx, B, T, H, D, mode, /*strict=*/true,
-        /*checkpoints=*/nullptr, &conv);
+        want_checkpoints ? &checkpoints : nullptr, &conv);
     deepklox::nd_launch_1d<KdaConvStateCommitKernel>(
         queue, static_cast<size_t>(B * 2 * hd),
         KdaConvStateCommit{

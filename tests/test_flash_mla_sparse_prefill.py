@@ -144,7 +144,7 @@ def test_flash_mla_sparse_prefill_fwd(s_q, h_q, d_qk, topk, has_topk_length, has
 
 # Token-parallel layout: BF16 workspace of compressed rows followed by SWA rows;
 # each query takes causal compressed top-k plus its SWA window.
-@pytest.mark.parametrize("h_q", [64, 128])
+@pytest.mark.parametrize("h_q", [16, 64, 128])
 def test_flash_mla_sparse_prefill_fwd_tpa_bf16(h_q):
     from deepklox import flash_mla_sparse_fwd
     device = "xpu"

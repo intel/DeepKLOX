@@ -42,6 +42,8 @@
     expert itself: no plan, no barrier.
 
     kBias adds the expert's row of the [num_experts, N] Bias (MoeBias: fp32, bf16 or fp16) in the epilogue.
+    MoeSiluMxQuantActivation: the gate/up GEMM, D stored MX quantized to quant_args (as
+    MoEGEMMGreedy); a tile of 16-column subgroups goes through SLM after the plan (stage_words).
 */
 #pragma once
 
@@ -60,6 +62,10 @@ inline constexpr int32_t kDecodeMaxRowTile = 128;
 CUTE_DEVICE int32_t decode_row_tile(int32_t remaining) {
   return remaining <= 8 ? 8 : remaining <= 32 ? 32 : remaining <= 64 ? 64 : kDecodeMaxRowTile;
 }
+
+// The SLM words a decode workgroup stages its quantized tile at, after ahead_words of plan,
+// tile claim and K-split partials.
+CUTE_HOST_DEVICE constexpr int32_t decode_stage_offset(int32_t ahead_words) { return (ahead_words + 15) / 16 * 16; }
 
 // The chunked direct grid's lookup: lane l holds experts [l * per, (l + 1) * per), at most
 // kDecodeChunkLaneExperts of them (16 lanes cover kDecodeChunkMaxExperts).
@@ -121,21 +127,34 @@ CUTE_DEVICE bool find_decode_chunk(const int32_t *M_per_expert, int32_t num_expe
 // DecodeTiles: Mma8 / Mma16 / Mma32 / Mma64 / Mma128 (one subgroup in M, kN wide), ScaleMma, kN, kThreads,
 // kKGroups (> 1: the K loop split over that many subgroup groups, at most 16 rows an expert);
 // with kMaxRows > 0 Mma8 / Mma16 / Mma32 instead; kChunkRows > 0 (Direct only): one workgroup a
-// (kChunkRows-row chunk, N tile).
+// (kChunkRows-row chunk, N tile); kRowStep (kMaxRows 0: the largest row tile, 32 or 128),
+// kStageWords (0, or the staged quantized store's BLK_M x kN floats).
 template <bool Direct, bool kBias, class Mainloop, class GmemTiledCopyA, class GmemTiledCopyB,
           class GmemTiledCopyD, class LayoutA, class LayoutB, class LayoutD, class DecodeTiles,
-          typename ElementA, typename ElementB, typename ElementS, typename ElementD>
+          class Activation = MoeNoActivation, typename ElementA, typename ElementB, typename ElementS,
+          typename ElementD>
 CUTE_DEVICE void MoEGEMMDecode(const ElementA *Activations, const ElementB *Weights,
                                const ElementS *ScalesA, const ElementS *ScalesB, ElementD *Outputs,
                                const int32_t *M_per_expert, const int32_t num_experts, const int32_t N,
                                const int32_t K, const int32_t weights_k, const int32_t GroupN,
                                const int32_t GroupK, const MoeBias Bias, int32_t *scratch,
-                               int32_t *tile_counter = nullptr) {
+                               int32_t *tile_counter = nullptr, const MoeGateUpQuantArgs quant_args = {}) {
   using Scales = MoeLaunchScales<Mainloop, typename DecodeTiles::ScaleMma, ElementA, ElementS>;
   const Scales launch_scales(ScalesA, ScalesB, N, K, GroupN, GroupK, /*fp16_scales=*/false);
   const int32_t n_tiles = cute::ceil_div(N, DecodeTiles::kN);
   // K split: the groups' partial sums sit after the plan words.
   const int32_t partials_offset = Direct ? 0 : greedy_decode_plan_words(num_experts);
+  constexpr bool kQuantOut = kMoeQuantOut<Activation>;
+  static_assert(!kMoeGateUp<Activation> || (kQuantOut && !kBias), "decode gate/up: the quantized output only, no bias");
+  static_assert(!kQuantOut || (DecodeTiles::kKGroups == 1 && DecodeTiles::kMaxRows == 0),
+                "decode: the quantized output runs the plain tiles only");
+  const int32_t output_n = kQuantOut ? N / 2 : N;
+  MoeGateUpQuant quant{};
+  if constexpr (DecodeTiles::kStageWords > 0) {
+    quant.stage = reinterpret_cast<float *>(
+        scratch + decode_stage_offset((Direct ? 0 : greedy_decode_plan_words(num_experts) + kGreedyClaimWords) +
+                                      DecodeTiles::kPartialWords));
+  }
 
   // One (expert, N tile): the expert's rows in row tiles.
   auto run_tile = [&](int32_t expert, int32_t n_tile, int32_t rows, int64_t row_offset,
@@ -151,7 +170,10 @@ CUTE_DEVICE void MoEGEMMDecode(const ElementA *Activations, const ElementB *Weig
         const_cast<ElementB *>(reinterpret_cast<const ElementB *>(
             reinterpret_cast<const uint8_t *>(Weights) + b_bytes)),
         N, weights_k);
-    auto D = make_greedy_tensor<ElementD, LayoutD>(Outputs + row_offset * N, rows, N);
+    auto D = make_greedy_tensor<ElementD, LayoutD>(Outputs + row_offset * output_n, rows, output_n);
+    if constexpr (kQuantOut) {
+      quant.select_expert<ElementA>(quant_args, num_experts, expert, row_offset, output_n);
+    }
     auto scales = launch_scales.operands(expert, static_cast<int32_t>(scale_a_offset), rows, row_offset);
     cute::conditional_t<kBias, MoeBias, MoeNoBias> bias{};
     if constexpr (kBias) {
@@ -189,17 +211,25 @@ CUTE_DEVICE void MoEGEMMDecode(const ElementA *Activations, const ElementB *Weig
         mainloop(typename DecodeTiles::Mma32{});
       }
     } else {
-    for (int32_t offset = 0; offset < rows; offset += kDecodeMaxRowTile) {
+    for (int32_t offset = 0; offset < rows; offset += DecodeTiles::kRowStep) {
       const auto coord = make_coord(offset, n_tile, _, 0);
       auto mainloop = [&](auto mma) {
-        moe_mainloop<GmemTiledCopyA, GmemTiledCopyB, GmemTiledCopyD, Mainloop, MoeDefaultTilePolicy>(
-            A, B, scales, D, coord, mma, store, bias);
+        moe_mainloop<GmemTiledCopyA, GmemTiledCopyB, GmemTiledCopyD, Mainloop, MoeDefaultTilePolicy, Activation>(
+            A, B, scales, D, coord, mma, store, bias, 0, {}, quant);
       };
-      switch (decode_row_tile(rows - offset)) {
-      case 8:  mainloop(typename DecodeTiles::Mma8{}); break;
-      case 32: mainloop(typename DecodeTiles::Mma32{}); break;
-      case 64: mainloop(typename DecodeTiles::Mma64{}); break;
-      default: mainloop(typename DecodeTiles::Mma128{}); break;
+      const int32_t row_tile = decode_row_tile(cute::min(rows - offset, DecodeTiles::kRowStep));
+      if (row_tile == 8) {
+        mainloop(typename DecodeTiles::Mma8{});
+      } else if constexpr (DecodeTiles::kRowStep == 32) {
+        mainloop(typename DecodeTiles::Mma32{});
+      } else if (row_tile == 32) {
+        mainloop(typename DecodeTiles::Mma32{});
+      } else {
+        if (row_tile == 64) {
+          mainloop(typename DecodeTiles::Mma64{});
+        } else {
+          mainloop(typename DecodeTiles::Mma128{});
+        }
       }
     }
     }

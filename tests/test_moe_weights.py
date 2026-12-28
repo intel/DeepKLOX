@@ -35,13 +35,12 @@ def _zero_pad_k(b, group_k):
 
 def _reference_prepack_kn(b):
     """prepack_b_kn's formula over an [E, N, K] 1- or 2-byte tensor, K zero-padded
-    to whole atom groups (32 K for bf16, 64 K for fp8; two atoms each):
+    to whole groups of 32 K (an fp8 atom, two bf16 atoms):
       a = k / kKAtom; row = ((a/G * N/16 + n/16) * G + a%G) * 8 + (k % kKAtom) / kPack
       dst[(row * 16 + n%16) * kPack + k % kPack] = B[n][k]"""
     bits = b.element_size() * 8
     raw = _zero_pad_k(
-        b.contiguous().view(torch.uint8 if bits == 8 else torch.int16),
-        64 if bits == 8 else 32,
+        b.contiguous().view(torch.uint8 if bits == 8 else torch.int16), 32
     )
     num_experts, n_dim, k_dim = raw.shape
     k_pack, k_atom, group = prepack_geometry_xe3(bits)
@@ -114,8 +113,7 @@ def _packed_shape(dtype, num_experts, n, k):
     """[E, N, padded K] (padded K/2 for 4-bit) of the packed image."""
     if dtype == torch.uint8:
         return (num_experts, n, -(-k // 64) * 32)
-    group_k = 64 if dtype.itemsize == 1 else 32
-    return (num_experts, n, -(-k // group_k) * group_k)
+    return (num_experts, n, -(-k // 32) * 32)
 
 
 class TestPrepackMoeWeights:
@@ -189,8 +187,8 @@ class TestPrepackMoeWeights:
             (16, 16, 32),
             (16, 32, 32),
             (16, 80, 96),
-            (8, 80, 128),
-            (8, 288, 320),
+            (8, 80, 96),
+            (8, 288, 288),
             (4, 16, 64),
             (4, 80, 128),
             (4, 288, 320),
@@ -198,7 +196,7 @@ class TestPrepackMoeWeights:
         ],
     )
     def test_padded_k(self, bits, k, padded):
-        # cute::XeVnniPack::padded_k: whole groups of 64 K (4-bit, fp8) or 32 K (bf16).
+        # cute::XeVnniPack::padded_k: whole groups of 64 K (4-bit) or 32 K.
         assert prepack_shape_supported_xe3(bits, 16, k)
         assert prepacked_k_xe3(bits, k) == padded
 
@@ -253,10 +251,10 @@ class TestPrepackMoeWeights:
         )
 
     def test_geometry_matches_sycl_tla_defaults(self):
-        # kPack = 32/bits, kKAtom = 256/bits, bf16 / fp8 atom group 2 (moe_inputs.hpp).
+        # kPack = 32/bits, kKAtom = 256/bits, bf16 atom group 2 (moe_inputs.hpp).
         assert XE3_PREPACK_ATOM_GROUP_BF16 == 2
         assert prepack_geometry_xe3(4) == (8, 64, 1)
-        assert prepack_geometry_xe3(8) == (4, 32, 2)
+        assert prepack_geometry_xe3(8) == (4, 32, 1)
         assert prepack_geometry_xe3(16) == (2, 16, 2)
 
 

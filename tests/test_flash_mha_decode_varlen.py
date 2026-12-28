@@ -9,11 +9,15 @@ from deepklox import flash_attn_varlen_func, flash_attn_with_kvcache
 from deepklox.flash_attn_interface import _flash_attn_forward
 
 from .mha_test_utils import (
+    FP8_DTYPE,
     QuantizedMha,
+    check_decode_replay,
+    fp16q_fp8kv_bf16_tolerance,
     is_xe3,
     mha_varlen_ref,
     pack_paged_kv,
     pack_paged_kv_hnd,
+    skip_if_head_dim_not_built,
     skip_if_head_dim_unsupported,
     skip_if_page_size_unsupported,
 )
@@ -74,6 +78,110 @@ def test_flash_mha_decode_varlen(kind, head_size, heads, kv_lens, page_size, kv_
     run_decode_varlen(kind, head_size, heads, kv_lens, page_size, kv_layout)
 
 
+@pytest.mark.parametrize(
+    "block_scale,batch,kv_heads,group,max_kv",
+    [
+        (block_scale, batch, kv_heads, group, length)
+        for block_scale in (False, True)
+        for batch, kv_heads, group in ((2, 8, 8), (8, 4, 8))
+        for length in (16384, 16385)
+    ]
+    + [
+        (False, 4, 4, 8, 16385),
+        (False, 8, 4, 16, 16385),
+        (True, 8, 2, 16, 16385),
+        (True, 8, 4, 16, 16385),
+    ],
+)
+@torch.inference_mode()
+def test_flash_mha_decode_varlen_long_mixed(
+    block_scale, batch, kv_heads, group, max_kv
+) -> None:
+    torch.set_default_device("xpu")
+    torch.xpu.set_device("xpu:0")
+    torch.manual_seed(0)
+    page_size, dim = 512, 128
+    lens = [max_kv] + [257 + 31 * i for i in range(batch - 1)]
+    cu_q, cu_k = cumulative([1] * batch), cumulative(lens)
+    q = (torch.randn(batch, kv_heads * group, dim) / 5).half()
+    shape = (sum(lens), kv_heads, dim)
+    k = torch.randn(shape).to(FP8_DTYPE)
+    v = torch.randn(shape)
+    v[max_kv - 1] = 256
+    v = v.to(FP8_DTYPE)
+    k_cache, v_cache, table = pack_paged_kv(k, v, lens, page_size)
+
+    if block_scale:
+        # K scales group channels, V scales group physical pool rows.
+        rows = k_cache.size(0) * page_size
+        k_scale = torch.randint(
+            126, 129, (kv_heads, dim // 32, rows), dtype=torch.uint8
+        )
+        v_scale = torch.randint(
+            126, 129, (kv_heads, rows // 32, dim), dtype=torch.uint8
+        )
+        k_scale = k_scale.view(torch.float8_e8m0fnu)
+        v_scale = v_scale.view(torch.float8_e8m0fnu)
+        physical = torch.cat(
+            [
+                (pages[:, None] * page_size + torch.arange(page_size)).flatten()[
+                    :length
+                ]
+                for pages, length in zip(table, lens)
+            ]
+        )
+        sk = k_scale.float()[:, :, physical].permute(2, 0, 1).repeat_interleave(32, -1)
+        sv = v_scale.float()[:, physical // 32, :].transpose(0, 1)
+        k_scale = k_scale.unsqueeze(0)
+        v_scale = v_scale.unsqueeze(0)
+    else:
+        sk = k_scale = torch.tensor(0.5)
+        sv = v_scale = torch.tensor(0.25)
+
+    expected = mha_varlen_ref(
+        q.float().cpu(),
+        (k.float() * sk).cpu(),
+        (v.float() * sv).cpu(),
+        cu_q.tolist(),
+        cu_k.tolist(),
+        False,
+        torch.float16,
+    )
+    out = torch.empty_like(q, dtype=torch.bfloat16)
+
+    def run():
+        flash_attn_varlen_func(
+            q,
+            k_cache,
+            v_cache,
+            cu_q,
+            cu_k,
+            1,
+            max_kv,
+            softmax_scale=dim**-0.5,
+            out=out,
+            block_table=table,
+            k_descale=k_scale,
+            v_descale=v_scale,
+        )
+        return out
+
+    with skip_if_page_size_unsupported():
+        run()
+    tol = fp16q_fp8kv_bf16_tolerance(sv.max().item(), min(lens))
+    torch.testing.assert_close(out.float().cpu(), expected, **tol)
+    if max_kv > 16384 and hasattr(torch.xpu, "XPUGraph"):
+        check_decode_replay(run, v_cache, expected, **tol)
+
+
+# BF16 hdim256 GQA-8 decode with batch x KV heads >= 128 and KV >= 4096 takes the 16-row tile.
+@pytest.mark.parametrize("kv_layout", ["hnd", "nhd"])
+@torch.inference_mode()
+def test_flash_mha_decode_varlen_d256_bf16_high_batch(kv_layout) -> None:
+    with skip_if_head_dim_not_built(256):
+        run_decode_varlen("bf16", 256, (8, 1), [4096] * 128, 256, kv_layout)
+
+
 # Full-FP8 hdim128 decode with 4 KV heads, GQA groups 4, 8 and 16, batch >= 16 and KV >= 512 on NHD
 # pages: the shapes of the flattened-SLM BLHD decode kernel. Group 2 and batch 8 keep the regular kernel.
 FLAT_DECODE_HEADS = [(16, 4), (32, 4), (64, 4), (8, 4)]
@@ -87,6 +195,27 @@ FLAT_DECODE_KV_LENS = [[512 + 61 * i for i in range(16)], [2048] * 16, [700 + 37
 @torch.inference_mode()
 def test_flash_mha_decode_varlen_blhd_flat_fp8(heads, kv_lens, page_size, use_seqused_k) -> None:
     run_decode_varlen("fp8_e4m3", 128, heads, kv_lens, page_size, "nhd", use_seqused_k)
+
+
+# hdim64 FP4: a Q head is 32 B, so the base of every odd head is moved back to 64 B by a
+# column offset. One Q head per KV head on 8 KV heads, and GQA groups 1 and 13 on 2.
+FP4_HD64_CASES = {
+    "gqa1_kv8_mixed": ((8, 8), [1, 17, 300]),
+    "gqa1_kv8_ragged": ((8, 8), [128, 1000, 64, 5000, 3]),
+    "gqa1_mixed": ((2, 2), [1, 63, 64, 65, 257, 1500]),
+    "gqa13_mixed": ((26, 2), [1, 63, 64, 65, 257, 1500]),
+}
+
+
+@pytest.mark.parametrize(
+    "heads,kv_lens", list(FP4_HD64_CASES.values()), ids=list(FP4_HD64_CASES)
+)
+@pytest.mark.parametrize("page_size", [64, 256])
+@pytest.mark.parametrize("kv_layout", ["hnd", "nhd"])
+@torch.inference_mode()
+def test_flash_mha_decode_varlen_fp4_hd64(heads, kv_lens, page_size, kv_layout) -> None:
+    with skip_if_head_dim_not_built(64):
+        run_decode_varlen("fp4_e2m1", 64, heads, kv_lens, page_size, kv_layout)
 
 
 def run_decode_varlen(kind, head_size, heads, kv_lens, page_size, kv_layout,

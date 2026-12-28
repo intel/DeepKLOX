@@ -77,6 +77,7 @@ struct QsaSparseAttnParams {
   bool blocks;
   bool short_k; // decode: 4 K loads in flight at immediate offsets
   bool wide_k;  // bf16 decode: issue all 16 K loads of a tile at once
+  bool single_slice; // bf16 decode: 12 heads in one sub-group (LOCAL == 8)
 };
 
 // Extra arguments only for the measured 40-row decode specialization.

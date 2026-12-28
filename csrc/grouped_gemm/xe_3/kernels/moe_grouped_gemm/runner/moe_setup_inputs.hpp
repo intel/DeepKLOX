@@ -116,6 +116,14 @@ struct VendorTensorMapping {
   // Epilogue bias [E, N], row-major, fp32, bf16 or fp16 (PreparedKernel::bias); null data =
   // none. Kept last, as above.
   deepklox::moe::kernel::MoeBias bias{};   // device [E, N]
+  // Gate/up only: D MX quantized into quant_out (the format A's: e4m3 bytes [T, N/2] or packed
+  // e2m1 [T, N/4]) with its e8m0 scales in gemm2's padded A-scale surface quant_out_scale,
+  // laid out by quant_out_scale_desc (moe_a_scale_desc, int32 [2, E + 1]); y is not written.
+  // Null = bf16 y. Kept last, as above.
+  void                 *quant_out           = nullptr; // device
+  void                 *quant_out_scale     = nullptr; // device
+  const int32_t        *quant_out_scale_desc = nullptr; // device
+  bool                  quant_out_scale_ocp = false;    // MXFP4: OCP floor scale exponent
 };
 
 // [EXPERIMENT] B prepack + plain-load mainloop, gated per B width by

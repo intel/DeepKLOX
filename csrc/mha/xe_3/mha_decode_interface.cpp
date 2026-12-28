@@ -2,7 +2,7 @@
  * Copyright (C) 2026 Intel Corporation, All rights reserved.
  * SPDX-License-Identifier: BSD-3-Clause
  **************************************************************************************************/
-#include <torch/extension.h>
+#include <torch/types.h>
 
 #include <cmath>
 #include <limits>
@@ -139,12 +139,7 @@ DecodeKvPool decode_kv_pool(
            block_table.stride(0) == block_table.size(1) &&
            page_stride_valid &&
            block_table.size(1) * page_size >= max_seqlen_k)
-        // Contiguous [batch, seq, heads, dim] K/V; the kernels take an int batch stride.
-        : (k_cache.size(0) == batch_size && k_cache.size(1) >= max_seqlen_k &&
-           k_cache.stride(0) * elements_per_storage_unit(k_cache.scalar_type()) <=
-               std::numeric_limits<int>::max() &&
-           v_cache.stride(0) * elements_per_storage_unit(v_cache.scalar_type()) <=
-               std::numeric_limits<int>::max());
+        : (k_cache.size(0) == batch_size && k_cache.size(1) >= max_seqlen_k);
     bool const layout_valid =
         kv_layout_valid &&
         k_cache.size(0) == v_cache.size(0) &&
@@ -285,19 +280,11 @@ __attribute__((visibility("hidden"))) void dispatch_mha_xe3_decode_dtypes(
     fwd_args.k = args.k_cache;
     fwd_args.v = args.v_cache;
     fwd_args.o = args.out;
-    fwd_args.stride_q = {static_cast<int>(args.q_stride_seq),
-                         static_cast<int>(args.q_stride_heads),
-                         static_cast<int>(args.q_stride_batch)};
+    fwd_args.stride_q = {args.q_stride_seq, args.q_stride_heads, args.q_stride_batch};
     // Contiguous K/V (page_size 0) is addressed per sequence by its batch stride.
-    fwd_args.stride_k = {static_cast<int>(args.k_stride_seq),
-                         static_cast<int>(args.k_stride_heads),
-                         page_size > 0 ? 0 : static_cast<int>(args.k_stride_page)};
-    fwd_args.stride_v = {static_cast<int>(args.v_stride_seq),
-                         static_cast<int>(args.v_stride_heads),
-                         page_size > 0 ? 0 : static_cast<int>(args.v_stride_page)};
-    fwd_args.stride_o = {static_cast<int>(args.o_stride_seq),
-                         static_cast<int>(args.o_stride_heads),
-                         static_cast<int>(args.o_stride_batch)};
+    fwd_args.stride_k = {args.k_stride_seq, args.k_stride_heads, page_size > 0 ? 0 : args.k_stride_page};
+    fwd_args.stride_v = {args.v_stride_seq, args.v_stride_heads, page_size > 0 ? 0 : args.v_stride_page};
+    fwd_args.stride_o = {args.o_stride_seq, args.o_stride_heads, args.o_stride_batch};
     fwd_args.descale_q = static_cast<float const*>(q_scale_is_block ? nullptr : args.q_scale);
     fwd_args.descale_k = static_cast<float const*>(k_scale_is_block ? nullptr : args.k_scale);
     fwd_args.descale_v = static_cast<float const*>(v_scale_is_block ? nullptr : args.v_scale);
@@ -374,10 +361,8 @@ bool mha_xe3_decode_varlen_supported(
         return false;
     }
     // Strides as the decode interface hands them to the launch.
-    fmha::FmhaFwdStride const stride_k{static_cast<int>(k_cache.stride(1) * k_storage),
-                                      static_cast<int>(k_cache.stride(2) * k_storage), 0};
-    fmha::FmhaFwdStride const stride_v{static_cast<int>(v_cache.stride(1) * v_storage),
-                                      static_cast<int>(v_cache.stride(2) * v_storage), 0};
+    fmha::FmhaFwdStride const stride_k{k_cache.stride(1) * k_storage, k_cache.stride(2) * k_storage, 0};
+    fmha::FmhaFwdStride const stride_v{v_cache.stride(1) * v_storage, v_cache.stride(2) * v_storage, 0};
     bool const kv_nhd = fmha::fmha_is_nhd(stride_k, static_cast<int>(num_heads_kv));
     at::ScalarType const q_type = q.scalar_type();
     at::ScalarType const k_type = k_cache.scalar_type();
