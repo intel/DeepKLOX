@@ -136,7 +136,7 @@ jobs:
     name: Build DeepKLOX wheel
     needs: context
     if: ${{ needs.context.outputs.skip_reason == '' && needs.context.outputs.merge_build == 'false' }}
-    runs-on: ${{ vars.DEEPKLOX_BUILD_RUNNER }}
+    runs-on: ${{ vars.DEEPKLOX_PR_BUILD_RUNNER || vars.DEEPKLOX_BUILD_RUNNER }}
     timeout-minutes: 180
     outputs:
       image: ${{ steps.image.outputs.image }}
@@ -190,7 +190,8 @@ jobs:
           mkdir -p logs/deepklox_ci
           ccache_dir="$(dirname "${GITHUB_WORKSPACE}")/.deepklox-ccache/pr"
           mkdir -p "${ccache_dir}"
-          docker run --rm --user "$(id -u):$(id -g)" \
+          build_user=$(docker_build_user)
+          docker run --rm --user "${build_user}" \
             -v "${GITHUB_WORKSPACE}:/workspace" \
             -v "$(command -v uv):/usr/local/bin/uv:ro" \
             -v "${ccache_dir}:/ccache" \
@@ -371,7 +372,7 @@ jobs:
     name: Build wheel with manylinux builder
     needs: context
     if: ${{ needs.context.outputs.merge_build == 'true' && needs.context.outputs.skip_reason == '' }}
-    runs-on: ${{ vars.DEEPKLOX_BUILD_RUNNER }}
+    runs-on: ${{ vars.DEEPKLOX_MERGE_BUILD_RUNNER || vars.DEEPKLOX_BUILD_RUNNER }}
     timeout-minutes: 180
     steps:
       - name: Checkout commit
@@ -433,7 +434,8 @@ jobs:
           mkdir -p logs/deepklox_ci
           ccache_dir="$(dirname "${GITHUB_WORKSPACE}")/.deepklox-ccache/merge"
           mkdir -p "${ccache_dir}"
-          docker run --rm --user "$(id -u):$(id -g)" \
+          build_user=$(docker_build_user)
+          docker run --rm --user "${build_user}" \
             -v "${GITHUB_WORKSPACE}:/workspace" \
             -v "$(command -v uv):/usr/local/bin/uv:ro" \
             -v "${ccache_dir}:/ccache" \
