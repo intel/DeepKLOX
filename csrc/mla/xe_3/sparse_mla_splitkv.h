@@ -18,7 +18,7 @@ sycl::event submit_reduce(
     const XPUSparseDecodeAttnFwdParams& params,
     const std::optional<sycl::event>& dependency);
 
-// V4.1 and V32_NO_ROPE_RAW decode reduce for up to 32 splits (d_v = 512):
+// V4, V4.1, and V32_NO_ROPE_RAW decode reduce for up to 32 splits (d_v = 512):
 // lanes split the d_v slice and, for few rows, the splits; other shapes use
 // submit_reduce.
 sycl::event submit_decode_split_reduce(

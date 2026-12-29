@@ -596,9 +596,11 @@ and benchmarks.
 
 `DEEPKLOX_BUILD_BACKEND` selects the native build implementation:
 
-- `cmake` (default): use CMake and Ninja to build a thin `deepklox._C` plus independent
-  kernel-family shared libraries. Only families containing sources selected by
-  `DEEPKLOX_ENABLED_KERNELS` are built.
+- `cmake` (default) builds `libdeepklox_ops.so` and the kernel-family libraries
+  selected by `DEEPKLOX_ENABLED_KERNELS`. On import, `deepklox/_C.py` calls
+  `torch.ops.load_library` to register the operators under `torch.ops.deepklox`.
+  The wheel uses the `cp310-abi3` tag for CPython 3.10 and newer. The native
+  libraries still require compatible PyTorch and SYCL runtimes.
 - `legacy`: use PyTorch `SyclExtension`, compile one monolithic
   `deepklox._C`, perform one SYCL device-link, and then perform the final host
   shared-library link.
@@ -612,10 +614,11 @@ The possible CMake family libraries are:
 - `libdeepklox_moe_gemm.so`
 - `libdeepklox_core.so`
 
-The thin extension and enabled family libraries are emitted into the same
-`deepklox/` package directory. They use an `$ORIGIN` runtime search path, so
-the installed extension resolves its sibling family libraries without an
-additional library-path setting.
+CMake places `libdeepklox_ops.so` and the enabled family libraries in the
+`deepklox/` package directory. Their `$ORIGIN` runtime search path lets the
+loader resolve sibling libraries without an additional library-path setting.
+A leftover native `_C` extension can shadow the Python loader. The CMake
+build checks for this conflict during in-place builds and wheel packaging.
 
 BSA FP8/BF16 kernels are emitted into `libdeepklox_sparse_attn.so`, alongside
 sparse MLA/QSA when those groups are enabled. SageAttention remains in
@@ -657,6 +660,11 @@ ccache for device-link commands. The default cache size is 20 GB unless
   and the minimum of 64, the logical CPU count, and available memory divided by
   11 GB. Set it to change MHA compile parallelism without changing the other
   families.
+- `DEEPKLOX_HEAVY_JOBS`: CMake-backend-only cap on concurrent high-memory
+  non-MHA SYCL translation units (`sageattn_v2_mxfp8_k{128,256}`,
+  `sageattn_v3_pure_fwd`, `gdn_decode_xe3`, `gdn_chunk_conv_state_*`,
+  `gdn_conv_mtp_state_*`). Default: `1` (bounded by `MAX_JOBS`; at `MAX_JOBS=1`
+  all compiles share `deepklox_compile`).
 - `DEEPKLOX_LINK_JOBS`: total SYCL device post-link/AOT job budget. Default:
   `64`, independent of `MAX_JOBS`. Reduce it if device-link causes memory pressure.
 - `DEEPKLOX_PARALLEL_LINKS`: CMake-backend-only maximum number of family
@@ -675,7 +683,7 @@ The CMake backend computes the active outer link count as the minimum of:
 Each active family link receives
 `DEEPKLOX_LINK_JOBS / active_parallel_links` internal jobs, rounded down. For
 example, the default budget gives one enabled family `1 x 64` jobs and two or
-more enabled families up to `2 x 32` jobs. The thin `_C` host link is not a
+more enabled families up to `2 x 32` jobs. The `libdeepklox_ops.so` host link is not a
 SYCL device link.
 
 Examples:

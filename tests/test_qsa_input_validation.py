@@ -182,7 +182,7 @@ def test_sparse_fp8_accepts_representable_folded_coefficients(k_scale, sm_scale)
 def test_prepare_rejects_cpu_q():
     _require_xe3p()
     cpu = torch.zeros(1, 4, dtype=torch.bfloat16)
-    with pytest.raises(RuntimeError, match="q must be on XPU"):
+    with pytest.raises(RuntimeError, match=r"q must be on XPU|from the 'CPU' backend"):
         deepklox.qsa_prepare_xpu(
             cpu,
             cpu,

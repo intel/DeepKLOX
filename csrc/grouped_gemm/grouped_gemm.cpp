@@ -41,7 +41,10 @@ torch::Tensor moe_gemm(
     int64_t memory_config,
     int64_t activation,
     int64_t num_tokens,
-    int64_t decode) {
+    int64_t decode,
+    const c10::optional<at::Tensor>& out_scale,
+    const c10::optional<at::Tensor>& out_scale_desc,
+    int64_t out_scale_rule) {
   // --- Platform-neutral shape / layout validation (on the deepklox [E, N, K]
   // input) ---------------------------------------------------------------
   TORCH_CHECK(activation == 0 || activation == 1,
@@ -75,6 +78,17 @@ torch::Tensor moe_gemm(
                   (a_scale.has_value() && b_scale.has_value()),
               "moe_gemm: activation 1 (gate/up) scaled dtypes require a_scale and b_scale");
   TORCH_CHECK(!gate_up || !bias.has_value(), "moe_gemm: activation 1 (gate/up) takes no bias");
+  // MX quantized gate/up output: e4m3 bytes for an e4m3 A (mxfp8, W4A8), packed e2m1 for
+  // mxfp4, with the e8m0 scales in gemm2's padded A-scale surface (out_scale, out_scale_desc).
+  // The bf16 store's 64 B line rules below do not apply to it.
+  const bool quant_out = out_scale.has_value();
+  TORCH_CHECK(quant_out == out_scale_desc.has_value(), "moe_gemm: out_scale and out_scale_desc go together");
+  TORCH_CHECK(out_scale_rule == 0 || (out_scale_rule == 1 && quant_out && gate_up_mxfp4),
+              "moe_gemm: out_scale_rule must be 0 (ceil), or 1 (OCP) with an mxfp4 out_scale; got ",
+              out_scale_rule);
+  TORCH_CHECK(!quant_out || gate_up_fp8 || gate_up_mxfp4 || gate_up_w4a8,
+              "moe_gemm: out_scale (a quantized output) needs activation 1 (gate/up) with mxfp8, "
+              "mxfp4 or W4A8 A and B");
   TORCH_CHECK(A.is_xpu(), "A must be an XPU tensor");
   TORCH_CHECK(B.device() == A.device(), "B must be on A's device");
   TORCH_CHECK(A.dim() == 2, "A must be 2D [Total_M, K]");
@@ -88,6 +102,10 @@ torch::Tensor moe_gemm(
   TORCH_CHECK(!gate_up || N % 2 == 0, "moe_gemm: activation 1 (gate/up) needs N even, got N=", N);
   // The output width: N for the plain GEMM, N / 2 (gate paired with up) for gate/up.
   const int64_t output_N = gate_up ? N / 2 : N;
+  TORCH_CHECK(!quant_out || output_N % 32 == 0,
+              "moe_gemm: a quantized output needs N / 2 a multiple of the 32-column MX group, got N=", N);
+  // output's columns: packed e2m1 holds two per byte.
+  const int64_t stored_N = quant_out && gate_up_mxfp4 ? output_N / 2 : output_N;
   TORCH_CHECK(num_experts > 0 && num_experts <= INT32_MAX,
               "num_experts must be a positive int32 value");
   TORCH_CHECK(K <= kBlock2dMaxExtent / A.element_size(),
@@ -96,7 +114,7 @@ torch::Tensor moe_gemm(
   TORCH_CHECK(N <= kBlock2dMaxExtent / B.element_size(),
               "moe_gemm: N (", N, ") is wider than the block-2D limit of ",
               kBlock2dMaxExtent, " bytes for B");
-  TORCH_CHECK(output_N <= kBlock2dMaxExtent / output.element_size(),
+  TORCH_CHECK(stored_N <= kBlock2dMaxExtent / output.element_size(),
               "moe_gemm: the output width (", output_N, ") is wider than the block-2D limit of ",
               kBlock2dMaxExtent, " bytes");
   TORCH_CHECK(!bias.has_value() || N <= kBlock2dMaxExtent / int64_t(bias->element_size()),
@@ -116,7 +134,7 @@ torch::Tensor moe_gemm(
   const int64_t elements_per_line = kMoeOutputLineBytes / output.element_size();
   const int64_t padded_output_N =
       (output_N + elements_per_line - 1) / elements_per_line * elements_per_line;
-  TORCH_CHECK(output_N * output.element_size() % kMoeOutputLineBytes == 0,
+  TORCH_CHECK(quant_out || output_N * output.element_size() % kMoeOutputLineBytes == 0,
               "moe_gemm: the output width (", output_N, ") times output's element size must be a "
               "multiple of ", kMoeOutputLineBytes, " bytes. ",
               gate_up ? "Zero-pad the gate and the up weight rows each to " : "Pad N to ",
@@ -124,9 +142,12 @@ torch::Tensor moe_gemm(
               gate_up ? " before packing, size output to that width and drop the extra columns"
                       : ": zero-pad B's N rows, size output to the padded width and drop the "
                         "extra columns");
-  TORCH_CHECK(reinterpret_cast<uintptr_t>(output.data_ptr()) % kMoeOutputLineBytes == 0,
+  TORCH_CHECK(quant_out || reinterpret_cast<uintptr_t>(output.data_ptr()) % kMoeOutputLineBytes == 0,
               "moe_gemm: output must start on a ", kMoeOutputLineBytes,
               "-byte boundary: pass a fresh allocation, or pad the buffer it is a view of");
+  // The decode kernel stores an MXFP8 output in byte pairs.
+  TORCH_CHECK(!quant_out || gate_up_mxfp4 || reinterpret_cast<uintptr_t>(output.data_ptr()) % 2 == 0,
+              "moe_gemm: an MXFP8 output must start on a 2-byte boundary");
   // A K tail (K not whole DPAS atom groups) runs: B is padded by the prepack,
   // A reads zeros past K.
   TORCH_CHECK(K % 16 == 0, "K must be divisible by 16");
@@ -139,8 +160,11 @@ torch::Tensor moe_gemm(
 
   TORCH_CHECK(B_E == num_experts, "B.size(0) must match num_experts");
   TORCH_CHECK(A_total_M == D_total_M, "A.size(0) must match output.size(0)");
-  TORCH_CHECK(B_N == N && D_N == output_N,
-              gate_up ? "B.size(1) must match N and output.size(1) must match N / 2 (activation 1)"
+  TORCH_CHECK(B_N == N && D_N == stored_N,
+              gate_up ? (quant_out && gate_up_mxfp4
+                             ? "B.size(1) must match N and output.size(1) must match N / 4 "
+                               "(activation 1, packed e2m1 output)"
+                             : "B.size(1) must match N and output.size(1) must match N / 2 (activation 1)")
                       : "B.size(1) must match output.size(1) and N");
   // Per-expert int32 token counts, read directly by the kernel as M_per_group
   // (no host read-back, no conversion kernel).
@@ -185,7 +209,8 @@ torch::Tensor moe_gemm(
 #ifdef XPU_ENABLED_XE3P
     result = moe_xe3::moe_gemm(
         A, B, a_scale, b_scale, bias, output, m_counts, N, K, num_experts,
-        uniform_m, mid_tiling, memory_config, activation, num_tokens, decode);
+        uniform_m, mid_tiling, memory_config, activation, num_tokens, decode, out_scale,
+        out_scale_desc, out_scale_rule);
 #else
     TORCH_CHECK(
         false,

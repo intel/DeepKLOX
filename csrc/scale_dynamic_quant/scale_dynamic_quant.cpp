@@ -14,7 +14,7 @@
 #include <ATen/ATen.h>
 #include <ATen/core/Tensor.h>
 
-#include <torch/extension.h>
+#include <torch/torch.h>
 #include <c10/xpu/XPUStream.h>
 #include <sycl/ext/oneapi/bfloat16.hpp>
 #include <c10/core/DeviceGuard.h>

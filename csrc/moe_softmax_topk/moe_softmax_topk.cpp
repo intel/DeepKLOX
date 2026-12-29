@@ -33,7 +33,7 @@
 #include "../sycl_launch.h"
 
 #include <sycl/sycl.hpp>
-#include <torch/extension.h>
+#include <torch/types.h>
 #include <ATen/ATen.h>
 #include <c10/xpu/XPUStream.h>
 

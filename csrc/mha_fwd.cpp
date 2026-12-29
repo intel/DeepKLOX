@@ -4,7 +4,7 @@
  **************************************************************************************************/
 #include "deepklox_mha_config.h"
 
-#include <torch/extension.h>
+#include <torch/types.h>
 #include <ATen/xpu/XPUContext.h>
 
 #include "namespace_config.h"
@@ -257,7 +257,8 @@ inline int num_splits_heuristic(
 }
 
 // FA3 interface
-std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor>
+std::tuple<at::Tensor, at::Tensor, std::optional<at::Tensor>,
+           std::optional<at::Tensor>>
 fwd_fa3(at::Tensor q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seqlens_q
         at::Tensor k,  // (b_k, s_k, h_k, d) or (total_k, h_k, d) if there is cu_seqlens_k or (num_pages, page_size, h_k, d) if there is page_table.
         at::Tensor v,  // (b_k, s_k, h_k, dv) or (total_k, h_k, dv) if there is cu_seqlens_k or (num_pages, page_size, h_k, dv) if there is page_table.
@@ -366,6 +367,11 @@ fwd_fa3(at::Tensor q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seql
   CHECK_OPTIONAL_DEVICE(q_descale_);
   CHECK_OPTIONAL_DEVICE(k_descale_);
   CHECK_OPTIONAL_DEVICE(v_descale_);
+  auto on_query_device = [&q](const std::optional<at::Tensor>& scale) {
+    return !scale || scale->device() == q.device();
+  };
+  TORCH_CHECK(on_query_device(q_descale_) && on_query_device(k_descale_) && on_query_device(v_descale_),
+              "MHA descales must be on the query device");
   CHECK_OPTIONAL_DEVICE(out_);
 
   auto& queue = at::xpu::getCurrentXPUStream().queue();
@@ -436,6 +442,10 @@ fwd_fa3(at::Tensor q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seql
 #endif
     int num_kv_splits = 1;
     if (runs_prefill) {
+      if (is_fp8 && k_type == q_type) {
+        TORCH_CHECK(q_descale_ && k_descale_ && v_descale_,
+                    "XE3 MHA prefill full-FP8 requires q_descale, k_descale and v_descale");
+      }
       TORCH_CHECK(num_splits <= 1,
                   "MHA/GQA prefill currently does not support num_splits > 1");
     } else {
@@ -613,7 +623,7 @@ fwd_fa3(at::Tensor q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seql
   }
 
   // placeholder for separate mha_combine kernel, for XPU it's not needed.
-  return {out, softmax_lse, at::Tensor{}, at::Tensor{}};
+  return {out, softmax_lse, std::nullopt, std::nullopt};
 }
 
 } // namespace FLASH_NAMESPACE

@@ -12,6 +12,7 @@
 #include "gdn/xe_3/v2/gdn_step_dpas.hpp"
 #include "gdn_verify_xe3.h"
 #include "utils.h"
+#include "gdn/gdn_host_checks.h"
 
 namespace FLASH_NAMESPACE::gdn_xe3 {
 
@@ -107,13 +108,18 @@ void gated_delta_rule_verify(
   p.q = reinterpret_cast<const bf16 *>(q.const_data_ptr());
   p.k = reinterpret_cast<const bf16 *>(k.const_data_ptr());
   p.v = reinterpret_cast<const bf16 *>(v.const_data_ptr());
-  p.a = reinterpret_cast<const bf16 *>(a.const_data_ptr());
-  p.b = reinterpret_cast<const bf16 *>(b.const_data_ptr());
-  p.A_log = A_log.const_data_ptr<float>();
-  p.dt_bias = dt_bias.const_data_ptr<float>();
+  if (A_log.defined()) {
+    p.a = reinterpret_cast<const bf16 *>(a.const_data_ptr());
+    p.b = reinterpret_cast<const bf16 *>(b.const_data_ptr());
+    p.A_log = A_log.const_data_ptr<float>();
+    p.dt_bias = dt_bias.const_data_ptr<float>();
+  } else {
+    p.g = a.const_data_ptr<float>();
+    p.beta = b.const_data_ptr<float>();
+  }
   p.cu_seqlens = cu_seqlens;
   p.state_slots = state_slots.const_data_ptr<int>();
-  p.width = static_cast<int>(state_slots.size(1));
+  p.width = gdn_dim_i32(state_slots.size(1), "state_slots.size(1)");
   p.state = state.data_ptr();
   p.state_stride = state.stride(0);
   p.log = log;
@@ -121,15 +127,17 @@ void gated_delta_rule_verify(
   p.log_slots = log_slots;
   p.num_replay = num_replay;
   p.out = reinterpret_cast<bf16 *>(output.data_ptr());
-  p.num_k_heads = static_cast<int>(q.size(-2));
-  p.num_v_heads = static_cast<int>(v.size(-2));
-  p.head_v_dim = static_cast<int>(v.size(-1));
+  p.num_k_heads = gdn_dim_i32(q.size(-2), "q.size(-2)");
+  p.num_v_heads = gdn_dim_i32(v.size(-2), "v.size(-2)");
+  p.head_v_dim = gdn_dim_i32(v.size(-1), "v.size(-1)");
   p.q_scale = scale;
   p.use_qk_l2norm = use_qk_l2norm;
-  const int batch = static_cast<int>(state_slots.size(0));
+  const int batch = gdn_dim_i32(state_slots.size(0), "state_slots.size(0)");
   if (batch == 0)
     return;
-  if (p.head_v_dim == deepklox::gdn::step_dpas::kHeadDim &&
+  // The step kernel's verify launch forms the gates in-kernel; precomputed
+  // gates take GdnVerifyKernel.
+  if (p.g == nullptr && p.head_v_dim == deepklox::gdn::step_dpas::kHeadDim &&
       (p.width == 4 || p.width == 8)) {
     deepklox::gdn::step_dpas::StepDpasParams sp{};
     sp.q = p.q;

@@ -11,10 +11,13 @@ from .mha_test_utils import (
     D256_VARLEN_GQA_CASE,
     MIXED_CAUSAL_LARGE_Q_VARLEN_CASE,
     QuantizedMha,
+    d256_bf16_mono_case,
+    h128_mono_varlen_case,
     hnd_copy,
     is_xe3,
     mha_varlen_ref,
     pack_paged_kv,
+    skip_if_head_dim_not_built,
     skip_if_head_dim_unsupported,
     skip_if_page_size_not_built,
     skip_if_page_size_unsupported,
@@ -229,6 +232,62 @@ def test_flash_mha_prefill_varlen_d256_small_pages():
         skip_if_page_size_not_built(32),
     ):
         _check_varlen_nhd("bf16", 256, False, D256_VARLEN_GQA_CASE, page_size=32)
+
+
+# Single-sequence varlen prefill that the monolithic kernels take (lengths read from cu_seqlens).
+@pytest.mark.parametrize("kind", ["bf16", "fp8_e4m3"])
+@pytest.mark.parametrize("causal", [False, True])
+@pytest.mark.parametrize("kv_layout", ["dense", "paged"])
+@torch.inference_mode()
+def test_flash_mha_prefill_varlen_batch1_mono(kind, causal, kv_layout):
+    q, kv, hq, hk = h128_mono_varlen_case(causal)
+    _check_varlen_nhd(kind, 128, causal, ((hq, hk), ([q], [kv])),
+                      page_size=128 if kv_layout == "paged" else None)
+
+
+@pytest.mark.parametrize("causal", [False, True])
+@pytest.mark.parametrize("kv_layout", ["dense", "paged"])
+@torch.inference_mode()
+def test_flash_mha_prefill_varlen_d256_batch1_mono(causal, kv_layout):
+    q, kv, hq, hk = d256_bf16_mono_case(causal, 64)
+    with skip_if_head_dim_not_built(256):
+        _check_varlen_nhd("bf16", 256, causal, ((hq, hk), ([q], [kv])),
+                          page_size=128 if kv_layout == "paged" else None)
+
+
+@torch.inference_mode()
+def test_flash_mha_prefill_varlen_batch1_seqused_kv_respects_used_prefix():
+    torch.set_default_device("xpu")
+    torch.xpu.set_device("xpu:0")
+    torch.manual_seed(0)
+    q_len, full_k, hq, hk = h128_mono_varlen_case(False)
+    head_size, used_k = 128, 256
+    q = torch.randn(q_len, hq, head_size, dtype=torch.bfloat16) / 5
+    k = torch.randn(full_k, hk, head_size, dtype=torch.bfloat16) / 5
+    v = torch.randn(full_k, hk, head_size, dtype=torch.bfloat16) / 5
+    v[used_k:] = 1
+    k_paged, v_paged, table = pack_paged_kv(k, v, [full_k], page_size=128)
+    cu_q = torch.tensor([0, q_len], dtype=torch.int32, device="xpu")
+    cu_k = torch.tensor([0, full_k], dtype=torch.int32, device="xpu")
+    seqused_k = torch.tensor([used_k], dtype=torch.int32, device="xpu")
+    out = torch.empty(q_len, hq, head_size, dtype=torch.bfloat16)
+
+    expected = mha_varlen_ref(
+        q.float().cpu(), k[:used_k].float().cpu(), v[:used_k].float().cpu(),
+        [0, q_len], [0, used_k], False, torch.bfloat16)
+
+    flash_attn_varlen_func(
+        q, k_paged, v_paged,
+        cu_q, cu_k,
+        q_len, full_k,
+        softmax_scale=head_size**-0.5,
+        causal=False,
+        block_table=table,
+        seqused_k=seqused_k,
+        out=out,
+    )
+    torch.testing.assert_close(out.float().cpu(), expected, atol=2e-2, rtol=2e-2)
+    torch.xpu.empty_cache()
 
 
 @pytest.mark.parametrize("kind", ACTIVE_SCOPE_PARAMS["kind"])

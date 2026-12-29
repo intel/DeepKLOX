@@ -369,7 +369,7 @@ public:
             O.data(),
             make_layout(
                 make_shape(int(get<0>(shape<0>(O))), int(size<1>(O)), _1{}),
-                make_stride(int(get<0>(stride<0>(O))), stride<1>(O), int(get<1>(stride<0>(O))))));
+                make_stride(get<0>(stride<0>(O)), stride<1>(O), get<1>(stride<0>(O)))));
       } else {
         return O;
       }

@@ -3,7 +3,7 @@
 #
 # GDN (Gated Delta Network) Attention - Python Interface for XPU
 #
-# This module provides Python-level APIs wrapping GDN kernels in deepklox._C.
+# This module provides Python-level APIs wrapping GDN kernels in torch.ops.deepklox.
 # API names and parameter conventions follow FlashInfer's gdn_prefill.py and
 # gdn_decode.py exactly.
 #
@@ -21,12 +21,12 @@ from typing import Optional, Tuple, Union
 import math
 import torch
 
-from . import _C
 
 
 _GDN_SYMBOLS = (
     "chunk_gated_delta_rule",
     "gated_delta_rule_decode",
+    "gated_delta_rule_decode_with_conv",
     "gated_delta_rule_mtp",
     "fused_gdn_gating",
     "causal_conv1d_fn",
@@ -63,7 +63,7 @@ _PREFILL_MAX_HEAD_SIZE = 3 * _PREFILL_CHUNK_SIZE
 def _prefill_backend(device: Optional[torch.device] = None) -> Optional[str]:
     """Return "xe3p", or None when the device is not a supported one.
 
-    ``_C.is_xe3p`` binds the ``is_xe3p_arch`` helper in ``csrc/utils.h``, the one
+    ``torch.ops.deepklox.is_xe3p`` binds the ``is_xe3p_arch`` helper in ``csrc/utils.h``, the one
     the C++ dispatch itself calls, so this always names the backend the call
     will reach. ``is_xe3p_arch`` is false in a build without the Xe3p kernels.
     A device without an index (or none at all) means the current XPU device, as
@@ -72,7 +72,7 @@ def _prefill_backend(device: Optional[torch.device] = None) -> Optional[str]:
     if not torch.xpu.is_available():
         return None
     args = () if device is None or device.index is None else (device.index,)
-    if _C.is_xe3p(*args):
+    if torch.ops.deepklox.is_xe3p(*args):
         return "xe3p"
     return None
 
@@ -85,14 +85,10 @@ def _check_available():
     global _GDN_AVAILABLE
     if _GDN_AVAILABLE:
         return
-    if _C is None:
-        raise RuntimeError(
-            "deepklox._C is not available; the extension module failed to load."
-        )
-    missing = [s for s in _GDN_SYMBOLS if not hasattr(_C, s)]
+    missing = [s for s in _GDN_SYMBOLS if not hasattr(torch.ops.deepklox, s)]
     if missing:
         raise RuntimeError(
-            "GDN kernels are not available in deepklox._C (missing: "
+            "GDN kernels are not available in torch.ops.deepklox (missing: "
             f"{', '.join(missing)}). Build with DEEPKLOX_ENABLED_KERNELS "
             "including 'gdn'."
         )
@@ -467,7 +463,7 @@ def fused_gdn_gating(
                 f"{name} must be 1D [num_heads={num_heads}], got {tuple(t.shape)}"
             )
 
-    return tuple(_C.fused_gdn_gating(
+    return tuple(torch.ops.deepklox.fused_gdn_gating(
         A_log,
         a,
         b,
@@ -662,7 +658,7 @@ def causal_conv1d_fn(
             f"like query_start_loc {tuple(query_start_loc.shape)}"
         )
 
-    results = _C.causal_conv1d_fn(
+    results = torch.ops.deepklox.causal_conv1d_fn(
         x, weight, bias, activation or "", conv_states, cache_indices,
         has_initial_state, query_start_loc, apply_qkv_split, num_q_heads,
         num_k_heads, num_v_heads, head_q_dim, head_k_dim, head_v_dim,
@@ -866,7 +862,7 @@ def chunk_gated_delta_rule_with_conv(
         )
     _scale = _resolve_scale(scale, head_k_dim, "chunk_gated_delta_rule_with_conv")
 
-    output, output_state = _C.chunk_gated_delta_rule_with_conv(
+    output, output_state = torch.ops.deepklox.chunk_gated_delta_rule_with_conv(
         x, weight, bias, activation or "", conv_states, cache_indices,
         has_initial_state, query_start_loc, mixed_ba, A_log, dt_bias,
         initial_state, output, output_state, num_k_heads, num_v_heads,
@@ -1107,7 +1103,7 @@ def causal_conv1d_update(
             "num_accepted_tokens to select speculative mode."
         )
 
-    results = _C.causal_conv1d_update(
+    results = torch.ops.deepklox.causal_conv1d_update(
         x, conv_state, weight, bias, activation or "", conv_state_indices,
         num_accepted_tokens, query_start_loc, apply_qkv_split, num_q_heads,
         num_k_heads, num_v_heads, head_q_dim, head_k_dim, head_v_dim,
@@ -1233,9 +1229,11 @@ def chunk_gated_delta_rule(
             of the sequence in this call, after ``initial_state``. A
             checkpointed call takes the tiny-prefill route, which stores
             none, only when it holds fewer tokens than the interval. The
-            single launch stores checkpoints only when ``state_checkpoints``
-            starts on a 64-byte boundary; otherwise the two chunked launches
-            run where it would. Must not
+            SmallBatch v2 prefill (``G = 3``, ``3 * B * HK <= X``, ``L >= 256``,
+            single sequence or eager ``cu_seqlens_cpu``) and the single launch
+            store checkpoints only when ``state_checkpoints`` starts on a
+            64-byte boundary; otherwise the
+            two chunked launches run where they would. Must not
             share memory with the call's other tensors. Requires
             ``checkpoint_cu_starts`` and ``checkpoint_every_n_tokens``.
             Default: None.
@@ -1444,7 +1442,7 @@ def chunk_gated_delta_rule(
         norm_weight, norm_activation, q, v.size(-1),
     )
 
-    results = _C.chunk_gated_delta_rule(
+    results = torch.ops.deepklox.chunk_gated_delta_rule(
         q, k, v, cu_seqlens,
         g, beta, initial_state, initial_state_indices,
         output, output_state, state_checkpoints, checkpoint_cu_starts,
@@ -1646,7 +1644,7 @@ def gated_delta_rule_decode(
         norm_weight, norm_activation, q, v.size(-1),
     )
 
-    results = _C.gated_delta_rule_decode(
+    results = torch.ops.deepklox.gated_delta_rule_decode(
         q, k, v, state,
         A_log, a, dt_bias, b,
         output, initial_state, initial_state_indices, output_state_indices,
@@ -1656,6 +1654,92 @@ def gated_delta_rule_decode(
     )
 
     return results[0], results[1]
+
+
+def gated_delta_rule_decode_with_conv(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    a: torch.Tensor,
+    b: torch.Tensor,
+    A_log: torch.Tensor,
+    dt_bias: torch.Tensor,
+    conv_state: torch.Tensor,
+    initial_state: torch.Tensor,
+    cache_indices: torch.Tensor,
+    num_k_heads: int,
+    num_v_heads: int,
+    head_k_dim: int,
+    head_v_dim: int,
+    bias: Optional[torch.Tensor] = None,
+    activation: Optional[str] = "silu",
+    output: Optional[torch.Tensor] = None,
+    scale: Optional[float] = None,
+    weight_tap_major: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    r"""GDN decode step from the conv input: causal conv1d, then the delta rule.
+
+    Computes what :func:`causal_conv1d_update` (``apply_qkv_split=True``, no
+    L2 norm) followed by :func:`gated_delta_rule_decode`
+    (``use_qk_l2norm=True``, fused gating, pool mode) compute, bit for bit, in
+    one call. Xe3p only.
+
+    Args:
+        x: Raw conv input of one token per sequence, ``[B, dim]`` or
+            ``[B, 1, dim]``, channels ``[q | k | v]`` with
+            ``dim = 2 * num_k_heads * head_k_dim + num_v_heads * head_v_dim``.
+        weight: Depthwise conv weights ``[dim, W]``, dtype of ``x``.
+        a, b: Raw gate projections ``[B, 1, num_v_heads]``, dtype of ``x``.
+        A_log, dt_bias: ``[num_v_heads]``, float32 / float16 / bfloat16.
+        conv_state: Conv-state pool ``[pool, dim, W - 1]`` with channel
+            stride 1, dtype of ``x`` or float32. **Rolled in place.**
+        initial_state: GDN state pool ``[pool, num_v_heads, head_v_dim,
+            head_k_dim]``, float32 or bfloat16, with as many slots as
+            ``conv_state``. **Updated in place.**
+        cache_indices: ``[B]`` int32 slot of both pools per sequence; slot
+            -1 zeroes that sequence's output and writes no state. Other
+            slots must be in ``[0, pool)`` and distinct (not checked: values
+            are read on the device; out of range or repeated slots give
+            undefined results).
+        bias: Conv bias ``[dim]`` or None.
+        activation: ``"silu"`` / ``"swish"``, or None / ``""`` for none.
+        output: Optional ``[B, 1, num_v_heads, head_v_dim]`` output buffer.
+        scale: q scale after the L2 norm; None selects ``1/sqrt(head_k_dim)``.
+        weight_tap_major: ``weight`` prepacked once by
+            :func:`prepack_causal_conv1d_weight`; without it every call
+            transposes ``weight``.
+
+    Returns:
+        The output ``[B, 1, num_v_heads, head_v_dim]``.
+    """
+    _check_available()
+    if activation not in (None, "", "silu", "swish"):
+        raise ValueError(
+            "gated_delta_rule_decode_with_conv: activation must be 'silu', "
+            f"'swish', '' or None, got {activation!r}"
+        )
+    if cache_indices.dtype is not torch.int32:
+        raise TypeError(f"cache_indices must be int32, got {cache_indices.dtype}")
+    _scale = _resolve_scale(scale, head_k_dim, "gated_delta_rule_decode_with_conv")
+    return torch.ops.deepklox.gated_delta_rule_decode_with_conv(
+        x,
+        weight,
+        bias,
+        activation or "",
+        conv_state,
+        A_log,
+        a,
+        dt_bias,
+        b,
+        initial_state,
+        cache_indices,
+        output,
+        num_k_heads,
+        num_v_heads,
+        head_k_dim,
+        head_v_dim,
+        _scale,
+        weight_tap_major,
+    )[0]
 
 
 # ============================================================================
@@ -1862,7 +1946,7 @@ def gated_delta_rule_mtp(
         norm_weight, norm_activation, q, v.size(-1),
     )
 
-    results = _C.gated_delta_rule_mtp(
+    results = torch.ops.deepklox.gated_delta_rule_mtp(
         q, k, v,
         initial_state, initial_state_indices,
         A_log, a, dt_bias, b,
@@ -1894,7 +1978,7 @@ def gated_delta_rule_verify_state_size(num_v_heads: int, head_v_dim: int) -> int
             "verify state requires positive num_v_heads and head_v_dim 64, 128 or 256"
         )
     _check_available()
-    return _C.gated_delta_rule_verify_state_size(num_v_heads, head_v_dim)
+    return torch.ops.deepklox.gated_delta_rule_verify_state_size(num_v_heads, head_v_dim)
 
 
 def gated_delta_rule_prepare_verify_tensor(
@@ -1941,9 +2025,9 @@ def gated_delta_rule_verify(
     v: torch.Tensor,
     state: torch.Tensor,
     state_slots: torch.Tensor,
-    A_log: torch.Tensor,
+    A_log: Optional[torch.Tensor],
     a: torch.Tensor,
-    dt_bias: torch.Tensor,
+    dt_bias: Optional[torch.Tensor],
     b: torch.Tensor,
     scale: Optional[float] = None,
     output: Optional[torch.Tensor] = None,
@@ -1952,6 +2036,7 @@ def gated_delta_rule_verify(
     num_replay: Optional[torch.Tensor] = None,
     cu_seqlens: Optional[torch.Tensor] = None,
     use_qk_l2norm: bool = False,
+    use_fused_gdn_gating: bool = True,
 ) -> torch.Tensor:
     r"""Speculative-decode verify using compact verification state.
 
@@ -1977,7 +2062,7 @@ def gated_delta_rule_verify(
     1. ``S = state[state_slots[s, 0]]``.
     2. ``S`` advances by the entries ``verify_state[log_slots[s, e]]``,
        ``e < num_replay[s]``; the records end at the first negative log slot.
-    3. Its tokens run the fused-gate delta rule (see
+    3. Its tokens run the gated delta rule (see
        :func:`gated_delta_rule_decode`) and write every output. The state after
        token 0 is written to ``state_slots[s, 0]``; for ``t >= 1`` it is also
        written to ``state_slots[s, t]`` when that slot is non-negative
@@ -2005,9 +2090,12 @@ def gated_delta_rule_verify(
             checkpoint slots.
         A_log, dt_bias: ``[HV]`` float32, float16 or bfloat16, contiguous;
             upcast to float32 in the wrapper, as in
-            :func:`gated_delta_rule_mtp`.
+            :func:`gated_delta_rule_mtp`. None with
+            ``use_fused_gdn_gating=False``.
         a, b: raw decay and update-gate logits ``[B, T, HV]`` (packed
-            ``[1, total, HV]``), bfloat16.
+            ``[1, total, HV]``), bfloat16. With
+            ``use_fused_gdn_gating=False``: the decay ``g`` in exp space,
+            values in ``(0, 1]``, and the post-sigmoid ``beta``, float32.
         scale: query scale; None selects ``1 / sqrt(K)``.
         output: optional preallocated contiguous bfloat16 output shaped like
             ``v``, on the same device. The caller is responsible for ensuring
@@ -2037,6 +2125,10 @@ def gated_delta_rule_verify(
         cu_seqlens: ``[B + 1]`` int32 or int64 token offsets of packed
             inputs; each sequence has at most ``width`` tokens.
         use_qk_l2norm: L2-normalize q and k in-kernel.
+        use_fused_gdn_gating: True (default): the kernel forms ``g``/``beta``
+            from the raw ``a``/``b``, ``A_log`` and ``dt_bias``. False: ``a``
+            and ``b`` are the precomputed float32 ``g`` and ``beta``, and
+            ``A_log``/``dt_bias`` must be None.
 
     Index tensors may have any layout; like :func:`gated_delta_rule_mtp`, the
     wrapper converts them to contiguous int32. Contiguous int32 index tensors
@@ -2053,10 +2145,13 @@ def gated_delta_rule_verify(
         cu_seqlens must be nondecreasing and within the token range.
     """
     _check_available()
+    _check_recurrent_gates(
+        "gated_delta_rule_verify", use_fused_gdn_gating, q, a, b, A_log, dt_bias
+    )
     _check_dtype("state", state, _RECURRENT_STATE_DTYPES)
     _check_state_slot_layout("state", state, v.size(-1), q.size(-1))
     _scale = _resolve_scale(scale, q.size(-1), "gated_delta_rule_verify")
-    return _C.gated_delta_rule_verify(
+    return torch.ops.deepklox.gated_delta_rule_verify(
         q,
         k,
         v,

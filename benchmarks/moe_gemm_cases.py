@@ -1492,11 +1492,31 @@ SANITY = [
     _check("mxfp4_mxfp8", "moe_w4a8_uniform683", n=1536, k=512, m_per_expert=[683, 683, 683, 683]),
     # path: flavor=family(only) uniform_m Tiny
     _check("mxfp4_mxfp8", "moe_w4a8_tiny_uniform8", n=1536, k=512, m_per_expert=[8, 8, 8, 8]),
-    # path: flavor=family(only) uniform_m Mid
+    # path: flavor=family(only) uniform_m Mid (mxfp4 weights with fp8 activations, whole 512-wide N tiles, K > 4096)
     _check(
-        "mxfp4_mxfp8", "moe_w4a8_mid_uniform256", n=4096, k=2048,
+        "mxfp4_mxfp8", "moe_w4a8_mid_uniform256", n=4096, k=5120,
         m_per_expert=[256, 256, 256, 256],
     ),
+
+    # ===========================================================================
+    # (F2) MID LIMIT -- mid_max_m by dtype and K (moe_kernel_flavor_select.hpp): one dynamic-M
+    #     scan per rule with experts on each side of the Tiny cut and of the Mid limit.
+    # ===========================================================================
+    # path: dynamic_m All, the grid's default Mid limit (320): 129 and 320 Mid, 321 Normal
+    _check("bf16", "mid_limit_bf16_default", n=4096, k=2048, m_per_expert=[128, 129, 320, 321]),
+    # path: dynamic_m All, int8 activations above K 1280: 760 Mid, 761 Normal
+    _check("int4_int8", "mid_limit_int4_int8_tall", n=4096, k=2048, m_per_expert=[128, 129, 760, 761]),
+    # path: dynamic_m All, int8 activations up to K 1280: no Mid
+    _check("int4_int8", "mid_limit_int4_int8_none", n=4096, k=1280, m_per_expert=[128, 129, 320, 321]),
+    # path: dynamic_m All, block-scaled fp8 above K 1280: no Mid
+    _check(
+        "fp8_block", "mid_limit_fp8_block_none", n=4096, k=2048, weight_block_size=128,
+        m_per_expert=[128, 129, 320, 321],
+    ),
+    # path: dynamic_m All, mxfp4 weights with fp8 activations above K 4096: 512 Mid, 513 Normal
+    _check("mxfp4_mxfp8", "mid_limit_w4a8_tall", n=4096, k=5120, m_per_expert=[128, 129, 512, 513]),
+    # path: dynamic_m All, mxfp4 weights with fp8 activations, whole 512-wide N tiles, up to K 4096: no Mid
+    _check("mxfp4_mxfp8", "mid_limit_w4a8_none", n=4096, k=4096, m_per_expert=[128, 129, 320, 321]),
 
     # ===========================================================================
     # (G) KERNEL KIND -- uniform-M Tiny / Mid / Normal and dynamic-M All, every dtype.
@@ -1525,9 +1545,9 @@ SANITY = [
     ),
     # path: kind=Normal two-small LOOK-2 tail
     _check("bf16", "moe_bf16_uniform1366", n=1536, k=512, m_per_expert=[1366, 1366, 1366, 1366]),
-    # path: kind=All, one scan over Tiny+Mid+Normal experts (fp8_block's own ladder: 128/64/32)
+    # path: kind=All, one scan over Tiny+Mid+Normal experts (fp8_block's own ladder: 128/64/32; Mid only up to K 1280)
     _check(
-        "fp8_block", "moe_fp8_block_dynamic_all_kinds", n=1024, k=2048,
+        "fp8_block", "moe_fp8_block_dynamic_all_kinds", n=1024, k=1024,
         m_per_expert=[8, 64, 200, 256, 683, 1024],
     ),
 
@@ -1620,9 +1640,9 @@ SANITY = [
     _check("mxfp4", "path_mxfp4_normal_store2", n=2048, k=4096, m_per_expert=[300, 300, 300, 300]),
 
     # ===========================================================================
-    # (J2) DEVICE VARIANT 1 HOST TUNING -- the mxfp8 D-store kernels, the mxfp4 variant 1 store
-    #     rule and variant 1's mid fit, taken on a variant 1 card in the large memory configuration
-    #     (any other card runs D store policy 0 and the large-memory mid mask on these rows).
+    # (J2) DEVICE VARIANT 1 HOST TUNING -- the mxfp8 D-store kernels and the mxfp4 variant 1 store
+    #     rule, taken on a variant 1 card in the large memory configuration
+    #     (any other card runs D store policy 0 on these rows).
     # ===========================================================================
     # path: variant 1, small-K Normal, D store policy 1 (in place): K=512<=640
     _check(
@@ -1684,13 +1704,6 @@ SANITY = [
         "mxfp4", "path_mxfp4_variant1_normal_store2", n=3584, k=1024,
         m_per_expert=[1024, 1024, 1024, 1024, 1024, 1024, 1024, 1024],
     ),
-    # path: variant 1, mid384, variant 1 mid fit (layer 4): M=401 runs Mid (default: Normal)
-    _check("mxfp8_e4m3", "path_mxfp8_variant1_mid_fit", n=1536, k=2048, m_per_expert=[
-        401, 401, 401, 401, 401, 401, 401, 401, 401, 401, 401, 401, 401, 401, 401, 401, 401, 401,
-        401, 401, 401, 401, 401, 401, 401, 401, 401, 401, 401, 401, 401, 401, 401, 401, 401, 401,
-        401, 401, 401, 401, 401, 401, 401, 401, 401, 401, 401, 401, 401, 401, 401, 401, 401, 401,
-        401, 401, 401, 401, 401, 401, 401, 401, 401, 401,
-    ]),
 
     # ===========================================================================
     # (K) K TAIL (K not a whole DPAS atom group) and PREPACKED / VNNI-PACKED B, one row
@@ -1999,7 +2012,7 @@ BIAS_SANITY = [
     #
     # tests/test_moe_gemm_sanity.py runs every row through deepklox.moe_gemm. Per dtype: one
     # dynamic-M row (an empty expert, tiny and normal experts in one scan: the All kernel), then
-    # uniform-M rows that pick the Tiny, Mid and Normal kernels (int4_int8 has no Mid kind). A
+    # uniform-M rows that pick the Tiny, Mid and Normal kernels. A
     # uniform row also runs without the uniform_m hint (the All kernel). Each row has bias=True,
     # verify="device" and iterations=1; the bias has the product's own spread (benchmark_moe_gemm.py
     # make_bias), so a kernel that drops it fails the compare.
@@ -2046,7 +2059,7 @@ BIAS_SANITY = [
         "fp8_tensor", "moe_fp8_tensor_bias_mid256", n=4096, k=2048, bias=True,
         m_per_expert=[256, 256, 256, 256],
     ),
-    # path: flavor=family uniform_m Normal (small memory: Mid)
+    # path: flavor=family uniform_m Normal
     _check(
         "fp8_tensor", "moe_fp8_tensor_bias_normal384", n=4096, k=2048, bias=True,
         m_per_expert=[384, 384, 384, 384],
@@ -2063,9 +2076,9 @@ BIAS_SANITY = [
         "fp8_block", "moe_fp8_block_bias_tiny64", n=1536, k=512, weight_block_size=128, bias=True,
         m_per_expert=[64, 64, 64, 64],
     ),
-    # path: flavor=family uniform_m Mid
+    # path: flavor=family uniform_m Mid (block-scaled fp8: Mid only up to K 1280)
     _check(
-        "fp8_block", "moe_fp8_block_bias_mid256", n=4096, k=2048, weight_block_size=128, bias=True,
+        "fp8_block", "moe_fp8_block_bias_mid256", n=4096, k=1024, weight_block_size=128, bias=True,
         m_per_expert=[256, 256, 256, 256],
     ),
     # path: flavor=family uniform_m Normal
@@ -2089,7 +2102,7 @@ BIAS_SANITY = [
         "mxfp8_e4m3", "moe_mxfp8_bias_mid256", n=4096, k=2048, bias=True,
         m_per_expert=[256, 256, 256, 256],
     ),
-    # path: flavor=family uniform_m Normal (small memory: Mid)
+    # path: flavor=family uniform_m Normal
     _check(
         "mxfp8_e4m3", "moe_mxfp8_bias_normal384", n=4096, k=2048, bias=True,
         m_per_expert=[384, 384, 384, 384],
@@ -2110,7 +2123,7 @@ BIAS_SANITY = [
         "mxfp4", "moe_mxfp4_bias_mid256", n=4096, k=2048, bias=True,
         m_per_expert=[256, 256, 256, 256],
     ),
-    # path: flavor=BigK family uniform_m Normal with the k-loop barrier, store=1 -> 0 (small memory: Mid)
+    # path: flavor=BigK family uniform_m Normal with the k-loop barrier, store=1 -> 0
     _check(
         "mxfp4", "moe_mxfp4_bias_normal384", n=4096, k=2048, bias=True,
         m_per_expert=[384, 384, 384, 384],
@@ -2126,12 +2139,12 @@ BIAS_SANITY = [
     _check(
         "mxfp4_mxfp8", "moe_w4a8_bias_tiny64", n=1536, k=512, bias=True, m_per_expert=[64, 64, 64, 64],
     ),
-    # path: flavor=family uniform_m Mid
+    # path: flavor=family uniform_m Mid (mxfp4 weights with fp8 activations, whole 512-wide N tiles, K > 4096)
     _check(
-        "mxfp4_mxfp8", "moe_w4a8_bias_mid256", n=4096, k=2048, bias=True,
+        "mxfp4_mxfp8", "moe_w4a8_bias_mid256", n=4096, k=5120, bias=True,
         m_per_expert=[256, 256, 256, 256],
     ),
-    # path: flavor=family uniform_m Normal (small memory: Mid)
+    # path: flavor=family uniform_m Normal
     _check(
         "mxfp4_mxfp8", "moe_w4a8_bias_normal384", n=4096, k=2048, bias=True,
         m_per_expert=[384, 384, 384, 384],
@@ -2148,10 +2161,15 @@ BIAS_SANITY = [
         "int4_int8", "moe_int4_int8_bias_tiny64", n=1536, k=512, bias=True,
         m_per_expert=[64, 64, 64, 64],
     ),
+    # path: flavor=family uniform_m Mid (int8 activations above K 1280: Mid up to 760 rows)
+    _check(
+        "int4_int8", "moe_int4_int8_bias_mid384", n=4096, k=2048, bias=True,
+        m_per_expert=[384, 384, 384, 384],
+    ),
     # path: flavor=family uniform_m Normal
     _check(
-        "int4_int8", "moe_int4_int8_bias_normal384", n=4096, k=2048, bias=True,
-        m_per_expert=[384, 384, 384, 384],
+        "int4_int8", "moe_int4_int8_bias_normal1024", n=4096, k=2048, bias=True,
+        m_per_expert=[1024, 1024, 1024, 1024],
     ),
 
     # ---- the mxfp4 no-k-loop-barrier kernel and bf16 work stealing

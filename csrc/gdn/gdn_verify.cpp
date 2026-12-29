@@ -7,7 +7,7 @@
  * arguments and runs the Xe3p kernel (xe_3/gdn_verify_xe3.h has the contract).
  **************************************************************************************************/
 
-#include <torch/extension.h>
+#include <torch/types.h>
 
 #include <ATen/xpu/XPUContext.h>
 #include <cmath>
@@ -16,6 +16,7 @@
 
 #include "../flash_common_xpu.hpp"
 #include "../utils.h"
+#include "gdn_host_checks.h"
 #include "gdn_interface.h"
 #include "xe_3/gdn_verify_xe3.h"
 
@@ -38,9 +39,7 @@ at::Tensor index_i32(const at::Tensor &t, const char *name) {
 // A_log and dt_bias are float32, float16 or bfloat16 [HV], upcast to float32
 // as gated_delta_rule_mtp does; a float32 tensor is returned as is.
 at::Tensor gate_param_f32(const at::Tensor &t, int64_t HV, const char *name) {
-  TORCH_CHECK(t.scalar_type() == at::kFloat || t.scalar_type() == at::kHalf ||
-                  t.scalar_type() == at::kBFloat16,
-              name, " must be float32, float16 or bfloat16");
+  check_gate_param_dtype(t, name);
   TORCH_CHECK(t.dim() == 1 && t.size(0) == HV && t.is_contiguous(), name,
               " must be contiguous [HV]");
   return t.scalar_type() == at::kFloat ? t : t.to(at::kFloat);
@@ -60,17 +59,17 @@ int64_t gated_delta_rule_verify_state_size(int64_t num_v_heads,
   return gdn_xe3::gated_delta_rule_verify_state_size(num_v_heads, head_v_dim);
 }
 
-at::Tensor
-gated_delta_rule_verify(const at::Tensor &q, const at::Tensor &k,
-                        const at::Tensor &v, at::Tensor &state,
-                        const at::Tensor &state_slots, const at::Tensor &A_log,
-                        const at::Tensor &a, const at::Tensor &dt_bias,
-                        const at::Tensor &b, std::optional<at::Tensor> &out_,
-                        const std::optional<at::Tensor> &verify_state,
-                        const std::optional<at::Tensor> &log_slots,
-                        const std::optional<at::Tensor> &num_replay,
-                        const std::optional<at::Tensor> &cu_seqlens,
-                        double scale, bool use_qk_l2norm) {
+at::Tensor gated_delta_rule_verify(
+    const at::Tensor &q, const at::Tensor &k, const at::Tensor &v,
+    at::Tensor &state, const at::Tensor &state_slots,
+    const std::optional<at::Tensor> &A_log, const at::Tensor &a,
+    const std::optional<at::Tensor> &dt_bias, const at::Tensor &b,
+    std::optional<at::Tensor> &out_,
+    const std::optional<at::Tensor> &verify_state,
+    const std::optional<at::Tensor> &log_slots,
+    const std::optional<at::Tensor> &num_replay,
+    const std::optional<at::Tensor> &cu_seqlens, double scale,
+    bool use_qk_l2norm) {
   TORCH_CHECK(q.is_xpu() && is_xe3p_arch(q.device().index()),
               "gated_delta_rule_verify: requires an Xe3P (CRI) device");
   // Every tensor on q's device: the kernel runs on q's queue.
@@ -83,8 +82,16 @@ gated_delta_rule_verify(const at::Tensor &q, const at::Tensor &k,
   check_device(v, "v");
   check_device(a, "a");
   check_device(b, "b");
-  check_device(A_log, "A_log");
-  check_device(dt_bias, "dt_bias");
+  // Fused gating (A_log and dt_bias given): a and b are the raw bf16
+  // projections. Without them a and b are the precomputed fp32 g and beta.
+  TORCH_CHECK(A_log.has_value() == dt_bias.has_value(),
+              "A_log and dt_bias must be given together (fused gating) or "
+              "both omitted (precomputed g/beta)");
+  const bool fused_gates = A_log.has_value();
+  if (fused_gates) {
+    check_device(*A_log, "A_log");
+    check_device(*dt_bias, "dt_bias");
+  }
   check_device(state, "state");
   check_device(state_slots, "state_slots");
   TORCH_CHECK(q.dim() == 4 && k.sizes() == q.sizes(),
@@ -100,7 +107,11 @@ gated_delta_rule_verify(const at::Tensor &q, const at::Tensor &k,
                   v.scalar_type() == at::kBFloat16,
               "q, k, v must be bfloat16");
   for (const at::Tensor *t : {&a, &b}) {
-    TORCH_CHECK(t->scalar_type() == at::kBFloat16, "a and b must be bfloat16");
+    TORCH_CHECK(!fused_gates || t->scalar_type() == at::kBFloat16,
+                "a and b must be bfloat16");
+    TORCH_CHECK(fused_gates || t->scalar_type() == at::kFloat,
+                "precomputed gates: a (the decay g) and b (beta) must be "
+                "float32");
     TORCH_CHECK(t->dim() == 3 && t->size(0) == B_rect && t->size(1) == T &&
                     t->size(2) == HV,
                 "a and b must be [B, T, HV] (varlen [1, total, HV])");
@@ -108,8 +119,12 @@ gated_delta_rule_verify(const at::Tensor &q, const at::Tensor &k,
   for (const at::Tensor *t : {&q, &k, &v, &a, &b}) {
     TORCH_CHECK(t->is_contiguous(), "q, k, v, a, b must be contiguous");
   }
-  const at::Tensor A_log_f = gate_param_f32(A_log, HV, "A_log");
-  const at::Tensor dt_bias_f = gate_param_f32(dt_bias, HV, "dt_bias");
+  // Undefined with precomputed gates.
+  at::Tensor A_log_f, dt_bias_f;
+  if (fused_gates) {
+    A_log_f = gate_param_f32(*A_log, HV, "A_log");
+    dt_bias_f = gate_param_f32(*dt_bias, HV, "dt_bias");
+  }
 
   TORCH_CHECK(state.scalar_type() == at::kFloat ||
                   state.scalar_type() == at::kBFloat16,

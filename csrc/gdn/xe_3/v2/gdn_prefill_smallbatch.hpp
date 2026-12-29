@@ -33,7 +33,7 @@
 
 /*! \file
  *  \brief Two-launch compact L2-resident small-batch GDN prefill for Xe3P
- *  (B * HK <= X/2 for X Xe-cores, L >= 256, K = V = 128, G = HV / HK).
+ *  (B * HK < X/2 for X Xe-cores, L >= 256, K = V = 128, G = HV / HK).
  *
  *  GdnPrefillSmallBatchP1Kernel: chunk-parallel Stage-1 WY representation
  *    (grid (B, HK, win_chunks), 32 SGs/WG, 512 GRF) writing a 11,072 B slot
@@ -63,6 +63,13 @@ struct SmallBatchParams : GdnPrefillParamsBase {
   int chunk_off;
   int win_chunks;
   int max_chunks;
+};
+
+struct SmallBatchCkptParams : SmallBatchParams {
+  void *ckpt_state;
+  const int64_t *ckpt_cu_starts;
+  int64_t ckpt_rows;
+  int64_t ckpt_stride; // checkpoint_every_n_tokens / kChunkSize (>= 1)
 };
 
 // =============================================================================
@@ -360,15 +367,18 @@ template <int G> struct GdnPrefillSmallBatchP1Kernel {
 //   Grid:  (B, HV, VSplits)  [default VSplits = 2]
 //   Local: (1, 1, (128/VSplits/8) * 16) = 8 SGs (128 WI), 512-GRF, 0 SLM!
 // =============================================================================
-template <typename StateT, int VSplits = 2>
+template <typename StateT, int VSplits = 2, bool Ckpt = false,
+          typename CkptT = float>
 struct GdnPrefillSmallBatchP2Kernel {
+  using Params =
+      std::conditional_t<Ckpt, SmallBatchCkptParams, SmallBatchParams>;
   static constexpr bool kStateBf16 = std::is_same_v<StateT, Bf16>;
   static constexpr int kRowsPerSG = 8;
   static constexpr int kSGsPerWG =
       (kHeadDim / VSplits) / kRowsPerSG;              // 8 for VSplits=2
   static constexpr int kWGSize = kSGsPerWG * kSGSize; // 128
 
-  SmallBatchParams p;
+  Params p;
 
   auto get(sycl::ext::oneapi::experimental::properties_tag) const {
     namespace syclex = sycl::ext::oneapi::experimental;
@@ -482,6 +492,17 @@ struct GdnPrefillSmallBatchP2Kernel {
 
     // ---- 2. Zero-Barrier Chunk Loop (2x64 GRF Ping-Pong B0/B1 Rings + 1
     // Payload/Matrix!) ----
+    int64_t ck_next = 0;
+    uint64_t ck_row = 0;
+    uint64_t ck_end = 0;
+    if constexpr (Ckpt) {
+      const int64_t j0 = static_cast<int64_t>(p.chunk_off) / p.ckpt_stride;
+      ck_next = (j0 + 1) * p.ckpt_stride - 1;
+      ck_row = static_cast<uint64_t>(p.ckpt_cu_starts[seq]) +
+               static_cast<uint64_t>(j0);
+      ck_end = static_cast<uint64_t>(sycl::max(
+          int64_t{0}, sycl::min(p.ckpt_cu_starts[seq + 1], p.ckpt_rows)));
+    }
     for (int wc = 0; wc < cur_chunks; ++wc) {
       const int chunk_idx = p.chunk_off + wc;
       const int c_bos = bos + chunk_idx * kChunkSize;
@@ -765,6 +786,23 @@ struct GdnPrefillSmallBatchP2Kernel {
       scale_vec8f32_simd32(H_f[7], exp_g_last);
       dpas4_kvnni_pair(6, B1);
       store_o_nb(3);
+
+      if constexpr (Ckpt) {
+        if (static_cast<int64_t>(chunk_idx) == ck_next) {
+          // Only full chunks end on a checkpoint_every_n_tokens boundary.
+          if (c_len == kChunkSize && ck_row < ck_end) {
+            const int64_t ckpt_row_stride =
+                static_cast<int64_t>(p.num_v_heads) * head_state_size;
+            CkptT *ckpt_ptr = reinterpret_cast<CkptT *>(p.ckpt_state) +
+                              static_cast<int64_t>(ck_row) * ckpt_row_stride +
+                              static_cast<int64_t>(hv) * head_state_size +
+                              static_cast<int64_t>(v_start) * kHeadDim;
+            store_state_tile_8x128<CkptT>(ckpt_ptr, H_f);
+          }
+          ck_next += p.ckpt_stride;
+          ++ck_row;
+        }
+      }
     }
 
     // Store updated H[8 x 128] to state_out.
@@ -773,17 +811,21 @@ struct GdnPrefillSmallBatchP2Kernel {
   }
 };
 
+template <int G = 3>
+void launch_prefill_smallbatch_p1(sycl::queue &queue,
+                                  SmallBatchParams const &p) {
+  using K1 = GdnPrefillSmallBatchP1Kernel<G>;
+  sycl::range<3> local(1, 1, K1::kWGSize);
+  sycl::range<3> global(static_cast<size_t>(p.batch_size),
+                        static_cast<size_t>(p.num_k_heads),
+                        static_cast<size_t>(p.win_chunks));
+  deepklox::nd_launch(queue, global * local, local, K1{p});
+}
+
 template <typename StateT, int G = 3, int VSplits = 2>
 void launch_prefill_smallbatch_window(sycl::queue &queue,
                                       SmallBatchParams const &p) {
-  {
-    using K1 = GdnPrefillSmallBatchP1Kernel<G>;
-    sycl::range<3> local(1, 1, K1::kWGSize);
-    sycl::range<3> global(static_cast<size_t>(p.batch_size),
-                          static_cast<size_t>(p.num_k_heads),
-                          static_cast<size_t>(p.win_chunks));
-    deepklox::nd_launch(queue, global * local, local, K1{p});
-  }
+  launch_prefill_smallbatch_p1<G>(queue, p);
   {
     using K2 = GdnPrefillSmallBatchP2Kernel<StateT, VSplits>;
     sycl::range<3> local(1, 1, K2::kWGSize);
@@ -793,5 +835,11 @@ void launch_prefill_smallbatch_window(sycl::queue &queue,
     deepklox::nd_launch(queue, global * local, local, K2{p});
   }
 }
+
+// Defined in gdn_prefill_smallbatch_ckpt_xe3.cpp so the checkpointed P2
+// instances compile in their own IGC device module.
+void launch_prefill_smallbatch_p2_ckpt(sycl::queue &queue,
+                                       SmallBatchCkptParams const &p,
+                                       bool bf16_state, bool bf16_ckpt);
 
 } // namespace deepklox::gdn::prefill_sb

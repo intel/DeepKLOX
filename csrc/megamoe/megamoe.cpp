@@ -136,12 +136,18 @@ void megamoe_decode(
   using Glm = fd::SigmoidBiasRouter<Large>;
   using SqrtSp256 = fd::SqrtSoftplusBiasRouter<Large, 256>;
   using SqrtSp384 = fd::SqrtSoftplusBiasRouter<Large, 384>;
+  using Softmax256 = fd::SoftmaxRouter256<Large>;
   const bool sqrtsp =
       router_scoring == 2 || (router_scoring == -1 && router_bias.has_value() &&
                               router_bias->numel() == SqrtSp384::kExperts);
   const bool sigmoid =
       router_scoring == 1 ||
       (router_scoring == -1 && router_bias.has_value() && !sqrtsp);
+  const bool softmax256 =
+      !given && !sigmoid && !sqrtsp &&
+      (router_w
+           ? (router_w->dim() == 2 && router_w->size(0) == Softmax256::kExperts)
+           : (logits.dim() == 2 && logits.size(1) == Softmax256::kExperts));
   TORCH_CHECK(router_scoring != 0 || !router_bias,
               "softmax router takes no router_bias");
   TORCH_CHECK(!sigmoid || router_bias.has_value(),
@@ -153,7 +159,8 @@ void megamoe_decode(
       : sqrtsp
           ? (router_bias->numel() == SqrtSp256::kExperts ? SqrtSp256::kExperts
                                                          : SqrtSp384::kExperts)
-          : Large::kExperts;
+      : softmax256 ? Softmax256::kExperts
+                   : Large::kExperts;
   if (quantized_x) {
     TORCH_CHECK(x.element_size() == 1 && x.dim() == 2 && x.is_contiguous() &&
                     x.size(1) == H / 2 && x_scale->element_size() == 1 &&
@@ -248,6 +255,8 @@ void megamoe_decode(
                       w13_scale.size(2) >= H / 32 && w2_scale.size(0) == E &&
                       w2_scale.size(1) == H && w2_scale.size(2) >= I / 32),
               "e8m0 scales must be [E, 2I, >= H/32] and [E, H, >= I/32]");
+  // A 1-byte shared gate_up is an MXFP8 shared expert (e4m3 or a view of it).
+  const bool mx8_shared = shared_w13 && shared_w13->element_size() == 1;
   if (given) {
     TORCH_CHECK(
         topk_weights && topk_ids->scalar_type() == at::kInt &&
@@ -266,17 +275,28 @@ void megamoe_decode(
                     expert_start + E_local <= routed_experts)
                  : w13.size(0) == routed_experts) &&
             (sigmoid || sqrtsp ||
+             (softmax256 && mx8_shared && logits.numel() == 0) ||
              (logits.scalar_type() == at::kBFloat16 && logits.is_contiguous() &&
               logits.size(0) == M && logits.size(1) == routed_experts)),
-        "the in-kernel top-k takes 512 experts and bf16 logits [M, 512], "
-        "256 experts with the sigmoid router, or 256 / 384 experts with the "
-        "sqrtsoftplus router");
+        "the in-kernel top-k takes 512 or 256 experts and bf16 logits "
+        "[M, experts], 256 experts with the sigmoid router, or 256 / 384 "
+        "experts with the sqrtsoftplus router");
   }
+  TORCH_CHECK(!(softmax256 && mx8_shared) || logits.numel() == 0,
+              "the 256-expert softmax router with an MXFP8 shared expert does "
+              "not write logits; pass an empty logits tensor");
   TORCH_CHECK(!router_w || (router_w->scalar_type() == at::kBFloat16 &&
-                            router_w->is_contiguous() &&
+                            router_w->is_contiguous() && router_w->dim() == 2 &&
                             router_w->size(0) == routed_experts &&
                             router_w->size(1) == H),
               "router_w must be contiguous bf16 [experts, H]");
+  if (softmax256) {
+    TORCH_CHECK(!w16 && !mx8w && !quantized_x && !router_x && !has_shared &&
+                    !biased && !pair_output && expert_start == 0,
+                "the 256-expert softmax router takes MXFP4 routed experts, "
+                "bf16 x, expert_start == 0, and no packed shared expert, "
+                "expert bias or pair_out");
+  }
   if (sigmoid) {
     TORCH_CHECK(
         router_w && !given && !w16 && !shared_w13 &&
@@ -311,13 +331,14 @@ void megamoe_decode(
       "router_x is for the sigmoid router with quantized x, contiguous bf16 "
       "[M, H]");
   // MXFP8 shared expert: e4m3 weights, e8m0 scales [N, K/32] row- or K-major.
-  const bool mx8 = shared_w13 && shared_w13->element_size() == 1;
+  const bool mx8 = mx8_shared;
   bool mx8_k_major = false;
   if (mx8) {
-    TORCH_CHECK(((given && !router_w) || sqrtsp) && !quantized_x &&
-                    !shared_gate,
+    TORCH_CHECK(((given && !router_w) || sqrtsp || (softmax256 && router_w)) &&
+                    !quantized_x && !shared_gate,
                 "an MXFP8 shared expert takes bf16 x, no shared_gate, and "
-                "given top-k or the sqrtsoftplus router");
+                "given top-k, the sqrtsoftplus router, or the 256-expert "
+                "softmax router with router_w");
     TORCH_CHECK(
         shared_w2 && shared_w2->element_size() == 1 && shared_w13->dim() == 2 &&
             shared_w2->dim() == 2 && shared_w13->is_contiguous() &&
@@ -423,10 +444,11 @@ void megamoe_decode(
       clamp_shared ? limit : std::numeric_limits<float>::infinity(),
       given ? topk_ids->data_ptr<int>() : nullptr,
       given ? topk_weights->data_ptr<float>() : nullptr,
-      given     ? int(topk_ids->size(1))
-      : sigmoid ? Glm::kTopK + (has_shared ? 1 : 0)
-      : sqrtsp  ? SqrtSp384::kTopK
-                : Large::kTopK,
+      given        ? int(topk_ids->size(1))
+      : sigmoid    ? Glm::kTopK + (has_shared ? 1 : 0)
+      : sqrtsp     ? SqrtSp384::kTopK
+      : softmax256 ? Softmax256::kTopK
+                   : Large::kTopK,
       shared_w2 && !shared_w2->is_contiguous() ? 1 : 0,
       0,
       quantized_x ? reinterpret_cast<const uint32_t *>(x.data_ptr()) : nullptr,
@@ -534,6 +556,10 @@ void megamoe_decode(
     if (units > workers && (units + 1) / 2 <= workers)
       mode = 0;
   }
+  // The 256-expert softmax router has no OneUnitTasks<SwigluClamp<...>>
+  // instance; clamp calls take the TailSplit+clamp kernel.
+  if (softmax256 && clamp)
+    mode = 0;
   // Work-groups without a routed task take the shared down; for an MXFP8
   // shared expert, keep token-routing work-groups (wg < M) off the sh13_done
   // barrier and give shared down enough work-groups to run in one round.
@@ -552,7 +578,7 @@ void megamoe_decode(
     fd::launch_pair(queue, a, workers, small, mode, slice, E);
   else if (few && M <= megamoe_small::kMaxTokens && router_w && !sigmoid &&
            !sqrtsp)
-    megamoe_small::launch(queue, a, workers);
+    megamoe_small::launch(queue, a, workers, softmax256);
   else if (few && M == 2 && given && !shared_w13 && !biased)
     megamoe_small::launch_ids(queue, a, workers);
   else if (sigmoid && mx8w)
@@ -563,6 +589,8 @@ void megamoe_decode(
   else if (sqrtsp)
     fd::launch_sqrtsoftplus(queue, a, workers, small, clamp, mx8,
                             routed_experts);
+  else if (softmax256)
+    fd::launch_softmax256(queue, a, workers, small, clamp, mx8, mode != 0);
   else if (w16)
     fd::launch_w16(queue, a, workers, fp16, clamp, mode);
   else if (mx8w)
@@ -609,6 +637,7 @@ megamoe_kernel_check() {
   fd::check_routed_mx8(queue, v);
   fd::check_sigmoid(queue, v);
   fd::check_sqrtsoftplus(queue, v);
+  fd::check_softmax256(queue, v);
   fd::check_sigmoid_mx8(queue, v);
   fd::check_one(queue, v);
   fd::check_pair(queue, v);

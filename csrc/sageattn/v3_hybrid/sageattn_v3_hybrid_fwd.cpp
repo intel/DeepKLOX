@@ -8,7 +8,7 @@
  * torch-side pipeline: MX quantization (with the 64-row pad folded in), the
  * hybrid FMHA, direct NHD BF16 output, and the HND output crop.
  **************************************************************************************************/
-#include <torch/extension.h>
+#include <torch/torch.h>
 #include <ATen/xpu/XPUContext.h>
 #include <c10/core/DeviceGuard.h>
 #include <c10/xpu/XPUStream.h>

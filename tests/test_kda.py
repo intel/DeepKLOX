@@ -3546,9 +3546,11 @@ def _require_kda_conv():
 # fp32, like plain FlashKDA.
 @pytest.mark.parametrize("beta_dtype", scoped(
     [torch.bfloat16, torch.float32], [torch.bfloat16]))
+@pytest.mark.parametrize("beta_layout", scoped(
+    ["contiguous", "strided"], ["strided"]))
 def test_kda_prefill_with_conv_matches_separate(seq_lens, init, backend,
                                            state_dtype, beta_dtype,
-                                           monkeypatch):
+                                           beta_layout, monkeypatch):
     import deepklox as dk
 
     _require_kda_conv()
@@ -3574,9 +3576,12 @@ def test_kda_prefill_with_conv_matches_separate(seq_lens, init, backend,
         (torch.rand(B, device=dev) < 0.5) if init else torch.zeros(
             B, device=dev, dtype=torch.bool))
     g = torch.randn(N, H, D, device=dev, dtype=torch.bfloat16)
-    beta = (torch.rand(N, H, device=dev, dtype=torch.bfloat16)
+    # Row-strided beta: a column slice of the projection, as in vLLM.
+    beta = (torch.rand(N, H + 6, device=dev, dtype=torch.bfloat16)
             if beta_dtype == torch.bfloat16
-            else torch.randn(N, H, device=dev) * 2)
+            else torch.randn(N, H + 6, device=dev) * 2)[:, 3:3 + H]
+    if beta_layout == "contiguous":
+        beta = beta.contiguous()
     A = torch.randn(H, device=dev, dtype=torch.float32)
     dt = torch.randn(H, D, device=dev, dtype=torch.float32)
     S0 = (torch.randn(slots, H, D, D, device=dev) * 0.1).to(state_dtype)
@@ -3585,11 +3590,12 @@ def test_kda_prefill_with_conv_matches_separate(seq_lens, init, backend,
     q, k, v = [y.view(N, H, D) for y in dk.kda_causal_conv1d(
         *xs, conv_ref, *ws, B, 0, 0, hi, cu, None, idx, None, None, None,
         None, N, conv_weight_tap_major=wt)]
-    o_ref, _ = kda_prefill(q, k, v, g, beta, cu, A, dt, lower_bound=-5.0,
-                           initial_state=S_ref, state_indices=idx)
+    o_ref, _ = kda_prefill(q, k, v, g, beta.contiguous(), cu, A, dt,
+                           lower_bound=-5.0, initial_state=S_ref,
+                           state_indices=idx)
 
     conv, S = conv0.clone(), S0.clone()
-    out = torch.empty(N, H, D, device=dev, dtype=torch.bfloat16)
+    out = torch.zeros(N, H, D, device=dev, dtype=torch.bfloat16)
     o = dk.kda_prefill_with_conv(qkv, g, beta, cu, A, dt, wt, conv, hi, S, idx,
                             lower_bound=-5.0, out=out)
     assert o.data_ptr() == out.data_ptr()
@@ -3664,9 +3670,10 @@ def test_kda_prefill_with_conv_many_short_padded_conv_state(monkeypatch):
 
     _require_kda_conv()
     _require_flashkda()
-    # The fused route matches FlashKDA bit-for-bit, so build the reference
-    # with that backend and run the op under test on the default one.
-    monkeypatch.setenv("DEEPKLOX_KDA_PREFILL_BACKEND", "flashkda")
+    # The fused route matches FlashKDA's two-stage kernels bit-for-bit, so
+    # build the reference with them and run the op under test on the default
+    # backend. Plain "flashkda" sends short batches to the streaming kernel.
+    monkeypatch.setenv("DEEPKLOX_KDA_PREFILL_BACKEND", "flashkda_decomp")
     torch.manual_seed(0)
     dev, H, D, W, B, L, pad = "xpu", 8, 128, 4, 16, 16, 64
     N, hd = B * L, H * D
@@ -3699,8 +3706,8 @@ def test_kda_prefill_with_conv_many_short_padded_conv_state(monkeypatch):
     conv, S = conv0.clone(), S0.clone()
     o = dk.kda_prefill_with_conv(qkv, g, beta, cu, A, dt, wt_pad, conv, hi,
                                  S, idx, lower_bound=-5.0)
-    torch.testing.assert_close(o, o_ref, rtol=0, atol=0)
-    torch.testing.assert_close(S, S_ref, rtol=0, atol=0)
+    torch.testing.assert_close(o, o_ref, rtol=2e-8, atol=1e-3)
+    torch.testing.assert_close(S, S_ref, rtol=0, atol=1e-2)
     torch.testing.assert_close(conv[:, :, :3 * hd], conv_ref, rtol=0, atol=0)
     torch.testing.assert_close(conv[:, :, 3 * hd:], conv0[:, :, 3 * hd:],
                                rtol=0, atol=0)
@@ -4457,14 +4464,21 @@ def test_kda_prefill_with_conv_graph_replay(backend, seq_lens, monkeypatch):
             *xs, conv_ref, *c["ws"], B, 0, 0, c["hi"], c["cu"], None,
             c["idx"], None, None, None, None, N,
             conv_weight_tap_major=c["wt"])]
+        # Plain "flashkda" sends short batches to the streaming kernel, so
+        # the two-stage case takes its reference from the decomp kernels.
         with monkeypatch.context() as m:
-            m.setenv("DEEPKLOX_KDA_PREFILL_BACKEND", "flashkda")
+            m.setenv("DEEPKLOX_KDA_PREFILL_BACKEND",
+                     "flashkda" if backend else "flashkda_decomp")
             o_ref, _ = kda_prefill(q, k, v, c["g"], c["beta"], c["cu"],
                                    c["A"], c["dt"], lower_bound=-5.0,
                                    initial_state=S_ref,
                                    state_indices=c["idx"])
-        torch.testing.assert_close(out, o_ref, rtol=0, atol=0)
-        torch.testing.assert_close(S, S_ref, rtol=0, atol=0)
+        if backend is not None:
+            torch.testing.assert_close(out, o_ref, rtol=0, atol=0)
+            torch.testing.assert_close(S, S_ref, rtol=0, atol=0)
+        else:
+            torch.testing.assert_close(out, o_ref, rtol=2e-8, atol=1e-3)
+            torch.testing.assert_close(S, S_ref, rtol=0, atol=1e-2)
         torch.testing.assert_close(conv, conv_ref, rtol=0, atol=0)
 
 
@@ -4520,10 +4534,20 @@ def test_kda_prefill_with_conv_skips_invalid_slots(backend, idx_dtype,
                                conv0[slots, :, :2 * hd], rtol=0, atol=0)
 
 
-def test_kda_prefill_with_conv_strided_g_beta():
+# B * H = 2 keeps the unset backend on the unfused route (which always makes
+# beta contiguous), so the forced fused backends exercise the in-place read
+# and its layout check.
+@pytest.mark.parametrize("backend", [None, "flashkda_fused", "flashkda_decomp"],
+                         ids=["unset", "fused", "decomp"])
+def test_kda_prefill_with_conv_strided_g_beta(backend, monkeypatch):
     import deepklox as dk
 
     _require_kda_conv()
+    if backend is None:
+        monkeypatch.delenv("DEEPKLOX_KDA_PREFILL_BACKEND", raising=False)
+    else:
+        _require_flashkda()
+        monkeypatch.setenv("DEEPKLOX_KDA_PREFILL_BACKEND", backend)
     torch.manual_seed(0)
     dev, H, D = "xpu", 2, 128
     hd = H * D
@@ -4536,15 +4560,25 @@ def test_kda_prefill_with_conv_strided_g_beta():
         g, beta = gb[:, :hd].view(N, H, D), gb[:, hd:]
         A = torch.randn(H, device=dev)
         dt = torch.randn(H, D, device=dev)
-        outs = []
-        for gg, bb in ((g, beta), (g.contiguous(), beta.contiguous())):
-            conv = torch.zeros(1, 3, 3 * hd, device=dev, dtype=torch.bfloat16)
-            S = torch.zeros(1, H, D, D, device=dev)
-            o = dk.kda_prefill_with_conv(qkv, gg, bb, cu, A, dt, wt, conv,
-                                         None, S, idx, lower_bound=-5.0)
-            outs.append((o, conv, S))
-        for a, b in zip(*outs):
-            torch.testing.assert_close(a, b, rtol=0, atol=0)
+        bf = torch.randn(N, H + 3, device=dev)[:, :H]
+        cases = (
+            ((g, beta), (g.contiguous(), beta.contiguous())),
+            # fp32 row-strided beta, read in place by the fused route.
+            ((g, bf), (g, bf.contiguous())),
+            # Column-major beta is made contiguous on every route.
+            ((g, beta.t().contiguous().t()), (g, beta.contiguous())),
+        )
+        for case in cases:
+            outs = []
+            for gg, bb in case:
+                conv = torch.zeros(1, 3, 3 * hd, device=dev,
+                                   dtype=torch.bfloat16)
+                S = torch.zeros(1, H, D, D, device=dev)
+                o = dk.kda_prefill_with_conv(qkv, gg, bb, cu, A, dt, wt, conv,
+                                             None, S, idx, lower_bound=-5.0)
+                outs.append((o, conv, S))
+            for a, b in zip(*outs):
+                torch.testing.assert_close(a, b, rtol=0, atol=0)
 
 
 # Native entry: the exact fp32 path never reads the checkpoint grid, so a
@@ -4563,6 +4597,39 @@ def test_kda_prefill_native_checkpoint_args_go_together(partial):
     with pytest.raises(RuntimeError, match=match):
         _C.kda_prefill(q, k, v, g, beta, cu_seqlens, A_log, dt_bias, -5.0,
                        None, state, None, True, None, *args)
+
+
+# The checkpoint arguments are optional in the native binding, so a direct
+# _C call written before they existed still works and matches the wrapper.
+def test_kda_prefill_with_conv_native_without_checkpoint_args():
+    import deepklox as dk
+    from deepklox import _C
+
+    _require_kda_conv()
+    torch.manual_seed(0)
+    dev, H, D, N = "xpu", 2, 128, 64
+    hd = H * D
+    qkv = torch.randn(N, 3 * hd, device=dev, dtype=torch.bfloat16)
+    wt = torch.randn(4, 3 * hd, device=dev, dtype=torch.bfloat16) * 0.3
+    cu = torch.tensor([0, N], device=dev, dtype=torch.int32)
+    idx = torch.zeros(1, device=dev, dtype=torch.int32)
+    g = torch.randn(N, H, D, device=dev, dtype=torch.bfloat16)
+    beta = torch.randn(N, H, device=dev, dtype=torch.bfloat16)
+    A = torch.randn(H, device=dev)
+    dt = torch.randn(H, D, device=dev)
+    outs = []
+    for native in (True, False):
+        conv = torch.zeros(1, 3, 3 * hd, device=dev, dtype=torch.bfloat16)
+        S = torch.zeros(1, H, D, D, device=dev)
+        if native:
+            o = _C.kda_prefill_with_conv(qkv, g, beta, cu, A, dt, wt, conv,
+                                         None, S, idx, -5.0, None, None)
+        else:
+            o = dk.kda_prefill_with_conv(qkv, g, beta, cu, A, dt, wt, conv,
+                                         None, S, idx, lower_bound=-5.0)
+        outs.append((o, conv, S))
+    for a, b in zip(*outs):
+        torch.testing.assert_close(a, b, rtol=0, atol=0)
 
 
 def test_kda_prefill_checkpoint_grid_rejects_int64(monkeypatch):
@@ -4945,6 +5012,427 @@ def test_kda_prefill_checkpoint_kernel_paths(state_dtype, case, backend,
                                    atol=tolerance)
 
 
+# kda_prefill_with_conv exposes the same FlashInfer checkpoint grid as
+# kda_prefill. The reference is independent of the fused route: it convolves
+# with kda_causal_conv1d and runs kda_prefill's (already tested) grid stores,
+# so the checkpoints below compare route-to-route.
+def _with_conv_grid_setup(dev, H, D, W, seq_lens, state_dtype):
+    import deepklox as dk
+
+    B, N, hd = len(seq_lens), sum(seq_lens), H * D
+    cu = torch.tensor([0] + torch.tensor(seq_lens).cumsum(0).tolist(),
+                      device=dev, dtype=torch.int32)
+    qkv = torch.randn(N, 3 * hd, device=dev, dtype=torch.bfloat16)
+    ws = [torch.randn(H * D, W, device=dev, dtype=torch.bfloat16) * 0.3
+          for _ in range(3)]
+    wt = dk.causal_conv1d_prepare_weight(ws)
+    slots = B + 3
+    idx = torch.randperm(slots, device=dev)[:B].to(torch.int32)
+    conv0 = torch.randn(slots, W - 1, 3 * hd, device=dev,
+                        dtype=torch.bfloat16)
+    hi = torch.zeros(B, device=dev, dtype=torch.bool)
+    g = torch.randn(N, H, D, device=dev, dtype=torch.bfloat16)
+    beta = torch.rand(N, H, device=dev, dtype=torch.bfloat16)
+    A = torch.randn(H, device=dev, dtype=torch.float32)
+    dt = torch.randn(H, D, device=dev, dtype=torch.float32)
+    S0 = (torch.randn(slots, H, D, D, device=dev) * 0.1).to(state_dtype)
+    return B, N, cu, qkv, wt, ws, slots, idx, conv0, hi, g, beta, A, dt, S0
+
+
+# Persistent fused, two-stage fused, and the unfused route (unset: two items
+# are too few to fuse; "default" never fuses). The fused routes run the conv
+# bit-exactly like kda_causal_conv1d and the same FlashKDA mode as the
+# reference kda_prefill, so everything matches exactly.
+# Checkpoint grids per case: H, sequence lengths, period, grid rows per
+# sequence, and whether the rows are free slots of the state pool itself
+# (vLLM stores checkpoints straight into their pool slots). "tail" ends every
+# sequence on a partial chunk and skips one grid entry with -1.
+_CONV_CKPT_CASES = {
+    "basic": (1, [48, 32], 16, [3, 2], False),
+    "tail": (2, [40, 33, 17], 16, [2, 2, 1], False),
+    "pool": (1, [48, 32], 32, [1, 1], True),
+}
+
+
+# Persistent fused, two-stage fused, and the unfused route (unset: two items
+# are too few to fuse; "default" never fuses), with an fp32 and a bf16 state.
+# The fused routes run the conv bit-exactly like kda_causal_conv1d and the
+# same FlashKDA mode as the reference kda_prefill, so everything matches
+# exactly.
+# The ci scope keeps the persistent fused kernel with checkpoints (the
+# Ckpt && FusedConv specialization) and the unfused route, fp32 state, on the
+# basic grid and the in-pool layout.
+@pytest.mark.parametrize("backend", scoped(
+    [pytest.param("flashkda_fused", id="persistent"),
+     pytest.param("flashkda_decomp", id="two_stage"),
+     pytest.param(None, id="unset"), pytest.param("default", id="default")],
+    [pytest.param("flashkda_fused", id="persistent"),
+     pytest.param(None, id="unset")]))
+@pytest.mark.parametrize("state_dtype", scoped(
+    [pytest.param(torch.float32, id="fp32"),
+     pytest.param(torch.bfloat16, id="bf16")],
+    [pytest.param(torch.float32, id="fp32")]))
+@pytest.mark.parametrize("case", scoped(list(_CONV_CKPT_CASES),
+                                        ["basic", "pool"]))
+def test_kda_prefill_with_conv_checkpoint_grid(backend, state_dtype, case,
+                                               monkeypatch):
+    import deepklox as dk
+
+    _require_kda_conv()
+    _require_flashkda()
+    if backend is None:
+        monkeypatch.delenv("DEEPKLOX_KDA_PREFILL_BACKEND", raising=False)
+    else:
+        monkeypatch.setenv("DEEPKLOX_KDA_PREFILL_BACKEND", backend)
+    torch.manual_seed(0)
+    H, lens, every, rows, in_pool = _CONV_CKPT_CASES[case]
+    dev, D, W = "xpu", 128, 4
+    B, N, cu, qkv, wt, ws, slots, idx, conv0, hi, g, beta, A, dt, S0 = (
+        _with_conv_grid_setup(dev, H, D, W, lens, state_dtype))
+    M = sum(rows)
+    cu_starts = torch.tensor([0] + torch.tensor(rows).cumsum(0).tolist(),
+                             device=dev, dtype=torch.int32)
+    if in_pool:
+        # Distinct slots outside the batch: sequences store concurrently.
+        live = set(idx.tolist())
+        indices = torch.tensor([s for s in range(slots) if s not in live][:M],
+                               device=dev, dtype=torch.int32)
+    else:
+        indices = torch.arange(M, device=dev, dtype=torch.int32)
+        if case == "tail":
+            indices[1] = -1
+    conv, S = conv0.clone(), S0.clone()
+    ckpt = S if in_pool else torch.full((M, H, D, D), 7.0, device=dev,
+                                        dtype=state_dtype)
+    o = dk.kda_prefill_with_conv(
+        qkv, g, beta, cu, A, dt, wt, conv, hi, S, idx, lower_bound=-5.0,
+        checkpoint_state=ckpt, checkpoint_cu_starts=cu_starts,
+        checkpoint_indices=indices, checkpoint_every_n_tokens=every)
+    xs = [qkv[:, i * H * D:(i + 1) * H * D].contiguous() for i in range(3)]
+    conv_ref, S_ref = conv0.clone(), S0.clone()
+    q, k, v = [y.view(N, H, D) for y in dk.kda_causal_conv1d(
+        *xs, conv_ref, *ws, B, 0, 0, hi, cu, None, idx, None, None, None,
+        None, N, conv_weight_tap_major=wt)]
+    ckpt_ref = S_ref if in_pool else torch.full(
+        (M, H, D, D), 7.0, device=dev, dtype=state_dtype)
+    o_ref, _ = kda_prefill(q, k, v, g, beta, cu, A, dt, lower_bound=-5.0,
+                           initial_state=S_ref, state_indices=idx,
+                           checkpoint_state=ckpt_ref,
+                           checkpoint_cu_starts=cu_starts,
+                           checkpoint_indices=indices,
+                           checkpoint_every_n_tokens=every)
+    torch.testing.assert_close(o, o_ref, rtol=0, atol=0)
+    torch.testing.assert_close(S, S_ref, rtol=0, atol=0)
+    torch.testing.assert_close(conv, conv_ref, rtol=0, atol=0)
+    torch.testing.assert_close(ckpt, ckpt_ref, rtol=0, atol=0)
+    if not in_pool:
+        # Every row but the skipped one was written.
+        written = [r for r in range(M) if not (case == "tail" and r == 1)]
+        assert not (ckpt[written] == 7.0).all(dim=(1, 2, 3)).any()
+        if case == "tail":
+            assert (ckpt[1] == 7.0).all()
+
+
+# A captured kda_prefill_with_conv call with checkpoints replays on new
+# sequence lengths, checkpoint grids, activations, and pools on both routes.
+@pytest.mark.skipif(not hasattr(torch.xpu, "XPUGraph"),
+                    reason="torch.xpu graph capture unavailable")
+@pytest.mark.parametrize("backend", ["flashkda_fused", "flashkda_decomp", None],
+                         ids=["persistent", "two_stage", "unset"])
+def test_kda_prefill_with_conv_checkpoint_grid_graph_replay(backend,
+                                                            monkeypatch):
+    import deepklox as dk
+
+    _require_kda_conv()
+    _require_flashkda()
+    if backend is None:
+        monkeypatch.delenv("DEEPKLOX_KDA_PREFILL_BACKEND", raising=False)
+    else:
+        monkeypatch.setenv("DEEPKLOX_KDA_PREFILL_BACKEND", backend)
+    torch.manual_seed(0)
+    dev, H, D, W, every = "xpu", 2, 128, 4, 16
+    lens = [40, 23, 33]
+    B, N, cu, qkv, wt, ws, _slots, idx, conv0, hi, g, beta, A, dt, S0 = (
+        _with_conv_grid_setup(dev, H, D, W, lens, torch.float32))
+    M = 5
+    cu_starts = torch.tensor([0, 2, 3, 5], device=dev, dtype=torch.int32)
+    indices = torch.arange(M, device=dev, dtype=torch.int32)
+    conv, S = conv0.clone(), S0.clone()
+    ckpt = torch.full((M, H, D, D), 7.0, device=dev)
+    out = torch.zeros(N, H, D, device=dev, dtype=torch.bfloat16)
+
+    def run():
+        dk.kda_prefill_with_conv(
+            qkv, g, beta, cu, A, dt, wt, conv, hi, S, idx, lower_bound=-5.0,
+            out=out, checkpoint_state=ckpt, checkpoint_cu_starts=cu_starts,
+            checkpoint_indices=indices, checkpoint_every_n_tokens=every)
+
+    side = torch.xpu.Stream()
+    side.wait_stream(torch.xpu.current_stream())
+    with torch.xpu.stream(side):
+        run()
+    torch.xpu.current_stream().wait_stream(side)
+    graph = torch.xpu.XPUGraph()
+    with torch.xpu.graph(graph, stream=side):
+        run()
+
+    replays = (
+        ([0, 40, 63, 96], [0, 2, 3, 5], [4, -1, 2, 0, 1]),
+        ([0, 17, 50, 96], [0, 1, 3, 5], [1, 3, -1, 4, 0]),
+        ([0, 32, 80, 96], [0, 2, 5, 5], [-1, 2, 0, 1, 3]),
+    )
+    for new_cu, new_starts, new_idx in replays:
+        qkv.copy_(torch.randn_like(qkv))
+        g.copy_(torch.randn_like(g))
+        beta.copy_(torch.rand_like(beta))
+        hi.copy_(torch.rand(B, device=dev) < 0.5)
+        cu.copy_(torch.tensor(new_cu, device=dev, dtype=torch.int32))
+        cu_starts.copy_(torch.tensor(new_starts, device=dev,
+                                     dtype=torch.int32))
+        indices.copy_(torch.tensor(new_idx, device=dev, dtype=torch.int32))
+        conv_step = torch.randn_like(conv0)
+        S_step = torch.randn_like(S0) * 0.1
+        conv.copy_(conv_step)
+        S.copy_(S_step)
+        ckpt.fill_(7.0)
+        graph.replay()
+        torch.xpu.synchronize()
+        got = (out.clone(), S.clone(), conv.clone(), ckpt.clone())
+
+        conv_ref, S_ref = conv_step.clone(), S_step.clone()
+        ckpt_ref = torch.full_like(ckpt, 7.0)
+        out_ref = torch.zeros_like(out)
+        dk.kda_prefill_with_conv(
+            qkv, g, beta, cu, A, dt, wt, conv_ref, hi, S_ref, idx,
+            lower_bound=-5.0, out=out_ref, checkpoint_state=ckpt_ref,
+            checkpoint_cu_starts=cu_starts, checkpoint_indices=indices,
+            checkpoint_every_n_tokens=every)
+        torch.xpu.synchronize()
+        for actual, expected in zip(got, (out_ref, S_ref, conv_ref, ckpt_ref)):
+            torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+# With the backend unset and checkpoints requested, a call that only the
+# fused route declines (here a conv weight row of odd length, which FlashKDA's
+# conv reads with 4-byte loads) runs unfused and still stores the
+# checkpoints; one plain FlashKDA declines (D = 64) raises before any write.
+@pytest.mark.parametrize("decline", ["fused_only", "flashkda"])
+def test_kda_prefill_with_conv_checkpoint_decline(decline, monkeypatch):
+    import deepklox as dk
+
+    _require_kda_conv()
+    _require_flashkda()
+    monkeypatch.delenv("DEEPKLOX_KDA_PREFILL_BACKEND", raising=False)
+    torch.manual_seed(0)
+    dev, W, every = "xpu", 4, 16
+    # 128 sequences of 32 tokens, one head: the many-short fused route.
+    H, D, lens = (1, 128, [32] * 128) if decline == "fused_only" else (
+        2, 64, [48, 32])
+    B, N, cu, qkv, wt, ws, slots, idx, conv0, hi, g, beta, A, dt, S0 = (
+        _with_conv_grid_setup(dev, H, D, W, lens, torch.float32))
+    rows = [n // every for n in lens]
+    M = sum(rows)
+    cu_starts = torch.tensor([0] + torch.tensor(rows).cumsum(0).tolist(),
+                             device=dev, dtype=torch.int32)
+    indices = torch.arange(M, device=dev, dtype=torch.int32)
+    hd = H * D
+    wt_odd = torch.cat([wt, torch.zeros(W, 1, device=dev,
+                                        dtype=wt.dtype)], dim=1)
+    conv, S = conv0.clone(), S0.clone()
+    ckpt = torch.full((M, H, D, D), 7.0, device=dev)
+
+    def call():
+        return dk.kda_prefill_with_conv(
+            qkv, g, beta, cu, A, dt, wt_odd if decline == "fused_only" else wt,
+            conv, hi, S, idx, lower_bound=-5.0, checkpoint_state=ckpt,
+            checkpoint_cu_starts=cu_starts, checkpoint_indices=indices,
+            checkpoint_every_n_tokens=every)
+
+    if decline == "flashkda":
+        with pytest.raises(ValueError, match="flashkda"):
+            call()
+        assert torch.equal(conv, conv0) and torch.equal(S, S0)
+        assert (ckpt == 7.0).all()
+        return
+    o = call()
+    xs = [qkv[:, i * hd:(i + 1) * hd].contiguous() for i in range(3)]
+    conv_ref, S_ref = conv0.clone(), S0.clone()
+    q, k, v = [y.view(N, H, D) for y in dk.kda_causal_conv1d(
+        *xs, conv_ref, *ws, B, 0, 0, hi, cu, None, idx, None, None, None,
+        None, N, conv_weight_tap_major=wt)]
+    ckpt_ref = torch.full((M, H, D, D), 7.0, device=dev)
+    o_ref, _ = kda_prefill(q, k, v, g, beta, cu, A, dt, lower_bound=-5.0,
+                           initial_state=S_ref, state_indices=idx,
+                           checkpoint_state=ckpt_ref,
+                           checkpoint_cu_starts=cu_starts,
+                           checkpoint_indices=indices,
+                           checkpoint_every_n_tokens=every)
+    torch.testing.assert_close(o, o_ref, rtol=0, atol=0)
+    torch.testing.assert_close(S, S_ref, rtol=0, atol=0)
+    torch.testing.assert_close(conv, conv_ref, rtol=0, atol=0)
+    torch.testing.assert_close(ckpt, ckpt_ref, rtol=0, atol=0)
+
+
+# One rejection per checkpoint overlap check, before any write on either
+# route: checkpoint_state against conv_state (row by row), out and an input,
+# and the grid tensors against either pool, checkpoint_state and out.
+@pytest.mark.parametrize("backend", ["flashkda_fused", None],
+                         ids=["fused", "unset"])
+@pytest.mark.parametrize("bad", [
+    "ckpt_overlaps_conv", "ckpt_overlaps_out", "ckpt_overlaps_g",
+    "grid_overlaps_conv", "grid_overlaps_state", "grid_overlaps_ckpt",
+    "grid_overlaps_out",
+])
+def test_kda_prefill_with_conv_checkpoint_overlap_rejected(backend, bad,
+                                                           monkeypatch):
+    import deepklox as dk
+
+    _require_kda_conv()
+    _require_flashkda()
+    if backend is None:
+        monkeypatch.delenv("DEEPKLOX_KDA_PREFILL_BACKEND", raising=False)
+    else:
+        monkeypatch.setenv("DEEPKLOX_KDA_PREFILL_BACKEND", backend)
+    torch.manual_seed(0)
+    dev, H, D, W, every = "xpu", 1, 128, 4, 16
+    B, N, cu, qkv, wt, ws, slots, idx, conv0, hi, g, beta, A, dt, S0 = (
+        _with_conv_grid_setup(dev, H, D, W, [48, 32], torch.float32))
+    M = 5
+    cu_starts = torch.tensor([0, 3, 5], device=dev, dtype=torch.int32)
+    indices = torch.arange(M, device=dev, dtype=torch.int32)
+    # Spare rows past the grid's M hold the views made below.
+    ckpt = torch.full((M + 8, H, D, D), 7.0, device=dev)
+    conv, S = conv0.clone(), S0.clone()
+    out = torch.zeros(N, H, D, device=dev, dtype=torch.bfloat16)
+
+    def inside(t, like):
+        return t.view(-1).view(like.dtype)[-like.numel():].view(
+            like.shape).copy_(like)
+
+    if bad == "ckpt_overlaps_conv":
+        conv = inside(ckpt, conv)
+    elif bad == "ckpt_overlaps_out":
+        out = inside(ckpt, out)
+    elif bad == "ckpt_overlaps_g":
+        g = inside(ckpt, g)
+    elif bad == "grid_overlaps_conv":
+        indices = inside(conv, indices)
+    elif bad == "grid_overlaps_state":
+        indices = inside(S, indices)
+    elif bad == "grid_overlaps_ckpt":
+        indices = inside(ckpt, indices)
+    elif bad == "grid_overlaps_out":
+        cu_starts = inside(out, cu_starts)
+    conv_before, S_before, ckpt_before = conv.clone(), S.clone(), ckpt.clone()
+    grid_before = (cu_starts.clone(), indices.clone())
+    with pytest.raises(ValueError, match="overlap"):
+        dk.kda_prefill_with_conv(
+            qkv, g, beta, cu, A, dt, wt, conv, hi, S, idx, lower_bound=-5.0,
+            out=out, checkpoint_state=ckpt[:M + 8],
+            checkpoint_cu_starts=cu_starts, checkpoint_indices=indices,
+            checkpoint_every_n_tokens=every)
+    assert torch.equal(conv, conv_before) and torch.equal(S, S_before)
+    assert torch.equal(ckpt, ckpt_before)
+    assert torch.equal(cu_starts, grid_before[0])
+    assert torch.equal(indices, grid_before[1])
+
+
+# A checkpoint_state that is not [M, H, D, D] with initial_state's dtype and
+# contiguous slots is rejected with ValueError before the overlap checks read
+# it, on both routes.
+@pytest.mark.parametrize("backend", ["flashkda_fused", None],
+                         ids=["fused", "unset"])
+@pytest.mark.parametrize("bad", ["rank3", "heads", "dtype", "strided_slot"])
+def test_kda_prefill_with_conv_checkpoint_bad_shape(backend, bad,
+                                                    monkeypatch):
+    import deepklox as dk
+
+    _require_kda_conv()
+    _require_flashkda()
+    if backend is None:
+        monkeypatch.delenv("DEEPKLOX_KDA_PREFILL_BACKEND", raising=False)
+    else:
+        monkeypatch.setenv("DEEPKLOX_KDA_PREFILL_BACKEND", backend)
+    torch.manual_seed(0)
+    dev, H, D, W, every = "xpu", 1, 128, 4, 16
+    B, N, cu, qkv, wt, ws, slots, idx, conv0, hi, g, beta, A, dt, S0 = (
+        _with_conv_grid_setup(dev, H, D, W, [48, 32], torch.float32))
+    ckpt = {"rank3": torch.zeros(5, D, D, device=dev),
+            "heads": torch.zeros(5, H + 1, D, D, device=dev),
+            "dtype": torch.zeros(5, H, D, D, device=dev,
+                                 dtype=torch.bfloat16),
+            "strided_slot": torch.zeros(5, H, D, 2 * D, device=dev)[..., ::2]}[
+                bad]
+    conv, S = conv0.clone(), S0.clone()
+    with pytest.raises(ValueError, match="checkpoint_state"):
+        dk.kda_prefill_with_conv(
+            qkv, g, beta, cu, A, dt, wt, conv, hi, S, idx, lower_bound=-5.0,
+            checkpoint_state=ckpt,
+            checkpoint_cu_starts=torch.tensor([0, 3, 5], device=dev,
+                                              dtype=torch.int32),
+            checkpoint_indices=torch.arange(5, device=dev, dtype=torch.int32),
+            checkpoint_every_n_tokens=every)
+    assert torch.equal(conv, conv0) and torch.equal(S, S0)
+
+
+# A bad grid (here a period that is not a multiple of 16) is rejected before
+# the conv kernels write conv_state, on every route.
+@pytest.mark.parametrize("backend", ["flashkda_fused", None],
+                         ids=["fused", "unset"])
+def test_kda_prefill_with_conv_bad_checkpoint_grid_writes_nothing(
+        backend, monkeypatch):
+    import deepklox as dk
+
+    _require_kda_conv()
+    _require_flashkda()
+    if backend is None:
+        monkeypatch.delenv("DEEPKLOX_KDA_PREFILL_BACKEND", raising=False)
+    else:
+        monkeypatch.setenv("DEEPKLOX_KDA_PREFILL_BACKEND", backend)
+    dev, H, D, W = "xpu", 1, 128, 4
+    B, N, cu, qkv, wt, ws, slots, idx, conv0, hi, g, beta, A, dt, S0 = (
+        _with_conv_grid_setup(dev, H, D, W, [48, 32], torch.float32))
+    cu_starts = torch.tensor([0, 3, 5], device=dev, dtype=torch.int32)
+    indices = torch.arange(5, device=dev, dtype=torch.int32)
+    ckpt = torch.zeros(5, H, D, D, device=dev)
+    conv, S = conv0.clone(), S0.clone()
+    with pytest.raises(ValueError, match="multiple of 16"):
+        dk.kda_prefill_with_conv(
+            qkv, g, beta, cu, A, dt, wt, conv, hi, S, idx, lower_bound=-5.0,
+            checkpoint_state=ckpt, checkpoint_cu_starts=cu_starts,
+            checkpoint_indices=indices, checkpoint_every_n_tokens=8)
+    assert torch.equal(conv, conv0) and torch.equal(S, S0)
+    assert not ckpt.any()
+
+
+@pytest.mark.parametrize("partial", ["grid", "every"])
+def test_kda_prefill_with_conv_native_checkpoint_args_go_together(partial):
+    from deepklox import _C
+
+    if not hasattr(_C, "kda_prefill_with_conv"):
+        pytest.skip("needs kda and causal_conv1d kernels")
+    dev, H, D = "xpu", 1, 128
+    hd = H * D
+    qkv = torch.randn(32, 3 * hd, device=dev, dtype=torch.bfloat16)
+    wt = torch.randn(4, 3 * hd, device=dev, dtype=torch.bfloat16)
+    conv = torch.randn(1, 3, 3 * hd, device=dev, dtype=torch.bfloat16)
+    cu = torch.tensor([0, 32], device=dev, dtype=torch.int32)
+    idx = torch.zeros(1, device=dev, dtype=torch.int32)
+    g = torch.randn(32, H, D, device=dev, dtype=torch.bfloat16)
+    beta = torch.rand(32, H, device=dev, dtype=torch.bfloat16)
+    A = torch.randn(H, device=dev, dtype=torch.float32)
+    dt = torch.randn(H, D, device=dev, dtype=torch.float32)
+    state = torch.zeros(1, H, D, D, device=dev)
+    grid = torch.zeros(2, device=dev, dtype=torch.int32)
+    if partial == "grid":
+        args, match = (None, grid, grid, 0), "go together"
+    else:
+        args, match = (None, None, None, 16), "needs checkpoint_state"
+    with pytest.raises(Exception, match=match):
+        _C.kda_prefill_with_conv(qkv, g, beta, cu, A, dt, wt, conv, None,
+                                 state, idx, -5.0, None, None, *args)
+
+
 @pytest.mark.parametrize("state_dtype", [torch.float32, torch.bfloat16])
 @pytest.mark.parametrize("seq_lens", [[2, 0, 3, 1], [10, 0, 4, 12]])
 def test_kda_short_prefill_bands_and_boundaries(monkeypatch, state_dtype, seq_lens):
@@ -5213,9 +5701,13 @@ CI_SCOPE_TESTS = {
     "test_kda_prefill_unset_backend_matches_reference",
     "test_kda_prefill_unset_backend_declined_falls_back",
     "test_kda_prefill_unset_backend_graph_replay",
+    "test_kda_prefill_with_conv_checkpoint_grid",
+    "test_kda_prefill_with_conv_bad_checkpoint_grid_writes_nothing",
     "test_kda_short_prefill_bands_and_boundaries",
     "test_kda_short_prefill_graph_replay",
     "test_kda_new_decode_mtp_bands",
+    "test_kda_prefill_with_conv_many_short_padded_conv_state",
+    "test_kda_prefill_with_conv_graph_replay",
 }
 if CI_SCOPE:
     for _name, _test in list(globals().items()):

@@ -73,13 +73,17 @@ using bf16 = cutlass::bfloat16_t;
 enum class StateMsg { kScalar, kWriteBack, kL2Bypass };
 
 struct Params {
-  const bf16 *q;          // [tokens, Hk, K]
-  const bf16 *k;          // [tokens, Hk, K]
-  const bf16 *v;          // [tokens, HV, V]
+  const bf16 *q; // [tokens, Hk, K]
+  const bf16 *k; // [tokens, Hk, K]
+  const bf16 *v; // [tokens, HV, V]
+  // Fused gates: a, b, A_log and dt_bias, with g and beta nullptr. Precomputed
+  // gates: g and beta, the other four unused.
   const bf16 *a;          // [tokens, HV] raw decay logits
   const bf16 *b;          // [tokens, HV] raw beta logits
   const float *A_log;     // [HV]
   const float *dt_bias;   // [HV]
+  const float *g;         // [tokens, HV] decay (exp space)
+  const float *beta;      // [tokens, HV] post-sigmoid update gate
   const int *cu_seqlens;  // [B + 1], or nullptr: `width` tokens per sequence
   const int *state_slots; // [B, width]
   int width;
@@ -392,11 +396,17 @@ CUTE_DEVICE void verify_kernel(Params const &p) {
           p.v[(static_cast<int64_t>(bos + t) * HV + vh) * V + my_row]);
     }
   }
+  const bool gates_precomputed = p.g != nullptr;
   float l_a = 0.0f, l_b = 0.0f;
   if (lane < len) {
     const int64_t gi = static_cast<int64_t>(bos + lane) * HV + vh;
-    l_a = to_float(p.a[gi]);
-    l_b = to_float(p.b[gi]);
+    if (gates_precomputed) {
+      l_a = sycl::fmax(p.g[gi], 1e-30f); // floored as in decode and MTP
+      l_b = p.beta[gi];
+    } else {
+      l_a = to_float(p.a[gi]);
+      l_b = to_float(p.b[gi]);
+    }
   }
 
   auto bcast = [&](float x, int src) {
@@ -404,9 +414,11 @@ CUTE_DEVICE void verify_kernel(Params const &p) {
   };
 
   // ---- gates: lane t computes token t's ----
-  const float A_neg = decay_rate(p.A_log[vh]);
-  const float l_alpha = decay(l_a, p.dt_bias[vh], A_neg);
-  const float l_beta = act_sigmoid(l_b);
+  float l_alpha = l_a, l_beta = l_b;
+  if (!gates_precomputed) {
+    l_alpha = decay(l_a, p.dt_bias[vh], decay_rate(p.A_log[vh]));
+    l_beta = act_sigmoid(l_b);
+  }
 
   // ---- inverse norms: [k_0.., q_0.., replayed k_0..], lane-parallel per group
   // of 16 ----
@@ -771,19 +783,27 @@ CUTE_DEVICE void verify_rows_kernel(Params const &p) {
             p.v[(static_cast<int64_t>(bos + t) * HV + vh) * V + my_row(h)]);
     }
   }
+  const bool gates_precomputed = p.g != nullptr;
   float l_a = 0.0f, l_b = 0.0f;
   if (lane < len) {
     const int64_t gi = static_cast<int64_t>(bos + lane) * HV + vh;
-    l_a = to_float(p.a[gi]);
-    l_b = to_float(p.b[gi]);
+    if (gates_precomputed) {
+      l_a = sycl::fmax(p.g[gi], 1e-30f); // floored as in decode and MTP
+      l_b = p.beta[gi];
+    } else {
+      l_a = to_float(p.a[gi]);
+      l_b = to_float(p.b[gi]);
+    }
   }
   auto bcast = [&](float x, int src) {
     return sycl::select_from_group(sg, x, src);
   };
 
-  const float A_neg = decay_rate(p.A_log[vh]);
-  const float l_alpha = decay(l_a, p.dt_bias[vh], A_neg);
-  const float l_beta = act_sigmoid(l_b);
+  float l_alpha = l_a, l_beta = l_b;
+  if (!gates_precomputed) {
+    l_alpha = decay(l_a, p.dt_bias[vh], decay_rate(p.A_log[vh]));
+    l_beta = act_sigmoid(l_b);
+  }
 
   // Inverse norms: [k_0.., q_0.., replayed k_0..].
   float l_rn[NG];

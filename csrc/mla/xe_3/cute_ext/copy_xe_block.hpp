@@ -619,14 +619,21 @@ struct XE_GMEM_LOAD_BLOCK512_LANE {
 
 // Contiguous 512 B block prefetch into L1/L2 (d64x64t to %null).
 template <int NumBlocks> struct XE_GMEM_PREFETCH_BLOCK512 {
-  static_assert(NumBlocks == 32 || NumBlocks == 36,
-                "Supported contiguous prefetch is 16 KiB (32) or 18 KiB (36)");
+  static_assert(NumBlocks == 1 || NumBlocks == 32 || NumBlocks == 36,
+                "Prefetch one KV block or a 16/18 KiB Q tile");
 
   CUTE_DEVICE static void copy(uint64_t addr) {
 #if defined(__SYCL_DEVICE_ONLY__)
 #define CUTE_XE_PF512(imm)                                                     \
   "lsc_load.ugm (M1_NM, 1) %%null:d64x64t flat[ADDR+" #imm "]:a64\n"
-    if constexpr (NumBlocks == 32) {
+    if constexpr (NumBlocks == 1) {
+      asm volatile("{\n"
+                   ".decl ADDR v_type=G type=uq num_elts=1 align=wordx32\n"
+                   "mov (M1_NM, 1) ADDR(0,0)<1> %0(0,0)<0;1,0>\n" CUTE_XE_PF512(
+                       0x0) "}\n"
+                   :
+                   : "rw.u"(addr));
+    } else if constexpr (NumBlocks == 32) {
       asm volatile(
           "{\n"
           ".decl ADDR v_type=G type=uq num_elts=1 align=wordx32\n"

@@ -38,7 +38,6 @@ import warnings
 
 import torch
 
-from . import _C
 
 # Tensor layout constants passed to the C++ backend.
 LAYOUT_HND = 0  # [B, H, S, D]
@@ -72,10 +71,10 @@ _PURE_SEQUENCE_ALIGNMENT = 64
 _PURE_HEAD_DIM = 128
 _PURE_MAX_PADDED_SEQUENCE = (2**31 - 1) // _PURE_HEAD_DIM
 
-_HAS_V1 = hasattr(_C, "sageattn")
-_HAS_V2 = hasattr(_C, "sageattn_v2")
-_HAS_V3_HYBRID = hasattr(_C, "sageattn_v3_hybrid")
-_HAS_V3_PURE = hasattr(_C, "sageattn_v3")
+_HAS_V1 = hasattr(torch.ops.deepklox, "sageattn")
+_HAS_V2 = hasattr(torch.ops.deepklox, "sageattn_v2")
+_HAS_V3_HYBRID = hasattr(torch.ops.deepklox, "sageattn_v3_hybrid")
+_HAS_V3_PURE = hasattr(torch.ops.deepklox, "sageattn_v3")
 
 _BF16_SCORES_ENV = "DEEPKLOX_SAGE_V3_BF16_SCORES"
 
@@ -123,14 +122,14 @@ def _resolve_bf16_scores(bf16_scores: Optional[bool], stacklevel: int = 3) -> bo
 def _is_cri(device: Optional[torch.device] = None) -> bool:
     """Whether ``device`` (default: the current one) is a CRI/Xe3P part.
 
-    ``_C.is_xe3p`` is the binding of ``is_xe3p_arch()`` from ``csrc/utils.h`` -
+    ``torch.ops.deepklox.is_xe3p`` is the binding of ``is_xe3p_arch()`` from ``csrc/utils.h`` -
     the one place that resolves the architecture (a runtime device query).
     C++ callers use that helper directly.
     """
-    if not hasattr(_C, "is_xe3p"):  # build without the binding
+    if not hasattr(torch.ops.deepklox, "is_xe3p"):  # build without the binding
         return False
     index = device.index if device is not None else None
-    return bool(_C.is_xe3p() if index is None else _C.is_xe3p(index))
+    return bool(torch.ops.deepklox.is_xe3p() if index is None else torch.ops.deepklox.is_xe3p(index))
 
 
 def _normalize_layout(tensor_layout: str) -> str:
@@ -292,9 +291,9 @@ def sageattn_v3_hybrid(
     out = torch.empty(tuple(q.shape), dtype=torch.bfloat16, device=q.device)
     if return_lse:
         lse = torch.empty((B, Hq, Sq), dtype=torch.float32, device=q.device)
-        _C.sageattn_v3_hybrid(q, k, v, out, layout == "NHD", lse, kv_len, hmt_on)
+        torch.ops.deepklox.sageattn_v3_hybrid(q, k, v, out, layout == "NHD", lse, kv_len, hmt_on)
         return out, lse
-    _C.sageattn_v3_hybrid(q, k, v, out, layout == "NHD",
+    torch.ops.deepklox.sageattn_v3_hybrid(q, k, v, out, layout == "NHD",
                           torch.empty(0, dtype=torch.float32, device=q.device),
                           kv_len, hmt_on)
     return out
@@ -469,7 +468,7 @@ def sageattn_v3_hybrid_quantize(
     _validate_v3_hybrid_qkv(q, k, v, layout)
     _, _, _, D = _attention_shape(q, layout)
     hmt_on = bool(hmt) and (D == 128)
-    return tuple(_C.sageattn_v3_hybrid_quantize(q, k, v, layout == "NHD", hmt_on))
+    return tuple(torch.ops.deepklox.sageattn_v3_hybrid_quantize(q, k, v, layout == "NHD", hmt_on))
 
 
 def sageattn_v3_hybrid_prequant_accumulate(
@@ -519,7 +518,7 @@ def sageattn_v3_hybrid_prequant_accumulate(
         isinstance(kv_seq_len, bool) or not isinstance(kv_seq_len, int) or kv_seq_len <= 0
     ):
         raise ValueError("sageattn_v3_hybrid_prequant_accumulate requires a positive integer kv_seq_len")
-    _C.sageattn_v3_hybrid_prequant_accumulate(
+    torch.ops.deepklox.sageattn_v3_hybrid_prequant_accumulate(
         q_quant, q_scale, k_quant, k_scale, v_quant, v_scale, acc, acc_lse, bool(first),
         layout == "NHD", out if out is not None else torch.empty(0, dtype=torch.bfloat16, device=acc.device),
         -1 if kv_seq_len is None else kv_seq_len)
@@ -647,9 +646,9 @@ def sageattn_v3(
     out = torch.empty(tuple(q.shape), dtype=torch.bfloat16, device=q.device)
     if return_lse:
         lse = torch.empty((B, Hq, Sq), dtype=torch.float32, device=q.device)
-        _C.sageattn_v3(q, k, v, out, layout == "NHD", lse, hmt_on, bf16s)
+        torch.ops.deepklox.sageattn_v3(q, k, v, out, layout == "NHD", lse, hmt_on, bf16s)
         return out, lse
-    _C.sageattn_v3(q, k, v, out, layout == "NHD",
+    torch.ops.deepklox.sageattn_v3(q, k, v, out, layout == "NHD",
                    torch.empty(0, dtype=torch.float32, device=q.device),
                    hmt_on, bf16s)
     return out
@@ -749,7 +748,7 @@ def sageattn_v3_quantize(
     _, _, _, D = _attention_shape(q, layout)
     hmt_on = bool(hmt) and (D == 128)
     return tuple(
-        _C.sageattn_v3_quantize(q, k, v, layout == "NHD", hmt_on,
+        torch.ops.deepklox.sageattn_v3_quantize(q, k, v, layout == "NHD", hmt_on,
                                 bool(bf16_scores))
     )
 
@@ -811,7 +810,7 @@ def sageattn_v3_prequant_accumulate(
         isinstance(kv_seq_len, bool) or not isinstance(kv_seq_len, int) or kv_seq_len <= 0
     ):
         raise ValueError("sageattn_v3_prequant_accumulate requires a positive integer kv_seq_len")
-    _C.sageattn_v3_prequant_accumulate(
+    torch.ops.deepklox.sageattn_v3_prequant_accumulate(
         q_quant, q_scale, k_quant, k_scale, v_quant, v_scale, acc, acc_lse, bool(first),
         layout == "NHD", out if out is not None else torch.empty(0, dtype=torch.bfloat16, device=acc.device),
         -1 if kv_seq_len is None else kv_seq_len, bool(bf16_scores))
@@ -1177,7 +1176,7 @@ def sageattn_quantize(
     padded_sq = -(-Sq // alignment) * alignment
     padded_skv = -(-Skv // alignment) * alignment
 
-    quant_fn = getattr(_C, entry["quant"])
+    quant_fn = getattr(torch.ops.deepklox, entry["quant"])
     if fmt == "int8_mxfp8":
         # V1 reads Q/K/V in place: the quantizers follow the caller's pitches, so
         # NHD needs no staging copy. The operands they produce are packed HND
@@ -1261,19 +1260,19 @@ def sageattn_quantize(
         #
         # Q/K comes from the SHARED quantizer, and it is selected by FORMAT, not
         # by probing which engine this build contains: every MX engine consumes
-        # byte-identical MXFP4 Q/K, so `_C.sageattn_mx_qk_quantize` is registered
+        # byte-identical MXFP4 Q/K, so `torch.ops.deepklox.sageattn_mx_qk_quantize` is registered
         # whenever any of them is compiled.
         nhd = layout == "NHD"
         # hmt exists only for D=128; the quantizer gates on the head_dim itself,
         # so it is passed through as-is.
         hmt_on = bool(hmt) and D == 128
-        q_data, q_scale, k_data, k_scale = _C.sageattn_mx_qk_quantize(
+        q_data, q_scale, k_data, k_scale = torch.ops.deepklox.sageattn_mx_qk_quantize(
             q, k, nhd, B, Hq, Sq, Skv, D, hmt_on,
         )
         if fmt == "mxfp4":
             # Pure V: prepacked E2M1 in the PV BDPAS fragment order, with
             # interleaved keys -- part of the order, not an option.
-            v_data, v_scale = _C.sageattn_mxfp4_quantize(
+            v_data, v_scale = torch.ops.deepklox.sageattn_mxfp4_quantize(
                 v, 2, nhd, B, Hkv, Skv, D, 0, interleave_keys=True,
             )
             dtype = torch.bfloat16
@@ -1287,7 +1286,7 @@ def sageattn_quantize(
             # Using the shared entry (rather than V2's) is what makes the split
             # work in a `--sageattn-only=v3-hybrid` build: V2 need not be
             # compiled for the Hybrid format to be usable.
-            v_data, v_scale = _C.sageattn_mx_v_quantize(
+            v_data, v_scale = torch.ops.deepklox.sageattn_mx_v_quantize(
                 v, nhd, B, Hkv, Skv, D, 64,
             )
             dtype = torch.bfloat16
@@ -1379,7 +1378,7 @@ def sageattn_attention(
     lse = torch.empty((B, H, Sq), dtype=torch.float32, device=device) \
         if return_lse else torch.empty(0, dtype=torch.float32, device=device)
 
-    core_fn = getattr(_C, entry["core"])
+    core_fn = getattr(torch.ops.deepklox, entry["core"])
     if operands.fmt == "int8_mxfp8":
         if return_lse:
             raise ValueError(
@@ -1633,7 +1632,7 @@ def sageattn(
         else:
             raise ValueError(f"Unknown precision={precision!r}")
 
-        _C.sageattn_v2(
+        torch.ops.deepklox.sageattn_v2(
             q, k, v, O,
             layout_code,
             is_causal,
@@ -1657,7 +1656,7 @@ def sageattn(
                 "return_lse is not supported by SageAttention V1; use the V2 "
                 "or V3 backends for LSE output"
             )
-        _C.sageattn(
+        torch.ops.deepklox.sageattn(
             q, k, v, O,
             layout_code,
             is_causal,
@@ -1727,7 +1726,7 @@ def sageattn_varlen(
     softmax_scale = sm_scale if sm_scale is not None else 1.0 / (D ** 0.5)
 
     O = torch.empty_like(q)
-    _C.sageattn_varlen(
+    torch.ops.deepklox.sageattn_varlen(
         q, k, v, O, cu_seqlens_q, cu_seqlens_k,
         max_seqlen_q, max_seqlen_k, is_causal, softmax_scale, smooth_k,
     )

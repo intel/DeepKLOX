@@ -44,6 +44,7 @@ and its security class.
 |---|---|---|---|---|
 | `DEEPKLOX_GDN_VALIDATE` | off | non-empty and not `0` turns it on | Host-side check of `query_start_loc`. Costs one sync per call | **Validation** |
 | `DEEPKLOX_GDN_PREFILL_RECURRENT_MAX_T` | built-in cutoff | integer, clamped to `[0, 64]` | Longest sequence that uses the recurrent prefill path | Performance |
+| `DEEPKLOX_GDN_L1_STAGGER_TICKS` | `8400` | integer, clamped to `[0, 100000]`; empty means the default; `0` turns it off. Read once per process | Start offset, in clocks, between the 4 work-group slots of a XeCore in prefill launch 1. Applies only from four rounds of (chunk, k_head) items; shorter launches, and a launch 1 with the in-kernel conv, start at once. See [gdn.md](gdn.md) | Performance |
 | `DEEPKLOX_GDN_CONV_IN_SINGLE_LAUNCH` | built-in rule | `0` off; any other non-empty value on; empty means unset | For tests: whether `chunk_gated_delta_rule_with_conv` runs its conv inside the single-launch prefill wherever that kernel can, also under `launch_mode="single"`. Read per call | Performance |
 
 ## Gated MLA GEMM
@@ -113,6 +114,7 @@ A "true value" is any value except an empty string, `0`, `false`, `off`, or
 | Variable | Default | Values | Effect | Class |
 |---|---|---|---|---|
 | `DEEPKLOX_SAGE_V3_BF16_SCORES` | off | exactly `1` turns it on | **Deprecated**: pass `bf16_scores=` instead. Read only when a V3 entry point is called without `bf16_scores`, and warns once per process. Accumulates QK scores in BF16 for V3 pure MXFP4 | Numerics |
+| `DEEPKLOX_HMT_BACKEND` | `gemm` | `fwht`, `gemm` | Selects the backend for supported D128 HMT-enabled Q/K producers. V2 MXFP8 calls with more than one batch always use FWHT. Read once per process; does not enable HMT or change plain quantization. | Numerics |
 | `SAGE_V2_FP8_TILE` | `512` | `128`, `256`, `256m`, `512d64`. Other values are ignored | Q tile of the V2 FP8 kernel | Performance |
 | `SAGE_V2_MXFP8_TILE` | auto | `128`, `256`, `256m`, `512d64`. Other values are ignored | Q tile of the V2 MXFP8 kernel | Performance |
 | `SAGE_V2_D256_TILE` | `0` (default geometry) | integer tile ID. Unknown IDs use the default geometry | Tile geometry for `head_dim=256` | Performance |

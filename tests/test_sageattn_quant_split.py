@@ -21,6 +21,8 @@ Usage:
     python -m pytest tests/test_sageattn_quant_split.py -v
 """
 
+import os
+
 import pytest
 import torch
 
@@ -643,6 +645,66 @@ def test_v2_qk_fused_kind_matches_two_calls(gqa, unequal):
 
 @requires_cri
 @requires_v2
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_v2_nhd_rotated_pair_keeps_lane_head_and_tail_order(dtype):
+    from deepklox import _C
+
+    def impulses(seq, heads, offset):
+        x = torch.zeros((1, seq, heads, 128), device="xpu", dtype=dtype)
+        row = torch.arange(seq, device=x.device)[:, None]
+        head = torch.arange(heads, device=x.device)[None, :]
+        channel = (row + head + offset) % 128
+        x.scatter_(3, channel[None, :, :, None], 11.3125)
+        return x, channel.T
+
+    q, qi = impulses(65, 8, 0)
+    k, ki = impulses(67, 4, 64)
+    words = torch.tensor([0xA173E205, 0x496B82FC, 0xD2BC0549, 0x7E10A6B3])
+    bits = (words[:, None] >> torch.arange(32)) & 1
+    signs = (1 - 2 * bits.flatten()).to(device=q.device, dtype=torch.float32)
+    mask = words.to(device=q.device, dtype=torch.int32)
+    qp, qs, kp, ks = _C.sageattn_mxfp8_quantize(
+        q, 3, True, 1, 8, 65, 128, True, signs, mask, True, 1,
+        partner=k, partner_heads=4, partner_seq_len=67,
+    )
+    # A signed impulse selects one Hadamard row. Both backend subprocesses
+    # must match the same exact E4M3 values and UE8M0 scales (2^-8).
+    hadamard = torch.ones((1, 1))
+    for _ in range(7):
+        top = torch.cat((hadamard, hadamard), dim=1)
+        bottom = torch.cat((hadamard, -hadamard), dim=1)
+        hadamard = torch.cat((top, bottom))
+    hadamard = hadamard.to(q.device)
+    for data, scales, index in ((qp, qs, qi), (kp, ks, ki)):
+        heads, seq = index.shape
+        expected = hadamard[index] * signs[index, None] * 256
+        decoded = data.view(torch.float8_e4m3fn).float().view(heads, seq, 128)
+        torch.testing.assert_close(decoded, expected, rtol=0, atol=0)
+        assert (scales.view(heads, 4, -1)[:, :, :seq] == 119).all()
+
+
+@requires_cri
+@requires_v2
+def test_v2_rotated_quantize_accepts_offset_and_wide_unused_batch_stride():
+    from deepklox import _C
+    from deepklox.sageattn_interface import _v2_rotation_tensors
+
+    h, seq, dim = 2, 64, 128
+    torch.manual_seed(0)
+    q = torch.randn((1, h, seq, dim), dtype=torch.bfloat16, device="xpu")
+    offset = _offset_view(q, 4)
+    view = torch.as_strided(offset, offset.shape,
+                            (2**31 + 128, *offset.stride()[1:]))
+    signs, mask = _v2_rotation_tensors(q.device, dim, "rh128", 42)
+    args = (0, False, 1, h, seq, dim, True, signs, mask, True, 1)
+    actual = _C.sageattn_mxfp8_quantize(view, *args)
+    expected = _C.sageattn_mxfp8_quantize(q, *args)
+    for got, want in zip(actual[:2], expected[:2]):
+        assert torch.equal(got, want)
+
+
+@requires_cri
+@requires_v2
 @pytest.mark.parametrize("batch", [1, 2, 3])
 def test_v2_split_matches_fused_across_batch(batch):
     """Batch is carried on the operands, so attention cannot truncate it."""
@@ -794,6 +856,68 @@ def test_mx_v_rejects_operand_batch_mismatch():
     assert scale.numel() == h * 2 * dim
 
 
+@requires_cri
+@requires_v3_hybrid
+@pytest.mark.parametrize("nhd", [False, True])
+@pytest.mark.parametrize(
+    "sq,sk", [(65472, 65), (65473, 65), (65535, 65), (65535, 65536), (65536, 65537)]
+)
+def test_mx_qk_hmt_long_pair_boundary(nhd, sq, sk):
+    from deepklox import _C
+
+    hadamard = torch.ones((1, 1), dtype=torch.int8)
+    for _ in range(7):
+        hadamard = torch.cat((torch.cat((hadamard, hadamard), dim=1),
+                              torch.cat((hadamard, -hadamard), dim=1)), dim=0)
+
+    def impulse(seq, offset, sign):
+        token = torch.arange(seq)
+        channel = (token + offset) % 128
+        exponent = token % 5 - 2
+        head_sign = torch.tensor([sign, -sign]).view(2, 1, 1)
+        x = torch.zeros((2, seq, 128), dtype=torch.bfloat16)
+        x.scatter_(2, channel.view(1, seq, 1).expand(2, -1, -1),
+                   (head_sign * (11.3125 * 2.0**exponent).view(1, seq, 1)).bfloat16())
+        x = x.unsqueeze(0)
+        if nhd:
+            x = x.transpose(1, 2).contiguous()
+        return x.xpu(), hadamard[channel].unsqueeze(0) * head_sign, exponent
+
+    q, q_sign, q_exp = impulse(sq, 1, 1)
+    k, k_sign, k_exp = impulse(sk, 37, -1)
+
+    def quantize():
+        return _C.sageattn_mx_qk_quantize(q, k, nhd, 1, 2, sq, sk, 128, True)
+
+    def check(outputs, sign):
+        for data, scales, seq, signs, exponent in (
+            (*outputs[:2], sq, q_sign, q_exp),
+            (*outputs[2:], sk, k_sign, k_exp),
+        ):
+            # Normalized impulse magnitude rounds to 2**exponent: E2M1
+            # magnitude 4 (code 6) with E8M0 exponent (exponent - 2).
+            nibbles = (6 + 8 * (sign * signs < 0)).to(torch.uint8)
+            packed = nibbles[..., ::2] | (nibbles[..., 1::2] << 4)
+            expected_scales = (125 + exponent).to(torch.uint8).expand(2, 4, -1)
+            data = data.view(2, -1, 64).cpu()
+            scales = scales.view(2, 4, -1).cpu()
+            assert torch.equal(data[:, :seq], packed)
+            assert torch.equal(scales[:, :, :seq], expected_scales)
+            assert (data[:, seq:] == 0).all()
+            assert (scales[:, :, seq:] == 127).all()
+
+    check(quantize(), 1)
+
+    if sq == 65536:
+        graph = torch.xpu.XPUGraph()
+        with torch.xpu.graph(graph):
+            replayed = quantize()
+        q.neg_()
+        k.neg_()
+        graph.replay()
+        check(replayed, -1)
+
+
 def _offset_view(tensor, elements):
     """A view of ``tensor`` whose base pointer is ``elements`` bf16 in.
 
@@ -805,6 +929,29 @@ def _offset_view(tensor, elements):
     flat = torch.empty(n + elements, dtype=tensor.dtype, device=tensor.device)
     flat[elements:elements + n] = tensor.reshape(-1)
     return flat[elements:elements + n].view(tensor.shape)
+
+
+@requires_cri
+@requires_v3_hybrid
+@pytest.mark.parametrize("stride_s", [8, 120])
+def test_mx_qk_hmt_accepts_overlapping_token_stride(stride_s):
+    from deepklox import _C
+
+    torch.manual_seed(7)
+    storage = torch.randn(10000, dtype=torch.bfloat16, device="xpu")
+    view = torch.as_strided(storage, (1, 2, 65, 128), (10000, 1024, stride_s, 1))
+    packed = view.contiguous()
+    assert view.data_ptr() % 64 == 0
+    with torch.profiler.profile(
+        activities=[torch.profiler.ProfilerActivity.CPU, torch.profiler.ProfilerActivity.XPU]
+    ) as profile:
+        actual = _C.sageattn_mx_qk_quantize(view, view, False, 1, 2, 65, 65, 128, True)
+        torch.xpu.synchronize()
+    expected_staging = 2 if os.environ.get("DEEPKLOX_HMT_BACKEND", "gemm") == "gemm" else 0
+    assert sum("StageHmtInput" in event.name for event in profile.events()) == expected_staging
+    expected = _C.sageattn_mx_qk_quantize(packed, packed, False, 1, 2, 65, 65, 128, True)
+    for got, want in zip(actual, expected):
+        assert torch.equal(got, want)
 
 
 @requires_cri
@@ -859,7 +1006,31 @@ def test_mx_qk_rotated_path_keeps_eight_byte_contract():
     # hmt=True at D=128 selects the cooperative rotated kernel: accepted.
     out = _C.sageattn_mx_qk_quantize(misaligned, misaligned, False, 1, h, seq,
                                      seq, dim, True)
-    assert all(t.numel() > 0 for t in out)
+    aligned = _C.sageattn_mx_qk_quantize(base, base, False, 1, h, seq,
+                                         seq, dim, True)
+    for got, want in zip(out, aligned):
+        assert torch.equal(got, want)
+
+
+@requires_cri
+@requires_v3_pure
+def test_mx_qk_rotated_accepts_eight_byte_pitches():
+    from deepklox import _C
+
+    h, dim, seq = 2, 128, 65
+    torch.manual_seed(0)
+    q = torch.randn((1, h, seq, dim), dtype=torch.bfloat16, device="xpu")
+    k = torch.randn_like(q)
+    q_view = torch.empty((1, h, seq, dim + 4), dtype=q.dtype, device=q.device)[..., :dim]
+    k_view = torch.empty_like(q_view, memory_format=torch.preserve_format)
+    q_view.copy_(q)
+    k_view.copy_(k)
+    assert q_view.stride(2) * q_view.element_size() % 16 == 8
+    actual = _C.sageattn_mx_qk_quantize(q_view, k_view, False, 1, h, seq,
+                                        seq, dim, True)
+    expected = _C.sageattn_mx_qk_quantize(q, k, False, 1, h, seq, seq, dim, True)
+    for got, want in zip(actual, expected):
+        assert torch.equal(got, want)
 
 
 @requires_cri

@@ -11,7 +11,7 @@
  * The kernels live under csrc/sparge/mha/; nothing here touches the dense FMHA
  * sources.
  **************************************************************************************************/
-#include <torch/extension.h>
+#include <torch/torch.h>
 #include <ATen/xpu/XPUContext.h>
 #include <c10/xpu/XPUStream.h>
 #include <cmath>

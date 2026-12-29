@@ -76,6 +76,9 @@ template <int MaxTokens> struct Mxfp4Moe {
   static constexpr int kDenseBlk = 2;
   // Router GEMM task: as kDenseBlk.
   static constexpr int kRouterBlk = 2;
+  // The router and shared-gate_up tasks share one dense_task call site
+  // (SoftmaxRouter256 only; other kernels keep their two call sites).
+  static constexpr bool kUnifyDense = false;
   // Shared down task: output columns and K parts.
   static constexpr int kSh2Blk = 16;
   static constexpr int kSh2Cols = kSh2Blk * kSG;
@@ -193,6 +196,17 @@ template <class Base>
 using SqrtSoftplusBiasRouter256 = SqrtSoftplusBiasRouter<Base, 256>;
 template <class Base>
 using SqrtSoftplusBiasRouter384 = SqrtSoftplusBiasRouter<Base, 384>;
+
+// Base with 256-expert top-8 softmax router, weights renormalized.
+template <class Base> struct SoftmaxRouter256 : Base {
+  using Router = SoftmaxTopK;
+  static constexpr int kExperts = 256;
+  static constexpr int kTopK = 8;
+  static constexpr int kRouterBlk = 2;
+  static constexpr bool kUnifyDense = true;
+  static constexpr int kRouteSG =
+      1 << (32 - __builtin_clz((kExperts + kSG - 1) / kSG - 1));
+};
 
 // Base whose routed task is one unit on every sub-group.
 template <class Base> struct OneUnitTasks : Base {

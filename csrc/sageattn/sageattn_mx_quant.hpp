@@ -375,6 +375,46 @@ void quant_group32_rotated_bf16_threshold_tail(float const (&y)[kGroupSize],
   }
 }
 
+struct HmtMxFp4PairCodec {
+  static constexpr int bytes_per_group = 16;
+  CUTLASS_DEVICE static void encode(float const (&values)[32], uint8_t* payload,
+                                    uint8_t* scale) {
+    uint16_t bits[kGroupSize];
+    uint16_t amax = 0;
+    CUTE_UNROLL
+    for (int i = 0; i < kGroupSize; ++i) {
+      bits[i] = bf16_rne_bits(values[i]);
+      amax = sycl::max(amax, uint16_t(bits[i] & 0x7fff));
+    }
+    int const exponent = e8m0_scale_exponent_from_bf16_magnitude(amax);
+    *scale = uint8_t(exponent + 127);
+    sycl::vec<uint32_t, 4> packed;
+    CUTE_UNROLL
+    for (int w = 0; w < 4; ++w) {
+      uint32_t word = 0;
+      CUTE_UNROLL
+      for (int i = 0; i < 4; ++i) {
+        int const j = w * 8 + i * 2;
+        word |= uint32_t(quantize_bf16_pair_e2m1_rne(bits[j], bits[j + 1], exponent))
+                << (i * 8);
+      }
+      packed[w] = word;
+    }
+    *reinterpret_cast<sycl::vec<uint32_t, 4>*>(payload) = packed;
+  }
+};
+
+struct HmtMxFp4Codec {
+  using LongPair = HmtMxFp4PairCodec;
+  static constexpr int bytes_per_group = 16;
+  CUTLASS_DEVICE static void encode(float const (&values)[32], uint8_t* payload,
+                                    uint8_t* scale) {
+    sycl::vec<uint32_t, 4> packed;
+    quant_group32_rotated_bf16_threshold_tail(values, packed, *scale);
+    *reinterpret_cast<sycl::vec<uint32_t, 4>*>(payload) = packed;
+  }
+};
+
 // ---------------------------------------------------------------------------
 // Cooperative Q/K quantizer: the kLanes groups of one head_dim row are owned
 // by kLanes consecutive work-items, which land in one sub-group -- the layout

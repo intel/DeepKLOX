@@ -402,10 +402,13 @@ def test_qsa_mxfp4_mtp3_shared_blocks(head_group, seq_len, use_gate, monkeypatch
 
 @pytest.mark.parametrize("rows", [2048, 2049])
 @pytest.mark.parametrize("use_gate", [False, True])
-def test_qsa_mxfp4_prefill_union_corr87(rows, use_gate, monkeypatch):
+@pytest.mark.parametrize("padded", [False, True])
+def test_qsa_mxfp4_prefill_union_corr87(rows, use_gate, padded, monkeypatch):
     """Verify PrefillUnionKernel<8, 8> on corr87 blocks with causal q_pos=0..rows-1
     (crossing 4-token boundaries, differing tail_start, odd rows, and low-overlap
-    fallback pairs) against DEEPKLOX_QSA_MXFP4_PREFILL_UNION=0 and ref_sparse_attn."""
+    fallback pairs) against DEEPKLOX_QSA_MXFP4_PREFILL_UNION=0 and ref_sparse_attn.
+    padded: out and gate are views of a [rows, heads, 264] buffer (16 B but not
+    32 B aligned rows), which takes the non-V^T union kernel."""
     _require_xe3p()
     monkeypatch.setenv("DEEPKLOX_QSA_DECODE", "")
     torch.manual_seed(2026 + rows + int(use_gate))
@@ -424,7 +427,14 @@ def test_qsa_mxfp4_prefill_union_corr87(rows, use_gate, monkeypatch):
     v_bf16 = torch.randn((num_pages, page_size, num_kv_heads, 256), dtype=torch.bfloat16, device="xpu") * 0.5
     kc = quantize_mxfp4_ref(k_bf16)
     vc = quantize_mxfp4_ref(v_bf16)
-    gate = torch.randn_like(q) if use_gate else None
+    def padded_view():
+        buf = torch.empty((rows, num_heads, 264), dtype=torch.bfloat16, device="xpu")
+        return buf[..., :256]
+
+    gate = None
+    if use_gate:
+        gate = padded_view() if padded else torch.empty_like(q)
+        gate.copy_(torch.randn_like(q))
 
     bt = torch.arange(num_pages, dtype=torch.int32, device="xpu").unsqueeze(0)
     t2r = torch.zeros(rows, dtype=torch.int32, device="xpu")
@@ -457,7 +467,7 @@ def test_qsa_mxfp4_prefill_union_corr87(rows, use_gate, monkeypatch):
 
     sm_scale = 1.0 / math.sqrt(256.0)
     monkeypatch.setenv("DEEPKLOX_QSA_MXFP4_PREFILL_UNION", "1")
-    out_union = torch.empty_like(q)
+    out_union = padded_view() if padded else torch.empty_like(q)
     _call_or_skip(deepklox.qsa_sparse_paged_attention_blocks, 
         q, kc, vc, blk_idx, q_pos, seq_lens, slot_map, ratio, bt, t2r,
         out=out_union, sm_scale=sm_scale, output_gate=gate,
@@ -640,3 +650,102 @@ for g in (4, 8):
     env["PYTHONPATH"] = test_dir + (":" + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
     res = subprocess.run([sys.executable, "-c", script], env=env, cwd="/tmp", capture_output=True, text=True)
     assert res.returncode == 0, f"stdout={res.stdout}\nstderr={res.stderr}"
+
+
+def _expand_blocks_ref(blk_idx, q_pos, seq_lens, t2r, ratio):
+    """Token ids per row as BlockSelection expands them (see the MTP3 test)."""
+    blk_cpu, qpos_cpu, sl_cpu, t2r_cpu = blk_idx.cpu(), q_pos.cpu(), seq_lens.cpu(), t2r.cpu()
+    block_topk = blk_idx.shape[1]
+    width = block_topk * ratio + ratio - 1
+    rows = []
+    for r in range(blk_idx.shape[0]):
+        pos = int(qpos_cpu[r])
+        seq_len = int(sl_cpu[int(t2r_cpu[r])])
+        last = min(pos, seq_len - 1)
+        groups = (pos + 1) // ratio
+        complete = min(groups, seq_len // ratio, block_topk)
+        first_tail = groups * ratio
+        tails = min(pos + 1 - first_tail, ratio - 1, last - first_tail + 1)
+        toks = []
+        for c in range(complete * ratio):
+            e = int(blk_cpu[r, c // ratio])
+            ok = 0 <= e < groups and e <= last // ratio
+            t = e * ratio + c % ratio
+            toks.append(t if ok and t <= last else -1)
+        toks += [first_tail + i for i in range(max(0, tails))]
+        rows.append(toks + [-1] * (width - len(toks)))
+    return torch.tensor(rows, dtype=torch.int32)
+
+
+@pytest.mark.parametrize(
+    "bs,mtp,block_topk",
+    [
+        (1, 4, 512),
+        (4, 4, 512),
+        (8, 4, 512),
+        (16, 4, 512),
+        (1, 1, 512),
+        (16, 1, 512),
+        (64, 1, 512),
+        (17, 1, 512),
+        (1, 4, 123),
+        (1, 4, 124),
+    ],
+)
+@pytest.mark.parametrize("use_gate", [False, True])
+def test_qsa_mxfp4_decode_split_partitioning(
+    bs, mtp, block_topk, use_gate, monkeypatch
+):
+    """Decode batches with at most 64 KV streams, at most 32 request x KV head
+    streams and at least 32 tiles take the split-KV layout (no local SLM
+    combine); check shapes on both sides of each limit (16x4 and 64x1: KV
+    streams; 16 vs 17 requests; block_topk 124 vs 123: 32 vs 31 tiles) against
+    the reference."""
+    _require_xe3p()
+    monkeypatch.setenv("DEEPKLOX_QSA_DECODE", "")
+    torch.manual_seed(7 + bs * 4 + mtp + block_topk)
+    num_kv_heads, head_group, ratio, page_size = 2, 8, 4, 64
+    seq_len = 2600
+    rows = bs * mtp
+    num_heads = num_kv_heads * head_group
+    pages_per_req = (seq_len + page_size - 1) // page_size
+    num_pages = bs * pages_per_req + 3
+    q = torch.randn((rows, num_heads, 256), dtype=torch.bfloat16, device="xpu") * 0.5
+    kv_shape = (num_pages, page_size, num_kv_heads, 256)
+    kc = quantize_mxfp4_ref(torch.randn(kv_shape, dtype=torch.bfloat16, device="xpu") * 0.5)
+    vc = quantize_mxfp4_ref(torch.randn(kv_shape, dtype=torch.bfloat16, device="xpu") * 0.5)
+    gate = torch.randn_like(q) if use_gate else None
+    bt = (torch.randperm(num_pages)[: bs * pages_per_req].to(torch.int32)
+          .reshape(bs, pages_per_req).to("xpu"))
+    t2r = torch.tensor([r for r in range(bs) for _ in range(mtp)], dtype=torch.int32, device="xpu")
+    q_pos = torch.tensor([seq_len - mtp + m for _ in range(bs) for m in range(mtp)],
+                         dtype=torch.int64, device="xpu")
+    seq_lens = torch.full((bs,), seq_len, dtype=torch.int32, device="xpu")
+    slot_map = torch.arange(rows, dtype=torch.int64, device="xpu")
+    if rows > 1:
+        slot_map[-1] = -1  # a null row selects nothing
+    max_blks = seq_len // ratio
+    blk_idx = torch.stack([torch.randperm(max_blks)[:block_topk].to(torch.int32)
+                           for _ in range(rows)]).to("xpu")
+    blk_idx[0, -7:] = -1
+    sm_scale = 1.0 / math.sqrt(256.0)
+
+    def run():
+        out = torch.empty_like(q)
+        deepklox.qsa_sparse_paged_attention_blocks(
+            q, kc, vc, blk_idx, q_pos, seq_lens, slot_map, ratio, bt, t2r,
+            out=out, sm_scale=sm_scale, output_gate=gate)
+        return out
+
+    out_split = run()
+    torch.xpu.synchronize()
+    tok_idx = _expand_blocks_ref(blk_idx, q_pos, seq_lens, t2r, ratio)
+    tok_idx[slot_map.cpu() < 0] = -1
+    ref = ref_sparse_attn(q, dequantize_mxfp4_ref(kc), dequantize_mxfp4_ref(vc), tok_idx,
+                          bt, t2r, sm_scale, gate)
+    err_ref = (out_split.cpu().float() - ref.float()).abs().max().item()
+    assert err_ref < 1e-3, (
+        f"bs={bs} mtp={mtp} topk={block_topk} gate={use_gate} err_ref={err_ref}"
+    )
+    if rows > 1:
+        assert out_split[-1].float().abs().max().item() == 0.0

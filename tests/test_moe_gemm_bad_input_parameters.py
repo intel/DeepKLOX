@@ -321,7 +321,10 @@ _PREPACK_B_MUTATIONS = (
 # grouped_gemm_xe3.cpp turns into a TORCH_CHECK. Every mutation here raises
 # RuntimeError; this just pins which check caught it.
 _PREPACK_B_MESSAGE = {
-    "cpu_b": re.escape("moe_prepack_b: b must be an XPU tensor"),
+    "cpu_b": (
+        f"{re.escape('moe_prepack_b: b must be an XPU tensor')}"
+        r"|Could not run 'deepklox::moe_prepack_b' with arguments from the 'CPU' backend"
+    ),
     "2d_b": re.escape("moe_prepack_b: b must be 3D"),
     "4d_b": re.escape("moe_prepack_b: b must be 3D"),
     "e_zero": re.escape("b's dims (E, N, K) must be positive"),

@@ -71,4 +71,12 @@ template <class Base> struct SharedMxfp8 : Base {
   static constexpr bool kSharedMx8 = true;
 };
 
+// Base with 256-expert top-8 softmax router, weights renormalized.
+template <class Base> struct SoftmaxRouter256 : Base {
+  static constexpr int kExperts = 256;
+  static constexpr int kTopK = 8;
+  static constexpr int kRouteSG =
+      1 << (32 - __builtin_clz((kExperts + kSG - 1) / kSG - 1));
+};
+
 } // namespace megamoe_small

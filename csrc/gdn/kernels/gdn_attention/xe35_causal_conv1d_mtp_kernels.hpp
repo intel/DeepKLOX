@@ -235,18 +235,20 @@ inline void launch(sycl::queue &queue, GDNConvMTPArguments<T, TS> a) {
                                                : isk ? qs
                                                      : qs + ks) +
                                                   local_head * hd;
+            // All per-sequence metadata is read before the first early return
+            // so the loads are in flight together.
             const int slot = a.state_indices ? a.state_indices[b] : b;
-            if (slot == a.pad_slot_id)
-              return;
             const int start = a.query_start_loc ? a.query_start_loc[b]
                                                 : b * a.tokens_per_sequence;
             const int end = a.query_start_loc ? a.query_start_loc[b + 1]
                                               : start + a.tokens_per_sequence;
+            const int accepted =
+                a.num_accepted_tokens ? a.num_accepted_tokens[b] : 1;
+            if (slot == a.pad_slot_id)
+              return;
             const int count = end - start;
             if (count == 0)
               return;
-            const int accepted =
-                a.num_accepted_tokens ? a.num_accepted_tokens[b] : 1;
             const int rewind = accepted > 1 ? accepted - 1 : 0;
             auto width_dispatch = [&](auto f) {
               if constexpr (UniformWidth) {

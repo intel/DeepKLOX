@@ -15,6 +15,7 @@
  * output is not bitwise-equal to sageattn_v3_hybrid or the FP32 baseline.
  **************************************************************************************************/
 #include "sageattn_v3_pure_common.hpp"
+#include "../hmt/sageattn_hmt_launch.hpp"
 
 namespace FLASH_NAMESPACE {
 namespace {
@@ -51,6 +52,36 @@ inline bool pair_pass_enabled(sycl::queue& queue, int sequence_kv) {
   }
   return is_cri_sku1(queue);
 }
+
+template <class Codec = deepklox::sageattn::mxquant::HmtMxFp4Codec>
+struct PureLongKvHmtEpilogue {
+  uint8_t* k_payload;
+
+  auto for_long_pair() const {
+    return PureLongKvHmtEpilogue<typename Codec::LongPair>{k_payload};
+  }
+
+  CUTLASS_DEVICE void store(float const (&values)[32], uint8_t* payload,
+                            uint8_t* scales, int64_t head, int64_t row,
+                            int channel, int64_t padded, int dimension,
+                            int64_t sequence) const {
+    if (payload != k_payload) {
+      deepklox::sageattn::hmt::PackedMxEpilogue<Codec>::store(
+          values, payload, scales, head, row, channel, padded, dimension, sequence);
+      return;
+    }
+    alignas(16) uint32_t packed[4];
+    Codec::encode(values, reinterpret_cast<uint8_t*>(packed),
+                  scales + (head * (dimension / 32) + channel / 32) * padded + row);
+    uint8_t* group = payload + (head * padded * dimension + (row & ~int64_t(15)) * dimension) / 2 +
+                     (row & 15) * 4;
+    CUTLASS_PRAGMA_UNROLL
+    for (int w = 0; w < 4; ++w) {
+      *reinterpret_cast<uint32_t*>(group + (channel / 32 * 4 + w) * (dimension / 2)) =
+          packed[w];
+    }
+  }
+};
 
 // The quantizers read four contiguous head_dim elements per 64-bit access for
 // Q/K (and 16-bit access for V), so the head_dim pitch must be 1 and every
@@ -180,7 +211,22 @@ PurePrep pure_prep(const at::Tensor& q, const at::Tensor& k,
   // sets and the slowest grid axis selects the operand. The two operands
   // have independent padded head strides and source pitches.
   bool const use_hmt = hmt && (kHeadDim == 128) && (q.size(3) == 128);
-  if (use_hmt) {
+  if (use_hmt && deepklox::sageattn::hmt::gemm_enabled()) {
+    namespace common_hmt = deepklox::sageattn::hmt;
+    auto matrix = common_hmt::make_matrix<bfloat16_t>(q, queue);
+    using Epilogue = std::conditional_t<
+        LongKV, PureLongKvHmtEpilogue<>,
+        common_hmt::PackedMxEpilogue<deepklox::sageattn::mxquant::HmtMxFp4Codec>>;
+    Epilogue epilogue{};
+    if constexpr (LongKV) epilogue.k_payload = prep.k_quant.data_ptr<uint8_t>();
+    common_hmt::launch_pair<Epilogue>(
+        queue, q_src, k_src, matrix, prep.q_quant.data_ptr<uint8_t>(),
+        prep.q_scale.data_ptr<uint8_t>(), prep.k_quant.data_ptr<uint8_t>(),
+        prep.k_scale.data_ptr<uint8_t>(), sequence_q, sequence_kv,
+        padded_sequence_q, padded_sequence_kv, heads, heads,
+        q_read.s0, q_read.s2, k_read.s0, k_read.s2, head_map,
+        q.size(nhd ? 2 : 1), k.size(nhd ? 2 : 1), epilogue);
+  } else if (use_hmt) {
     if (padded_sequence_q == padded_sequence_kv) {
       sycl_pure::quantize_pure_mx_qk_pair_from_bf16_device<kHeadDim, LongKV>(
           queue,

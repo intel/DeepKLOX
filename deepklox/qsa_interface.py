@@ -6,7 +6,6 @@ from typing import Optional
 
 import torch
 
-from . import _C
 
 
 def qsa_prepare_xpu(*args, **kwargs):
@@ -20,7 +19,7 @@ def qsa_prepare_xpu(*args, **kwargs):
 	index valid blocks.
 	"""
 	try:
-		kernel = _C.qsa_prepare_xpu
+		kernel = torch.ops.deepklox.qsa_prepare_xpu
 	except AttributeError as exc:
 		raise RuntimeError(
 			"qsa_prepare_xpu was not built; install with "
@@ -57,7 +56,7 @@ def qsa_mqa_paged_fp8(
 	Requires a build with DEEPKLOX_ENABLED_KERNELS including qsa.
 	"""
 	try:
-		kernel = _C.qsa_mqa_paged_fp8
+		kernel = torch.ops.deepklox.qsa_mqa_paged_fp8
 	except AttributeError as exc:
 		raise RuntimeError(
 			"qsa_mqa_paged_fp8 was not built; install with "
@@ -114,7 +113,7 @@ def qsa_sparse_paged_attention(
     output and gating it in a separate bf16 kernel (with the SPV_INTEL_sigmoid
     sigmoid Triton emits for ``1 / (1 + exp(-x))``).
     """
-    return _C.qsa_sparse_paged_attention(
+    return torch.ops.deepklox.qsa_sparse_paged_attention(
         q,
         k_cache,
         v_cache,
@@ -193,7 +192,7 @@ def qsa_sparse_paged_attention_blocks(
     ``qsa_sparse_paged_attention`` (bf16, or float8_e4m3fn with ``k_scale`` /
     ``v_scale``).
     """
-    return _C.qsa_sparse_paged_attention_blocks(
+    return torch.ops.deepklox.qsa_sparse_paged_attention_blocks(
         q,
         k_cache,
         v_cache,
@@ -239,7 +238,7 @@ def qsa_mqa_paged(
 
     Returns ``logits [rows, num_columns] float32``.
     """
-    return _C.qsa_mqa_paged(
+    return torch.ops.deepklox.qsa_mqa_paged(
         q,
         k_cache,
         page_table,

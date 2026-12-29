@@ -11,11 +11,14 @@ from .mha_test_utils import (
     FP8_DTYPE,
     NUM_SPLITS_IDS,
     QuantizedMha,
+    check_decode_replay,
     hnd_copy,
     is_xe3,
     mha_attention_ref,
+    mha_varlen_ref,
     pack_paged_kv,
     pack_paged_kv_hnd,
+    skip_if_head_dim_not_built,
     skip_if_head_dim_unsupported,
     skip_if_page_size_unsupported,
 )
@@ -85,6 +88,7 @@ def _run_decode_shape(
     replay=False,
     spare_pages=3,
     tail_sentinel=False,
+    per_sequence_ref=False,
 ) -> None:
     query_len, num_splits = mode
     batch, num_query_heads, num_kv_heads, kv_len, page_size = shape
@@ -98,9 +102,9 @@ def _run_decode_shape(
     k = torch.randn(batch, kv_len, num_kv_heads, head_size) / 5
     v = torch.randn(batch, kv_len, num_kv_heads, head_size) / 5
     if tail_sentinel:
-        # Offset softmax dilution in one channel: dropping the tail gives 0 instead of ~1.
-        v[..., 0] = 0
-        v[:, -1, :, 0] = kv_len
+        # Keep a visible tail contribution in each V64 tile.
+        v[..., ::64] = 0
+        v[:, -1, :, ::64] = kv_len
     data = QuantizedMha(kind, q, k, v)
     q_in = data.q
     if q_layout == "hnd":
@@ -126,13 +130,25 @@ def _run_decode_shape(
         batch, query_len, num_query_heads, head_size, dtype=torch.bfloat16
     )
 
-    expected = mha_attention_ref(
-        data.ref_q.float().cpu(),
-        data.ref_k.float().cpu(),
-        data.ref_v.float().cpu(),
-        causal=causal,
-        intermediate_dtype=data.intermediate_dtype,
-    )
+    if per_sequence_ref:
+        # One sequence at a time: the batched reference repeats K/V for every query head.
+        expected = mha_varlen_ref(
+            data.ref_q.float().cpu().flatten(0, 1),
+            data.ref_k.float().cpu().flatten(0, 1),
+            data.ref_v.float().cpu().flatten(0, 1),
+            [b * query_len for b in range(batch + 1)],
+            [b * kv_len for b in range(batch + 1)],
+            causal,
+            data.intermediate_dtype,
+        ).unflatten(0, (batch, query_len))
+    else:
+        expected = mha_attention_ref(
+            data.ref_q.float().cpu(),
+            data.ref_k.float().cpu(),
+            data.ref_v.float().cpu(),
+            causal=causal,
+            intermediate_dtype=data.intermediate_dtype,
+        )
 
     def run():
         output, _, _, _ = _flash_attn_forward(
@@ -156,22 +172,7 @@ def _run_decode_shape(
         output.float().cpu(), expected.float(), atol=data.atol, rtol=data.rtol
     )
     if replay:
-        side = torch.xpu.Stream()
-        side.wait_stream(torch.xpu.current_stream())
-        with torch.xpu.stream(side):
-            run()
-        torch.xpu.current_stream().wait_stream(side)
-        graph = torch.xpu.XPUGraph()
-        with torch.xpu.graph(graph, stream=side):
-            static_out = run()
-        # Negating V leaves the attention weights unchanged and negates the reference.
-        v_cache.neg_()
-        static_out.fill_(float("nan"))
-        graph.replay()
-        torch.xpu.synchronize()
-        torch.testing.assert_close(
-            static_out.float().cpu(), -expected.float(), atol=data.atol, rtol=data.rtol
-        )
+        check_decode_replay(run, v_cache, expected, atol=data.atol, rtol=data.rtol)
     torch.xpu.empty_cache()
 
 
@@ -182,6 +183,13 @@ def _run_decode_shape(
 @torch.inference_mode()
 def test_flash_mha_decode_shapes(kind, head_size, mode, shape) -> None:
     _run_decode_shape(kind, head_size, mode, shape)
+
+
+# BF16 hdim256 GQA-8 NHD decode with batch x KV heads >= 128 and KV >= 4096 takes the 16-row tile.
+@torch.inference_mode()
+def test_flash_mha_decode_d256_bf16_high_batch() -> None:
+    with skip_if_head_dim_not_built(256):
+        _run_decode_shape("bf16", 256, (1, 1), (128, 8, 1, 4096, 256), per_sequence_ref=True)
 
 
 _PACKED_GQA_CASES = [
@@ -247,6 +255,16 @@ def test_flash_mha_decode_bf16q_fp8kv_split_kv(shape) -> None:
 @torch.inference_mode()
 def test_flash_mha_decode_head_major_q(kind) -> None:
     _run_decode_shape(kind, 128, (2, 1), (1, 8, 1, 128, 128), q_layout="hnd")
+
+
+@pytest.mark.parametrize("query_len", [1, 4])
+@torch.inference_mode()
+def test_flash_mha_decode_long_bf16_gqa(query_len) -> None:
+    _run_decode_shape(
+        "bf16", 128, (query_len, 1), (4, 32, 4, 16385, 512),
+        kv_layout="hnd", q_layout="hnd", tail_sentinel=True,
+        replay=hasattr(torch.xpu, "XPUGraph"),
+    )
 
 
 def _e8m0(shape, low, high):

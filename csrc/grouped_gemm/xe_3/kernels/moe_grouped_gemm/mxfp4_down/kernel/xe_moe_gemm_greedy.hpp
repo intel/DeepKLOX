@@ -1161,7 +1161,8 @@ bool greedy_wants_dynamic(
     return total_rows >= greedy::kDecodeDynamicMinRows &&
            k >= greedy::kDecodeDynamicMinK &&
            (k + Traits::DecodeK - 1) / Traits::DecodeK >=
-               greedy::kDecodeDynamicMinKTiles &&
+               (greedy_is_sku1(device) ? greedy::kDecodeDynamicSku1MinKTiles
+                                       : greedy::kDecodeDynamicMinKTiles) &&
            total_rows * k >= greedy::kDecodeDynamicMinRowsK &&
            tiles >= int64_t(greedy::kDecodeDynamicTilesPerWorker) *
                         greedy_workers(device) &&
@@ -1240,7 +1241,7 @@ void launch_greedy_general(
       !(RotateK || DecodeRotate) || TinyK == K,
       "k_tiles counts one K tile size");
   // The MXFP4 NativeNoBias (w2 prefill) kernel keeps the plain scheduler (no
-  // EqualSplit / MidMask / uniform fast path).
+  // EqualSplit / uniform mid rows / uniform fast path).
   constexpr bool OptimizeUniform =
       Direct != GreedyStore::Native &&
       !(is_mxfp4(Dtype) && Direct == GreedyStore::NativeNoBias);
@@ -1362,20 +1363,14 @@ void launch_greedy_general(
   if constexpr (Half && !GreedyTraits<Dtype>::HalfMid) window = {};
   MoeDevice const& device = host_args.device;
   const int workers = (Half ? 2 : 1) * greedy_workers(device);
-  struct EmptyMask {};
-  std::conditional_t<OptimizeUniform, greedy::MidMask, EmptyMask> mask_box{};
+  // A uniform launch's tallest Mid expert (0 = no Mid): below the window's top, capped at one
+  // 320-row mid tile on 512-wide NORMAL and 256-wide MID tiles.
+  struct NoUniformMid {};
+  std::conditional_t<OptimizeUniform, int, NoUniformMid> mid_max_box{};
   if constexpr (OptimizeUniform) {
-    const bool is_sku1 = greedy_is_sku1(device);
-    const MemoryConfig memory_config = greedy_memory_config(device);
-    mask_box = greedy::compute_uniform_mid_mask<NormalN, MidNw>(
-        Dtype,
-        args.n,
-        args.k,
-        args.groups,
-        HasMid && (!Half || GreedyTraits<Dtype>::HalfMid),
-        memory_config,
-        is_sku1,
-        greedy_workers(device));
+    const bool uniform_mid = HasMid && (!Half || GreedyTraits<Dtype>::HalfMid) && window.max > 129;
+    const int max_m = (NormalN == 512 && MidNw == 256) ? std::min(window.max - 1, 320) : window.max - 1;
+    mid_max_box = uniform_mid ? max_m : 0;
   }
   // Split the last half wave of a long K loop (see GreedyFamily::SplitTail).
   constexpr bool SplitTail = Half && GreedyTraits<Dtype>::SplitTail;
@@ -1554,8 +1549,8 @@ void launch_greedy_general(
                   plan, counts, args.groups, args.n, window, greedy::ScaleSpan{args.scale_k, args.scale_align}, item, MixRows);
             }
           }
-          greedy::MidMask mask_arg{};
-          if constexpr (OptimizeUniform) mask_arg = mask_box;
+          int mid_max_arg = 0;
+          if constexpr (OptimizeUniform) mid_max_arg = mid_max_box;
           greedy::Scheduler<
               MidNw,
               NormalN,
@@ -1575,7 +1570,7 @@ void launch_greedy_general(
               workers,
               uniform,
               split_tail,
-              mask_arg,
+              mid_max_arg,
               !dynamic && !SplitTail,
               args.k,
               !Half);
@@ -1860,14 +1855,18 @@ void launch_greedy(sycl::queue& stream, GreedyArguments args, int num_tokens) {
       return;
     }
     if (!args.bias && !greedy::is_decode_shape(args.total_rows)) {
-      const bool prefill =
-          args.total_rows >= int64_t(args.groups) * greedy::kTinyMaxRows;
       const bool aligned = args.n % 64 == 0 &&
                            (reinterpret_cast<uintptr_t>(args.sa) & 3) == 0 &&
                            (reinterpret_cast<uintptr_t>(args.sb) & 63) == 0;
+      const greedy::MxSplitRule rule = greedy::mx_split_rule(greedy_is_sku1(args.device));
+      const bool prefill =
+          args.total_rows >= int64_t(args.groups) *
+                                 (aligned && args.plan_offset == 0
+                                      ? rule.prefill_min_rows
+                                      : greedy::kTinyMaxRows);
       const bool split =
           !prefill && aligned && args.plan_offset == 0 &&
-          greedy::splits_mx_prefill(args.total_rows, args.groups, num_tokens);
+          greedy::splits_mx_prefill(rule, args.total_rows, args.groups, num_tokens);
       if (prefill || split) {
         if (!aligned) {
           launch_greedy_config<Dtype, MidN, K, GreedyStore::Native>(

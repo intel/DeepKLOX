@@ -3,6 +3,7 @@
 import math
 import os
 import zlib
+from itertools import product
 
 import pytest
 import torch
@@ -125,8 +126,7 @@ def _pack_sparse_fp8_kv_deepseek_v32(
       [512B NoPE fp8][16B scale = 4 float32][128B RoPE = 64 bf16]
 
     Returns the same logical wrapper view used by the vLLM integration,
-    [num_blocks, block_size, 1, 656], plus the reference dequantized tensor
-    with shape
+    [num_blocks, block_size, 1, 656], plus the FP32 dequantized reference
     [num_blocks, block_size, 1, 576].
     """
     num_blocks, block_size, num_heads, d_qk = kv.shape
@@ -147,10 +147,9 @@ def _pack_sparse_fp8_kv_deepseek_v32(
     scales = (nope_tiles.abs().amax(dim=-1) / 448.0).clamp_min(1e-6)
 
     nope_fp8 = (nope_tiles / scales.unsqueeze(-1)).to(torch.float8_e4m3fn)
-    # The kernel rounds fp8 * scale to bf16 before the GEMMs.
-    dequant[:, :, 0, :V32_NOPE_DIM] = (
-        (nope_fp8.float() * scales.unsqueeze(-1)).to(torch.bfloat16).float()
-    ).view(num_blocks, block_size, V32_NOPE_DIM)
+    dequant[:, :, 0, :V32_NOPE_DIM] = (nope_fp8.float() * scales.unsqueeze(-1)).view(
+        num_blocks, block_size, V32_NOPE_DIM
+    )
     nope_fp8 = nope_fp8.view(num_blocks, block_size, V32_NOPE_DIM)
     dequant[:, :, 0, V32_NOPE_DIM:] = rope.float()
 
@@ -353,13 +352,17 @@ def _make_logical_kv(shape, kv_format: str, device) -> torch.Tensor:
 
 
 def _pack_sparse_fp8_kv(
-    kv: torch.Tensor, kv_format: str | None = None
+    kv: torch.Tensor, kv_format: str | None = None, *, v32_fp32_scales: bool = False
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Dispatch to the V4, V4.1, V32_NO_ROPE_RAW or V3.2 packer."""
     if kv_format is None:
         kv_format = "v32" if kv.shape[-1] == V32_D_QK else "v4"
     if kv_format == "v32":
-        return _pack_sparse_fp8_kv_deepseek_v32(kv)
+        packed, dequant = _pack_sparse_fp8_kv_deepseek_v32(kv)
+        # Generic decode rounds scaled KV before QK/PV; HSplit scales in FP32.
+        if not v32_fp32_scales:
+            dequant = dequant.bfloat16().float()
+        return packed, dequant
     if kv_format == "v41":
         return _pack_sparse_fp8_kv_deepseek_v41(kv)
     if kv_format == "v32_no_rope_raw":
@@ -545,14 +548,23 @@ def _reference_sparse_decode(
     return out.to(torch.bfloat16), lse
 
 
-@pytest.mark.parametrize("has_attn_sink", ACTIVE_SCOPE_PARAMS["has_attn_sink"])
-@pytest.mark.parametrize("has_extra", ACTIVE_SCOPE_PARAMS["has_extra"])
-@pytest.mark.parametrize("kv_format", ACTIVE_SCOPE_PARAMS["kv_format"])
-@pytest.mark.parametrize("block_size", ACTIVE_SCOPE_PARAMS["block_size"])
-@pytest.mark.parametrize("extra_topk", ACTIVE_SCOPE_PARAMS["extra_topk"])
-@pytest.mark.parametrize("topk", ACTIVE_SCOPE_PARAMS["topk"])
-@pytest.mark.parametrize("h_q", ACTIVE_SCOPE_PARAMS["h_q"])
-@pytest.mark.parametrize("s_q", ACTIVE_SCOPE_PARAMS["s_q"])
+KVCACHE_PARAMS = (
+    "s_q",
+    "h_q",
+    "topk",
+    "extra_topk",
+    "block_size",
+    "kv_format",
+    "has_extra",
+    "has_attn_sink",
+)
+KVCACHE_CASES = list(product(*(ACTIVE_SCOPE_PARAMS[name] for name in KVCACHE_PARAMS)))
+if get_test_scope() == "ci":
+    # Short V32 rows expose premature BF16 rounding of the FP32 scales.
+    KVCACHE_CASES.append((128, 64, 6, 1024, 128, "v32", False, False))
+
+
+@pytest.mark.parametrize(KVCACHE_PARAMS, KVCACHE_CASES)
 def test_flash_mla_sparse_decode_fp8_kvcache(
     s_q, h_q, topk, extra_topk, block_size, kv_format, has_attn_sink, has_extra
 ):
@@ -577,7 +589,16 @@ def test_flash_mla_sparse_decode_fp8_kvcache(
     logical_kv = _make_logical_kv(
         (storage_num_blocks, block_size, 1, d_qk), kv_format, device
     )
-    packed_storage, dequant_storage = _pack_sparse_fp8_kv(logical_kv, kv_format)
+    # This matrix uses automatic splits. Explicit num_splits forces generic decode.
+    v32_fp32_scales = (
+        kv_format == "v32"
+        and _v4_dispatch_enabled(is_prefill=False, require_splitk=False)
+        and (block_size & (block_size - 1)) == 0
+        and (h_q in (16, 32) or h_q % 64 == 0)
+    )
+    packed_storage, dequant_storage = _pack_sparse_fp8_kv(
+        logical_kv, kv_format, v32_fp32_scales=v32_fp32_scales
+    )
     packed_kv = packed_storage[::2]
     dequant_kv = dequant_storage[::2].contiguous()
     assert packed_kv.size(0) == num_blocks
@@ -603,7 +624,7 @@ def test_flash_mla_sparse_decode_fp8_kvcache(
             (extra_storage_num_blocks, extra_block_size, 1, d_qk), kv_format, device
         )
         packed_extra_storage, dequant_extra_storage = _pack_sparse_fp8_kv(
-            logical_extra_kv, kv_format
+            logical_extra_kv, kv_format, v32_fp32_scales=v32_fp32_scales
         )
         packed_extra_kv = packed_extra_storage[::2]
         dequant_extra_kv = dequant_extra_storage[::2].contiguous()
@@ -1679,7 +1700,7 @@ def test_flash_mla_v41_prefill_v4_small_keys_large_queries(s_q):
 
 
 @pytest.mark.parametrize("ratio", [1, 2])
-@pytest.mark.parametrize("h_q", [16, 64, 128])
+@pytest.mark.parametrize("h_q", [16, 32, 64, 128])
 def test_flash_mla_v41_prefill_tpa_shape(h_q, ratio):
     """DSv4.1 prefill as token-parallel (64 heads) and head-parallel (16 heads)
     attention run it: SWA window 128 on the MXFP8 cache plus CSA top-k 512 on
@@ -1738,6 +1759,79 @@ def test_flash_mla_v41_prefill_tpa_shape(h_q, ratio):
         extra_topk_length=extra_topk_length,
         return_softmax_lse=True,
         is_prefill=True,
+    )
+    ref_out, ref_lse = _reference_sparse_decode(
+        q, dequant_kv, indices, sm_scale, topk_length, attn_sink,
+        dequant_extra, extra_indices, extra_topk_length,
+    )
+    assert out.shape == (b, s_q, h_q, D_V)
+    assert lse.shape == (b, s_q, h_q)
+    torch.testing.assert_close(lse, ref_lse, atol=1e-3, rtol=1e-3)
+    torch.testing.assert_close(out, ref_out, atol=2e-2, rtol=2e-2)
+
+
+@pytest.mark.parametrize("extra_fmt", ["fp8", "mxfp4"])
+@pytest.mark.parametrize("b,h_q", [(20, 16), (32, 32)])
+def test_flash_mla_v41_decode_v4_mxfp4_small_heads(b, h_q, extra_fmt):
+    """V4.1 decode on the V4 role-pipelined Split-K path for h_q=16 (T=20) and
+    h_q=32 (T=32) with MXFP8 or MXFP4 extra KV cache."""
+    from deepklox import flash_mla_with_kvcache
+
+    device = "xpu"
+    torch.manual_seed(2027)
+    s_q, block_size = 1, 64
+    num_blocks, extra_num_blocks = 32, 32
+    topk, extra_topk = 128, 512
+    sm_scale = V41_D_QK**-0.5
+
+    q = torch.randn(
+        (b, s_q, h_q, V41_D_QK), device=device, dtype=torch.bfloat16
+    ) * 0.5
+    packed_kv, dequant_kv = _pack_sparse_fp8_kv_deepseek_v41(
+        _make_logical_kv((num_blocks, block_size, 1, V41_D_QK), "v41", device)
+    )
+    logical_extra = _make_logical_kv(
+        (extra_num_blocks, block_size, 1, V41_D_QK), "v41", device
+    )
+    if extra_fmt == "mxfp4":
+        packed_extra, dequant_extra = _pack_sparse_mxfp4_kv_deepseek_v41(
+            logical_extra
+        )
+    else:
+        packed_extra, dequant_extra = _pack_sparse_fp8_kv_deepseek_v41(
+            logical_extra
+        )
+
+    indices = torch.randint(
+        0, num_blocks * block_size, (b, s_q, topk),
+        device=device, dtype=torch.int32,
+    )
+    extra_indices = torch.randint(
+        0, extra_num_blocks * block_size, (b, s_q, extra_topk),
+        device=device, dtype=torch.int32,
+    )
+    indices[0, 0, -1] = -1
+    extra_indices[-1, 0, 0] = extra_num_blocks * block_size
+    topk_length = torch.linspace(
+        1, topk, b, device=device
+    ).to(torch.int32)
+    extra_topk_length = torch.linspace(
+        0, extra_topk, b, device=device
+    ).to(torch.int32)
+    attn_sink = torch.randn((h_q,), device=device, dtype=torch.float32) * 0.25
+
+    out, lse = flash_mla_with_kvcache(
+        q, packed_kv, None, None, D_V,
+        softmax_scale=sm_scale,
+        is_fp8_kvcache=True,
+        indices=indices,
+        attn_sink=attn_sink,
+        extra_k_cache=packed_extra,
+        extra_indices_in_kvcache=extra_indices,
+        topk_length=topk_length,
+        extra_topk_length=extra_topk_length,
+        return_softmax_lse=True,
+        is_prefill=False,
     )
     ref_out, ref_lse = _reference_sparse_decode(
         q, dequant_kv, indices, sm_scale, topk_length, attn_sink,
@@ -3002,14 +3096,16 @@ def test_flash_mla_sparse_decode_fp8_kpool_index_builder():
     assert ((hist < 0) == dropped[:, None]).all()  # whole slots, never partial
     assert int(topk_length[0]) == T + 1 and row[T] >= 0 and (row[T + 1 :] == -1).all()
 
-def _v4_dispatch_enabled(is_prefill: bool) -> bool:
+def _v4_dispatch_enabled(is_prefill: bool, *, require_splitk: bool = True) -> bool:
     if os.environ.get("DEEPKLOX_SPARSE_PREFILL_V4", "").startswith("0"):
         return False
     if not is_prefill and os.environ.get("DEEPKLOX_SPARSE_DECODE_V4", "").startswith(
         "0"
     ):
         return False
-    if os.environ.get("DEEPKLOX_SPARSE_PREFILL_V4_SPLITK", "").startswith("0"):
+    if require_splitk and os.environ.get(
+        "DEEPKLOX_SPARSE_PREFILL_V4_SPLITK", ""
+    ).startswith("0"):
         return False
     fused_env = (
         "DEEPKLOX_SPARSE_PREFILL_DISABLE_FUSED"
@@ -4368,6 +4464,66 @@ def test_flash_mla_v4_fp8_v32_hsplit_and_splitk(
     )
     torch.testing.assert_close(lse, ref_lse, atol=1e-3, rtol=1e-3)
     torch.testing.assert_close(out, ref_out, atol=2e-2, rtol=2e-2)
+
+
+@pytest.mark.skipif(not _is_xe3p(), reason="Xe3P XPU required")
+@pytest.mark.skipif(
+    not hasattr(torch.xpu, "XPUGraph"), reason="torch.xpu graph capture unavailable"
+)
+@pytest.mark.parametrize("is_prefill", [True, False])
+@torch.inference_mode()
+def test_flash_mla_v32_prefetch_graph_replay(is_prefill):
+    """Exercise lookahead across single-tile rows, empty rows and a partial tail."""
+    from deepklox import flash_mla_with_kvcache
+
+    torch.manual_seed(1701)
+    device = "xpu"
+    rows, topk, pages, page_size = 256, 1025, 2048, 64
+    scale = V32_D_QK**-0.5
+    q = torch.randn((rows, 1, 64, V32_D_QK), device=device, dtype=torch.bfloat16) * 0.25
+    kv, ref_kv = _pack_sparse_fp8_kv_deepseek_v32(
+        _make_logical_kv((pages, page_size, 1, V32_D_QK), "v32", device)
+    )
+    indices = torch.randint(
+        0, pages * page_size, (rows, 1, topk), device=device, dtype=torch.int32
+    )
+    lengths = torch.full((rows,), topk, device=device, dtype=torch.int32)
+
+    def run():
+        return flash_mla_with_kvcache(
+            q,
+            kv,
+            None,
+            None,
+            D_V,
+            softmax_scale=scale,
+            is_fp8_kvcache=True,
+            indices=indices,
+            topk_length=lengths,
+            is_prefill=is_prefill,
+            return_softmax_lse=True,
+        )
+
+    side = torch.xpu.Stream()
+    side.wait_stream(torch.xpu.current_stream())
+    with torch.xpu.stream(side):
+        run()
+    torch.xpu.current_stream().wait_stream(side)
+    graph = torch.xpu.XPUGraph()
+    with torch.xpu.graph(graph):
+        out, lse = run()
+
+    indices.copy_(indices.roll(1, dims=0))
+    indices[..., 1::7] = -1
+    indices[..., 0] = pages * page_size - 1
+    lengths[::64] = torch.tensor([1, 0, 33, topk], device=device, dtype=torch.int32)
+    graph.replay()
+    check = [0, 64, 128, 192, rows - 1]
+    ref_out, ref_lse = _reference_sparse_decode(
+        q[check], ref_kv, indices[check], scale, lengths[check], None
+    )
+    torch.testing.assert_close(out[check], ref_out, atol=2e-2, rtol=2e-2)
+    torch.testing.assert_close(lse[check], ref_lse, atol=1e-3, rtol=1e-3)
 
 
 @pytest.mark.parametrize(

@@ -162,6 +162,25 @@ def _one_seq(xe: int) -> list[int]:
     return [1024]
 
 
+def _one_long(length: int):
+    """``lens`` for a Route at Hk 16, ratio 2: one sequence of ``length``
+    tokens. Skips where it does not fill the device or forms a partial G = 1
+    wave past kG1PartWaveMaxTokens."""
+
+    def lens(xe: int) -> list[int]:
+        if not _fills_device(1, 16, 32, xe):
+            pytest.skip(f"1 sequence does not fill {xe} Xe-cores")
+        if (
+            _select_g(1, 16, 32, xe) == 1
+            and 32 < xe
+            and length > G1_PART_WAVE_MAX_TOKENS
+        ):
+            pytest.skip(f"1 sequence is a partial G = 1 wave on {xe} Xe-cores")
+        return [length]
+
+    return lens
+
+
 def _part_wave(length: int, seqs: int = 1):
     """``lens`` for a Route at Hk 8, ratio 3: ``seqs`` sequences of ``length``
     tokens. Skips where they are not a partial G = 1 wave."""
@@ -218,6 +237,12 @@ ROUTES = [
           "fp32 state, Hk 16, ratio 3, fused gating"),
     Route("fp32-hk16-kv8", 16, 8, _seqs(256, 16, 8), SINGLE,
           "fp32 state, Hk 16, ratio 8, fused gating"),
+    Route("fp32-hk16-kv2-precomputed", 16, 2, _seqs(256, 16, 2), SINGLE,
+          "fp32 state, Hk 16, ratio 2, precomputed gates", gating="precomputed"),
+    Route("fp32-hk16-kv3-precomputed", 16, 3, _seqs(256, 16, 3), SINGLE,
+          "fp32 state, Hk 16, ratio 3, precomputed gates", gating="precomputed"),
+    Route("fp32-hk16-kv8-precomputed", 16, 8, _seqs(256, 16, 8), SINGLE,
+          "fp32 state, Hk 16, ratio 8, precomputed gates", gating="precomputed"),
     Route("fp32-hk8-kv2-precomputed", 8, 2, _seqs(1024, 8, 2), SINGLE,
           "fp32 state, Hk 8, ratio 2, precomputed gates on long enough sequences",
           gating="precomputed"),
@@ -233,6 +258,18 @@ ROUTES = [
           "bf16 state, Hk 16, ratio 2, fused gating", torch.bfloat16),
     Route("bf16-hk16-kv3", 16, 3, _seqs(256, 16, 3), SINGLE,
           "bf16 state, Hk 16, ratio 3, fused gating", torch.bfloat16, "indices"),
+    Route("bf16-hk16-kv2-precomputed", 16, 2, _seqs(256, 16, 2), SINGLE,
+          "bf16 state, Hk 16, ratio 2, precomputed gates", torch.bfloat16,
+          gating="precomputed"),
+    Route("bf16-hk16-kv2-precomputed-one-seq-at-cap", 16, 2, _one_long(8192),
+          SINGLE, "bf16 state, Hk 16, ratio 2, precomputed gates: 1 sequence at "
+          "the 8192-token cap", torch.bfloat16, gating="precomputed"),
+    Route("bf16-hk16-kv2-precomputed-one-seq-long", 16, 2, _one_long(16384),
+          TWO, "bf16 state, Hk 16, ratio 2, precomputed gates: 1 sequence past "
+          "a mean of 8192", torch.bfloat16, gating="precomputed"),
+    Route("bf16-hk16-kv3-precomputed", 16, 3, _seqs(256, 16, 3), SINGLE,
+          "bf16 state, Hk 16, ratio 3, precomputed gates", torch.bfloat16,
+          gating="precomputed"),
     Route("bf16-hk8-kv3-precomputed", 8, 3, _seqs(64, 8, 3), SINGLE,
           "bf16 state, Hk 8, ratio 3, precomputed gates from one chunk on",
           torch.bfloat16, gating="precomputed"),
@@ -246,6 +283,15 @@ ROUTES = [
           torch.bfloat16),
     Route("bf16-hk16-kv8-long", 16, 8, _seqs(769, 16, 8), TWO,
           "bf16 state, Hk 16, ratio 8: a mean past 768 tokens", torch.bfloat16),
+    Route("bf16-hk16-kv8-precomputed", 16, 8, _seqs(768, 16, 8), SINGLE,
+          "bf16 state, Hk 16, ratio 8, precomputed gates, at the 768-token "
+          "mean cap", torch.bfloat16, gating="precomputed"),
+    Route("bf16-hk16-kv8-precomputed-long", 16, 8, _seqs(769, 16, 8), TWO,
+          "bf16 state, Hk 16, ratio 8, precomputed gates: a mean past 768 "
+          "tokens", torch.bfloat16, gating="precomputed"),
+    Route("bf16-hk16-kv8-precomputed-many-long", 16, 8, [385] * 9, TWO,
+          "bf16 state, Hk 16, ratio 8, precomputed gates: many sequences past "
+          "a mean of 384", torch.bfloat16, gating="precomputed"),
     Route("bf16-hk16-kv8-few-at-cap", 16, 8, [768] * 8, SINGLE,
           "bf16 state, Hk 16, ratio 8: few sequences at the 768-token mean cap",
           torch.bfloat16),
@@ -489,6 +535,10 @@ ROUTES = [
 CI_ROUTES = [
     "fp32-hk16-kv2",
     "fp32-hk16-kv8",
+    "fp32-hk16-kv3-precomputed",
+    "bf16-hk16-kv8-precomputed",
+    "bf16-hk16-kv2-precomputed-one-seq-at-cap",
+    "bf16-hk16-kv2-precomputed-one-seq-long",
     "fp32-hk8-kv3-precomputed",
     "g1-hk8-kv3-precomputed-part-wave-edge",
     "g1-hk8-kv3-precomputed-part-wave-two-seqs",
@@ -533,6 +583,9 @@ ROUTED = [
     (4, 12, "fused", "ragged"),
     (8, 24, "fused", "ragged"),
     (16, 32, "fused", "long"),
+    (16, 32, "precomputed", "ragged"),
+    (16, 48, "precomputed", "ragged"),
+    (16, 128, "precomputed", "ragged"),
     (8, 16, "precomputed", "long"),
     (8, 24, "precomputed", "long"),
     (8, 32, "precomputed", "long"),
@@ -566,8 +619,8 @@ FULL_SCOPE_PARAMS = {
         "hk, hv": [(16, 32), (16, 48), (16, 128), (4, 12)]
     },
     "test_single_launch_bf16_state": {
-        # The bf16 families at ratios 2, 3, 4 (Hk 8) and 8 (fused at Hk 16),
-        # then Hk 16 at ratio 4, which keeps the two launches.
+        # The bf16 families at ratios 2, 3, 4 (Hk 8) and 8 (Hk 16), then Hk 16
+        # at ratio 4, which keeps the two launches.
         "hk, hv, gating, initial_state": [
             (hk, hv, gating, initial_state)
             for hk, hv, gating in [
@@ -579,6 +632,9 @@ FULL_SCOPE_PARAMS = {
                 (8, 32, "fused"),
                 (8, 32, "precomputed"),
                 (16, 128, "fused"),
+                (16, 32, "precomputed"),
+                (16, 48, "precomputed"),
+                (16, 128, "precomputed"),
                 (16, 64, "fused"),
             ]
             for initial_state in ["batch", "indices", "in_place"]
@@ -640,6 +696,7 @@ FULL_SCOPE_PARAMS = {
                 (8, 24, "fused", "ragged"),
                 (8, 32, "precomputed", "long"),
                 (8, 32, "fused", "long"),
+                (16, 48, "precomputed", "ragged"),
                 (16, 48, "fused", "short"),
                 (8, 24, "precomputed", "short"),
                 (4, 12, "fused", "short"),
@@ -680,6 +737,7 @@ CI_SCOPE_PARAMS = {
     "test_single_launch_matches_reference": {
         "hk, hv, gating, lens": [
             (16, 32, "fused", "ragged"),
+            (16, 48, "precomputed", "ragged"),
             (4, 12, "fused", "ragged"),
             (8, 24, "fused", "ragged"),
             (8, 24, "precomputed", "long"),
@@ -688,8 +746,8 @@ CI_SCOPE_PARAMS = {
     },
     "test_single_launch_options": {"hk, hv": [(16, 48), (4, 12)]},
     "test_single_launch_negative_scale_in_kernel_norm": {"hk, hv": [(16, 48)]},
-    # Routed (ratios 2 and 3, ratio 4 at Hk 8, ratio 8 fused at Hk 16): each
-    # gating and initial-state form; Hk 16 at ratio 4 runs the two launches.
+    # Routed (ratios 2 and 3, ratio 4 at Hk 8, ratio 8 at Hk 16): each gating
+    # and initial-state form; Hk 16 at ratio 4 runs the two launches.
     "test_single_launch_bf16_state": {
         "hk, hv, gating, initial_state": [
             (16, 32, "fused", "batch"),
@@ -799,6 +857,12 @@ AUTO_FAMILIES = {
     (True, 16, 2, True): (0, 0),
     (True, 16, 3, True): (0, 0),
     (True, 16, 8, True): (0, 768),
+    (False, 16, 2, False): (0, 0),
+    (False, 16, 3, False): (0, 0),
+    (False, 16, 8, False): (0, 0),
+    (True, 16, 2, False): (0, 0, 1, 8192, 0),
+    (True, 16, 3, False): (0, 0),
+    (True, 16, 8, False): (0, 768),
     (False, 8, 3, True): (0, 0),
     (False, 8, 3, False): (0, 0),
     (True, 8, 3, True): (64, 0),
@@ -1032,9 +1096,16 @@ def _run(
     if copy:
         o, s = o.clone(), s.clone()
     names = tuple(e.name for e in prof.events())
+    ckpt_ok = True
+    if checkpoints is not None:
+        ckpt_rows = checkpoints["state_checkpoints"]
+        ckpt_every = checkpoints["checkpoint_every_n_tokens"]
+        ckpt_ok = ckpt_rows.size(0) == 0 or (
+            ckpt_rows.data_ptr() % 64 == 0 and ckpt_every > 0 and ckpt_every % 64 == 0
+        )
     v2_gate = (
         launch_mode == "auto"
-        and checkpoints is None
+        and ckpt_ok
         and q.size(2) == HEAD
         and v.size(2) == HEAD
         and all(t.data_ptr() % 64 == 0 for t in (q, x["k"], v, output_state))
@@ -1051,11 +1122,18 @@ def _run(
         )
         and _prefill_backend(q.device) == "xe3p"
         and not (
-            host_offsets
+            checkpoints is None
+            and host_offsets
             and output_state.dtype != torch.bfloat16
             and _ragged_split_takes(x["lens"], q.size(1), hv)
         )
-        and _v2_takes(x["lens"], q.size(1), hv, host_offsets)
+        and _v2_takes(
+            x["lens"],
+            q.size(1),
+            hv,
+            host_offsets,
+            has_checkpoints=checkpoints is not None,
+        )
     )
     return Run(o, s, _path(list(names)), names, v2_gate)
 
@@ -1231,13 +1309,20 @@ def _assert_runs_close(got: Run, ref: Run) -> None:
     torch.testing.assert_close(got.state.float(), ref.state.float(), **REF_TOL)
 
 
-def _v2_takes(lens: list[int], hk: int, hv: int, host_offsets: bool) -> bool:
+def _v2_takes(
+    lens: list[int],
+    hk: int,
+    hv: int,
+    host_offsets: bool,
+    *,
+    has_checkpoints: bool = False,
+) -> bool:
     """The size gate of the v2 prefill kernels (gdn_prefill_xe3.cpp) for
-    aligned inputs, K = V = 128 and no checkpoints: G = 3 (Hv = 3 Hk), or the
-    even-G form when Hv is a multiple of 2 Hk. The length it reads is the
-    longest sequence when the op has the host offsets and no sequence is
-    empty, else the call's token count (the G = 3 gates: the mean length,
-    rounded up)."""
+    aligned inputs and K = V = 128: G = 3 (Hv = 3 Hk), or the even-G form when
+    Hv is a multiple of 2 Hk. Only SmallBatch (G = 3, 3 * B * Hk <= X, n >= 256,
+    B = 1 or eager host_offsets) takes checkpoints. The length it reads is the
+    longest sequence when the op has the host offsets and no sequence is empty,
+    else the call's token count (the G = 3 gates: the mean length, rounded up)."""
     is_g3 = hv == 3 * hk
     if not is_g3 and hv % (2 * hk) != 0:
         return False
@@ -1245,6 +1330,8 @@ def _v2_takes(lens: list[int], hk: int, hv: int, host_offsets: bool) -> bool:
     known = len(lens) == 1 or (host_offsets and min(lens) >= 1)
     n = max(lens) if known else sum(lens)
     if not is_g3:
+        if has_checkpoints:
+            return False
         u = len(lens) * (hv // 2)
         return (
             (2 * u > xe and n >= 128)
@@ -1254,11 +1341,13 @@ def _v2_takes(lens: list[int], hk: int, hv: int, host_offsets: bool) -> bool:
     bh = len(lens) * hk
     if not known:
         n = -(-sum(lens) // len(lens))
+    if has_checkpoints:
+        return (len(lens) == 1 or host_offsets) and 3 * bh <= xe and n >= 256
     return (
         (4 * bh >= 3 * xe and n >= 1024)
         or (2 * bh >= xe and 4 * bh < 3 * xe and n >= 256)
         or (4 * bh >= 3 * xe and 64 <= n < 1024 and (n >= 256 or bh <= xe))
-        or (2 * bh <= xe and n >= 256)
+        or (2 * bh < xe and n >= 256)
     )
 
 
@@ -2306,11 +2395,11 @@ def test_single_launch_checkpoints(hk, hv, gating, lens, state_dtype, every):
         **args,
     )
     _expect(got, SINGLE)
-    if plain.path == V2:
+    if plain.path != got.path:
         # Another kernel ran the call without checkpoints, so the two results
         # differ in summation order: that call is held to the fp32 reference,
-        # and the bit-exact check runs on the single launch with a checkpoint
-        # buffer of no rows, which stores no checkpoint.
+        # and the bit-exact check runs on the checkpoint call's kernel with a
+        # checkpoint buffer of no rows, which stores no checkpoint.
         _check(plain, _reference(x, scale, start))
         no_rows = _sentinel_rows(0, hv, device)
         plain = _run(
@@ -2339,6 +2428,35 @@ def test_single_launch_checkpoints(hk, hv, gating, lens, state_dtype, every):
             assert torch.equal(rows[starts[s + 1]].to(state_dtype), got.state[s]), (
                 f"sequence {s}: the checkpoint at its last token is not its final state"
             )
+    if got.path == V2:
+        # Also exercise the single launch's own checkpoint instance explicitly
+        # on shapes the v2 SmallBatch route now handles under launch_mode="auto".
+        sl_rows = _sentinel_rows(starts[-1], hv, device)
+        sl_args, _ = state_args()
+        sl_got = _run(
+            x,
+            gating=gating,
+            scale=scale,
+            launch_mode="single",
+            checkpoints=_checkpoint_args(sl_rows[1:-1], starts, every, device),
+            **sl_args,
+        )
+        _expect(sl_got, SINGLE, " under launch_mode='single'")
+        assert sl_rows[0].isnan().all() and sl_rows[-1].isnan().all()
+        assert not sl_rows[1:-1].isnan().any()
+        for s, n in enumerate(lens):
+            for j, expected in enumerate(ref[s]):
+                torch.testing.assert_close(
+                    sl_rows[1 + starts[s] + j].cpu(),
+                    expected,
+                    atol=_state_ref_atol(expected),
+                    rtol=0,
+                    msg=f"single launch sequence {s}, checkpoint {j}",
+                )
+            if n and n % every == 0:
+                assert torch.equal(
+                    sl_rows[starts[s + 1]].to(state_dtype), sl_got.state[s]
+                )
 
 
 @pytest.mark.parametrize("case", SP["test_single_launch_checkpoint_row_bounds"]["case"])

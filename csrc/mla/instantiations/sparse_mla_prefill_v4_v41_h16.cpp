@@ -9,8 +9,8 @@
 namespace FLASH_NAMESPACE::sparse_mla_v4 {
 
 void launch_v41_h16(sycl::queue &q, const Params &P, bool teams, bool wide,
-            bool split_k) {
-  launch_fmt_impl<KvFmt::kV41Mxfp8, 16>(q, P, teams, wide, split_k);
+            bool split_k, bool variant1_opt) {
+  launch_fmt_impl<KvFmt::kV41Mxfp8, 16>(q, P, teams, wide, split_k, variant1_opt);
 }
 
 } // namespace FLASH_NAMESPACE::sparse_mla_v4

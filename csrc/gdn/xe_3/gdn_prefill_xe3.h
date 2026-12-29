@@ -98,10 +98,11 @@ struct FusedGating {
 
 /* State checkpoints in FlashInfer's layout: the state of sequence b after each
  * `every` of its tokens, the j-th (from 0) at row cu_starts[b] + j of `state`,
- * for rows in [0, state.size(0)) below cu_starts[b + 1]. The two launches and
- * the single launch store them at chunk ends, so `every` is a multiple of
- * kPrefillCheckpointAlignment; the recurrent route stores none, so a request
- * takes it only when the call holds fewer tokens than `every`. */
+ * for rows in [0, state.size(0)) below cu_starts[b + 1]. The SmallBatch v2
+ * prefill, the single launch and the two launches store them at chunk ends, so
+ * `every` is a multiple of kPrefillCheckpointAlignment; the recurrent route
+ * stores none, so a request takes it only when the call holds fewer tokens
+ * than `every`. */
 struct PrefillCheckpoints {
   at::Tensor state;      // [rows, num_v_heads, V, K] fp32 (bf16 with a bf16 state), contiguous
   at::Tensor cu_starts;  // [num_seqs + 1] int64, contiguous

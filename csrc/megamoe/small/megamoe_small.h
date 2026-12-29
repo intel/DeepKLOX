@@ -19,7 +19,8 @@ struct KernelCheck;
 
 namespace megamoe_small {
 constexpr int kMaxTokens = 4;
-void launch(sycl::queue &queue, const megamoe::Args &a, int64_t workers);
+void launch(sycl::queue &queue, const megamoe::Args &a, int64_t workers,
+            bool softmax256 = false);
 // Caller-given top-k ids (no router weight).
 void launch_ids(sycl::queue &queue, const megamoe::Args &a, int64_t workers);
 void check(sycl::queue &queue, std::vector<megamoe::KernelCheck> &out);

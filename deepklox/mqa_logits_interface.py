@@ -4,8 +4,6 @@ from typing import Optional
 
 import torch
 
-from . import _C
-
 def fp8_fp4_mqa_logits(
     q: tuple[torch.Tensor, Optional[torch.Tensor]],
     kv: tuple[torch.Tensor, torch.Tensor],
@@ -53,9 +51,13 @@ def fp8_fp4_mqa_logits(
         Invalid/masked positions are ``-inf`` when ``clean_logits=True`` and
         unspecified otherwise.
     """
-    return _C.fp8_fp4_mqa_logits(
-        q,
-        kv,
+    q_data, q_scale = q
+    kv_data, kv_scale = kv
+    return torch.ops.deepklox.fp8_fp4_mqa_logits(
+        q_data,
+        q_scale,
+        kv_data,
+        kv_scale,
         weights,
         cu_seqlen_ks,
         cu_seqlen_ke,
@@ -98,7 +100,7 @@ def get_paged_mqa_logits_metadata(
 
     TODO: Return scheduler-produced metadata once scheduler integration is enabled.
     """
-    return _C.get_paged_mqa_logits_metadata(
+    return torch.ops.deepklox.get_paged_mqa_logits_metadata(
         context_lens,
         block_kv,
         num_sms,
@@ -170,8 +172,10 @@ def fp8_fp4_paged_mqa_logits(
             dtype=torch.int32,
             device=context_lens.device,
         )
-    return _C.fp8_fp4_paged_mqa_logits(
-        q,
+    q_data, q_scale = q
+    return torch.ops.deepklox.fp8_fp4_paged_mqa_logits(
+        q_data,
+        q_scale,
         kv_cache,
         weights,
         context_lens,
@@ -233,7 +237,7 @@ def get_sparse_mqa_logits_metadata(
     Returns:
         Opaque int32 metadata tensor; reuse it across indexer layers of a step.
     """
-    return _C.get_sparse_mqa_logits_metadata(
+    return torch.ops.deepklox.get_sparse_mqa_logits_metadata(
         cu_seq_len_k_start,
         cu_seq_len_k_end,
         num_kv_tokens,
@@ -274,9 +278,13 @@ def fp8_fp4_sparse_mqa_logits(
         a different ``sparse_block_kv`` / ``use_unaligned_ks``, or if the row starts past
         the end of ``kv`` (``num_kv_tokens`` larger than ``kv``).
     """
-    return _C.fp8_fp4_sparse_mqa_logits(
-        q,
-        kv,
+    q_data, q_scale = q
+    kv_data, kv_scale = kv
+    return torch.ops.deepklox.fp8_fp4_sparse_mqa_logits(
+        q_data,
+        q_scale,
+        kv_data,
+        kv_scale,
         weights,
         metadata,
         num_max_sparse_blocks,
@@ -313,7 +321,7 @@ def get_paged_sparse_mqa_logits_metadata(
         Opaque int32 metadata tensor (block table already resolved); reuse it across
         indexer layers of a step.
     """
-    return _C.get_paged_sparse_mqa_logits_metadata(
+    return torch.ops.deepklox.get_paged_sparse_mqa_logits_metadata(
         context_lens,
         block_table,
         indices,
@@ -352,8 +360,10 @@ def fp8_fp4_paged_sparse_mqa_logits(
         was built with a different ``sparse_block_kv``; blocks are NaN if their page lies
         past the end of ``block_table`` or is not in ``[0, num_pages)``.
     """
-    return _C.fp8_fp4_paged_sparse_mqa_logits(
-        q,
+    q_data, q_scale = q
+    return torch.ops.deepklox.fp8_fp4_paged_sparse_mqa_logits(
+        q_data,
+        q_scale,
         kv_cache,
         weights,
         metadata,

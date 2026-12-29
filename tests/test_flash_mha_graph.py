@@ -343,6 +343,20 @@ FEATURES = {
     "prefill_varlen_hnd_causal": _prefill_varlen_hnd,
 }
 
+# Long prefill (batch, query_len, kv_len, hq, hk) that selects the monolithic vISA kernels for
+# hdim128 FP8 E4M3 (and BF16 on CRI SKU1) and hdim256 BF16, which launch a zebin-patched kernel
+# when the patch applies.
+MONO_PREFILL_SHAPE = (2, 4096, 4096, 16, 2)
+MONO_FEATURES = {
+    "prefill_mono_dense": lambda kind, hd: _prefill_fixed(
+        kind, hd, False, False, MONO_PREFILL_SHAPE
+    ),
+    "prefill_mono_paged_causal": lambda kind, hd: _prefill_fixed(
+        kind, hd, True, True, MONO_PREFILL_SHAPE
+    ),
+}
+FEATURES.update(MONO_FEATURES)
+
 # Causal mixed-format hdim128 prefill with the 256-row Q tile.
 MIXED_CAUSAL_LARGE_Q_FEATURES = {
     "prefill_dense_causal_large_q": lambda kind, hd: _prefill_fixed(
@@ -407,11 +421,14 @@ def _check_graph_replay(kind, head_size, feature, factory):
         for head_size in ACTIVE_SCOPE_PARAMS["head_size"]
         for feature in FEATURES
         if not feature.startswith("decode_varlen_blhd_flat")
+        and feature not in MONO_FEATURES
     ]
     + [
         pytest.param(128, feature, id=feature)
         for feature in ("decode_varlen_blhd_flat", "decode_varlen_blhd_flat_seqused")
     ]
+    + [pytest.param(128, feature, id=feature) for feature in MONO_FEATURES]
+    + [pytest.param(256, "prefill_mono_paged_causal", id="prefill_mono_d256_paged_causal")]
     + [pytest.param(256, "prefill_varlen_paged_causal", id="prefill_varlen_d256_gqa")],
 )
 @pytest.mark.parametrize("kind", ACTIVE_SCOPE_PARAMS["kind"])

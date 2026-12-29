@@ -33,7 +33,6 @@ from typing import Optional, Tuple, Union
 
 import torch
 
-from . import _C
 from .sageattn_interface import (
     _attention_shape,
     _check_v3_hybrid_available,
@@ -43,10 +42,10 @@ from .sageattn_interface import (
     _validate_v3_pure_qkv,
 )
 
-_HAS_POOL_SIM = hasattr(_C, "sparge_pool_sim")
-_HAS_HYBRID_SPARSE = hasattr(_C, "sageattn_v3_hybrid_block_sparse")
-_HAS_PURE_SPARSE = hasattr(_C, "sageattn_v3_block_sparse")
-_HAS_FA_SPARSE = hasattr(_C, "mha_xe3_prefill_block_sparse")
+_HAS_POOL_SIM = hasattr(torch.ops.deepklox, "sparge_pool_sim")
+_HAS_HYBRID_SPARSE = hasattr(torch.ops.deepklox, "sageattn_v3_hybrid_block_sparse")
+_HAS_PURE_SPARSE = hasattr(torch.ops.deepklox, "sageattn_v3_block_sparse")
+_HAS_FA_SPARSE = hasattr(torch.ops.deepklox, "mha_xe3_prefill_block_sparse")
 
 BACKENDS = ("sage_v3_hybrid", "sage_v3_pure", "fa")
 DEFAULT_K_BLOCK_SIZE = 128
@@ -69,7 +68,7 @@ def block_shape(backend: str, head_dim: int, is_causal: bool = False) -> Tuple[i
             )
         if is_causal:
             raise ValueError("the sage_v3_hybrid backend is non-causal")
-        blk_q, blk_k = _C.sageattn_v3_hybrid_block_shape(head_dim)
+        blk_q, blk_k = torch.ops.deepklox.sageattn_v3_hybrid_block_shape(head_dim)
     elif backend == "sage_v3_pure":
         if not _HAS_PURE_SPARSE:
             raise RuntimeError(
@@ -79,7 +78,7 @@ def block_shape(backend: str, head_dim: int, is_causal: bool = False) -> Tuple[i
             )
         if is_causal:
             raise ValueError("the sage_v3_pure backend is non-causal")
-        blk_q, blk_k = _C.sageattn_v3_block_shape(head_dim)
+        blk_q, blk_k = torch.ops.deepklox.sageattn_v3_block_shape(head_dim)
     elif backend == "fa":
         if not _HAS_FA_SPARSE:
             raise RuntimeError(
@@ -87,7 +86,7 @@ def block_shape(backend: str, head_dim: int, is_causal: bool = False) -> Tuple[i
                 "prefill. Rebuild on CRI with XPU_BUILD_WITH_XE3P=1, the "
                 "mha_prefill kernel group and DEEPKLOX_SPARGE=1."
             )
-        blk_q, blk_k = _C.mha_xe3_prefill_block_shape(head_dim, is_causal)
+        blk_q, blk_k = torch.ops.deepklox.mha_xe3_prefill_block_shape(head_dim, is_causal)
     else:
         raise ValueError(f"backend must be one of {BACKENDS}, got {backend!r}")
     return int(blk_q), int(blk_k)
@@ -113,7 +112,7 @@ def _per_head(value: HyperParam, heads: int, device: torch.device, name: str) ->
 def _pool_sim_reference(
     x: torch.Tensor, tensor_layout: str, block_size: int, mean: Optional[torch.Tensor] = None
 ) -> Tuple[torch.Tensor, torch.Tensor]:
-    """Torch fallback of ``_C.sparge_pool_sim``, used off-device and for the
+    """Torch fallback of ``torch.ops.deepklox.sparge_pool_sim``, used off-device and for the
     dtypes / head dims the kernel does not cover: per-block mean of ``x``
     (``[B,H,N,D]``) and mean pairwise cosine of the block's tokens after
     subtracting ``mean`` (``[B,H,N]``), float32."""
@@ -141,7 +140,7 @@ def _pool_sim(x, layout, block_size, mean=None, with_sim=True):
     if (_HAS_POOL_SIM and x.is_xpu and x.dtype in (torch.bfloat16, torch.float16)
             and x.shape[-1] in (64, 128, 256) and x.stride(-1) == 1):
         empty = torch.empty(0, dtype=torch.float32, device=x.device)
-        pooled, sim = _C.sparge_pool_sim(
+        pooled, sim = torch.ops.deepklox.sparge_pool_sim(
             x, layout == "NHD", block_size,
             empty if mean is None else mean.contiguous(), with_sim)
         return pooled, (sim if with_sim else None)
@@ -349,7 +348,7 @@ def _run_sage_v3_hybrid(q, k, v, index, count, layout, k_block_size, sm_scale, r
     out = torch.empty(tuple(q.shape), dtype=torch.bfloat16, device=q.device)
     lse = (torch.empty((B, H, S), dtype=torch.float32, device=q.device) if return_lse
            else torch.empty(0, dtype=torch.float32, device=q.device))
-    _C.sageattn_v3_hybrid_block_sparse(q, k, v, out, layout == "NHD", lse, index, count, k_block_size, hmt)
+    torch.ops.deepklox.sageattn_v3_hybrid_block_sparse(q, k, v, out, layout == "NHD", lse, index, count, k_block_size, hmt)
     return (out, lse) if return_lse else out
 
 
@@ -363,7 +362,7 @@ def _run_sage_v3_pure(q, k, v, index, count, layout, k_block_size, sm_scale, ret
     out = torch.empty(tuple(q.shape), dtype=torch.bfloat16, device=q.device)
     lse = (torch.empty((B, H, S), dtype=torch.float32, device=q.device) if return_lse
            else torch.empty(0, dtype=torch.float32, device=q.device))
-    _C.sageattn_v3_block_sparse(q, k, v, out, layout == "NHD", lse, index, count, k_block_size)
+    torch.ops.deepklox.sageattn_v3_block_sparse(q, k, v, out, layout == "NHD", lse, index, count, k_block_size)
     return (out, lse) if return_lse else out
 
 
@@ -414,7 +413,7 @@ def _run_fa(q, k, v, index, count, layout, k_block_size, is_causal, sm_scale, re
     lse = torch.empty((B * Sq, Hq), dtype=torch.float32, device=q.device)
     cu_q = torch.arange(0, (B + 1) * Sq, Sq, dtype=torch.int32, device=q.device)
     cu_k = torch.arange(0, (B + 1) * Sk, Sk, dtype=torch.int32, device=q.device)
-    _C.mha_xe3_prefill_block_sparse(
+    torch.ops.deepklox.mha_xe3_prefill_block_sparse(
         qv, kv, vv, out_v, lse, cu_q, cu_k, Sq, Sk, index, count, k_block_size,
         scale, is_causal)
     if layout == "NHD":

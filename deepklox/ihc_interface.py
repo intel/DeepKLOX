@@ -4,7 +4,6 @@ from typing import Optional, Tuple
 
 import torch
 
-from . import _C
 
 
 def ihc_pre(
@@ -18,7 +17,7 @@ def ihc_pre(
     rms_weight: Optional[torch.Tensor] = None,
     post_rms_eps: float = 0.0,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
-    return _C.ihc_pre(
+    return torch.ops.deepklox.ihc_pre(
         x,
         w,
         hc_scale,
@@ -36,7 +35,7 @@ def ihc_post(
     residual: torch.Tensor,
     H_post: torch.Tensor,
 ) -> torch.Tensor:
-    return _C.ihc_post(x, residual, H_post)
+    return torch.ops.deepklox.ihc_post(x, residual, H_post)
 
 
 def ihc_head(
@@ -47,7 +46,7 @@ def ihc_head(
     rms_eps: float,
     hc_eps: float,
 ) -> torch.Tensor:
-    return _C.ihc_head(x, w, hc_scale, hc_base, rms_eps, hc_eps)
+    return torch.ops.deepklox.ihc_head(x, w, hc_scale, hc_base, rms_eps, hc_eps)
 
 
 def ihc_fused_post_pre(
@@ -63,7 +62,7 @@ def ihc_fused_post_pre(
     rms_weight: Optional[torch.Tensor] = None,
     post_rms_eps: float = 0.0,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    return _C.ihc_fused_post_pre(
+    return torch.ops.deepklox.ihc_fused_post_pre(
         xa,
         residual,
         H_post_in,

@@ -11,12 +11,13 @@ Usage:
 """
 
 import math
+import os
 
 import pytest
 import torch
 
 from deepklox import sageattn
-from deepklox.sageattn_interface import _rotation_signs
+from deepklox.sageattn_interface import _HAS_V2, _is_cri, _rotation_signs
 
 requires_xpu = pytest.mark.skipif(
     not torch.xpu.is_available(), reason="requires XPU (CRI for V2 MXFP8)"
@@ -106,6 +107,39 @@ def test_fused_hmt_matches_pre_rotated_path():
         fused.flatten().float().unsqueeze(0),
         legacy.flatten().float().unsqueeze(0)).item()
     assert cos > 0.9999, cos
+
+
+@requires_xpu
+@pytest.mark.parametrize("batch", [1, 2])
+def test_rotated_mxfp8_gqa_batch_matches_fp32_reference(batch):
+    if not _is_cri():
+        pytest.skip("requires CRI (Xe3P)")
+    if not _HAS_V2:
+        pytest.skip("built without SageAttention V2")
+    generator = torch.Generator(device="cpu").manual_seed(41)
+    q = torch.randn(batch, 33, 4, 128, generator=generator).bfloat16().xpu()
+    k = torch.randn(batch, 35, 2, 128, generator=generator).bfloat16().xpu()
+    v = torch.randn(batch, 35, 2, 128, generator=generator).bfloat16().xpu()
+    with torch.profiler.profile(
+        activities=[torch.profiler.ProfilerActivity.CPU, torch.profiler.ProfilerActivity.XPU]
+    ) as profile:
+        out = sageattn(q, k, v, qk_rotation="rh128", **KW)
+        torch.xpu.synchronize()
+    gemm_launches = sum("GemmHmt" in event.name for event in profile.events())
+    use_gemm = batch == 1 and os.environ.get("DEEPKLOX_HMT_BACKEND", "gemm") == "gemm"
+    assert gemm_launches == int(use_gemm)
+    ref = _dense_ref(q, k.repeat_interleave(2, dim=2), v.repeat_interleave(2, dim=2))
+    actual = out.float().transpose(1, 2).flatten(2)
+    expected = ref.transpose(1, 2).flatten(2)
+    error = actual - expected
+    relative_l2 = (error.norm(dim=-1) / expected.norm(dim=-1)).max().item()
+    max_abs = error.abs().max().item()
+    # For these unit-scale inputs, budget one E4M3 half-ULP in relative L2
+    # and two at magnitude 1 for isolated errors. These are regression
+    # budgets, not worst-case bounds for quantized attention.
+    e4m3_half_ulp_at_one = 2.0**-4
+    assert relative_l2 <= e4m3_half_ulp_at_one, relative_l2
+    assert max_abs <= 2 * e4m3_half_ulp_at_one, max_abs
 
 
 @requires_xpu

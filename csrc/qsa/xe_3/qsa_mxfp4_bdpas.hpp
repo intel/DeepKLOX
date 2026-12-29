@@ -195,6 +195,34 @@ Q4B_INLINE void bdpas_dequant_chunk64(const Blk2& r0, const Blk2& r1, const Blk2
 #endif
 }
 
+
+// Selectors for the lane-interleaved dequant: output lane n of step j reads
+// A position (n % 2) * 32 + 8 * j + n / 2, i.e. lanes alternate between the two
+// 32-value scale blocks of an A row. Step j uses the 8-register window starting
+// at register 3 - j; register 15 holds the unit B scales.
+Q4B_INLINE Blk16 mxfp4_selectors_il() {
+    Blk16 sel {};
+#if defined(__SYCL_DEVICE_ONLY__)
+#define SEL_ZERO(g) "mov (M1_NM, 16) SEL(" #g ",0)<1> 0x0:ud\n"
+#define SEL_SET(g, l, v) "mov (M1_NM, 1) SEL(" #g "," #l ")<1> " #v ":ud\n"
+    asm("{\n"
+        ".decl SEL v_type=G type=UD num_elts=256 alias=<%0,0>\n"
+        SEL_ZERO(0) SEL_ZERO(1) SEL_ZERO(2) SEL_ZERO(3) SEL_ZERO(4) SEL_ZERO(5)
+        SEL_ZERO(6) SEL_ZERO(7) SEL_ZERO(8) SEL_ZERO(9) SEL_ZERO(10) SEL_ZERO(11)
+        SEL_ZERO(12) SEL_ZERO(13) SEL_ZERO(14)
+        "mov (M1_NM, 16) SEL(15,0)<1> 0x7F7F7F7F:ud\n"
+        SEL_SET(3, 0, 0x2) SEL_SET(3, 2, 0x20) SEL_SET(3, 4, 0x200) SEL_SET(3, 6, 0x2000)
+        SEL_SET(3, 8, 0x20000) SEL_SET(3, 10, 0x200000) SEL_SET(3, 12, 0x2000000) SEL_SET(3, 14, 0x20000000)
+        SEL_SET(7, 1, 0x2) SEL_SET(7, 3, 0x20) SEL_SET(7, 5, 0x200) SEL_SET(7, 7, 0x2000)
+        SEL_SET(7, 9, 0x20000) SEL_SET(7, 11, 0x200000) SEL_SET(7, 13, 0x2000000) SEL_SET(7, 15, 0x20000000)
+        "}\n"
+        : "=rw"(sel));
+#undef SEL_ZERO
+#undef SEL_SET
+#endif
+    return sel;
+}
+
 #define Q4B_QK_BF_BLOCK(SRC0)                                                                                          \
     "{\n"                                                                                                              \
     ".decl SA v_type=G type=F num_elts=128 alias=<%0,0>\n"                                                             \
@@ -205,6 +233,18 @@ Q4B_INLINE void bdpas_dequant_chunk64(const Blk2& r0, const Blk2& r1, const Blk2
     "dpas.bf.bf.8.8 (M1_NM, 16) SA.0 " SRC0 " Q0.0 KA(0,0)\n"                                                          \
     "dpas.bf.bf.8.8 (M1_NM, 16) SA.0 SA.0 Q1.0 KB(0,0)\n"                                                              \
     "}\n"
+
+Q4B_INLINE void slm_load_q(uint32_t addr, Blk8& v) {
+#if defined(__SYCL_DEVICE_ONLY__)
+    asm volatile("lsc_load.slm (M1_NM, 1) %0:d64x64t flat[%1]:a32\n" : "=rw"(v) : "rw"(addr));
+#endif
+}
+
+Q4B_INLINE void slm_store_q(uint32_t addr, const Blk8& v) {
+#if defined(__SYCL_DEVICE_ONLY__)
+    asm volatile("lsc_store.slm (M1_NM, 1) flat[%0]:a32 %1:d64x64t\n" : : "rw"(addr), "rw"(v));
+#endif
+}
 
 template <int C> Q4B_INLINE void qk_block(Acc8& s, const Blk8& q0, const Blk8& q1, const Blk8& k) {
 #if defined(__SYCL_DEVICE_ONLY__)
@@ -322,6 +362,86 @@ Q4B_INLINE void pack_p_to_src2_16(const float* p, Blk4& pa0, Blk4& pa1) {
 #undef PK
 #undef TR0
 #undef TR1
+#endif
+}
+
+// pack_p_to_src2_16 in 64 legal moves: f->bf into U (GRF (q/8)*4 + kp, qword q%8 = keys 4kp..4kp+3), then
+// 2 qwords per row. Same bytes in pa0 / pa1.
+Q4B_INLINE void pack_p_to_src2_16_v2(const float* p, Blk4& pa0, Blk4& pa1) {
+#if defined(__SYCL_DEVICE_ONLY__)
+    asm("{\n"
+        ".decl U v_type=G type=bf num_elts=256 align=wordx32\n"
+        ".decl U_UQ v_type=G type=UQ num_elts=64 alias=<U,0>\n"
+        ".decl PA0Q v_type=G type=UQ num_elts=32 alias=<%0,0>\n"
+        ".decl PA1Q v_type=G type=UQ num_elts=32 alias=<%1,0>\n"
+        "mov (M1_NM, 8) U(0,0)<4> %2(0,0)<1;1,0>\n"
+        "mov (M1_NM, 8) U(4,0)<4> %2(0,8)<1;1,0>\n"
+        "mov (M1_NM, 8) U(0,1)<4> %3(0,0)<1;1,0>\n"
+        "mov (M1_NM, 8) U(4,1)<4> %3(0,8)<1;1,0>\n"
+        "mov (M1_NM, 8) U(0,2)<4> %4(0,0)<1;1,0>\n"
+        "mov (M1_NM, 8) U(4,2)<4> %4(0,8)<1;1,0>\n"
+        "mov (M1_NM, 8) U(0,3)<4> %5(0,0)<1;1,0>\n"
+        "mov (M1_NM, 8) U(4,3)<4> %5(0,8)<1;1,0>\n"
+        "mov (M1_NM, 8) U(1,0)<4> %6(0,0)<1;1,0>\n"
+        "mov (M1_NM, 8) U(5,0)<4> %6(0,8)<1;1,0>\n"
+        "mov (M1_NM, 8) U(1,1)<4> %7(0,0)<1;1,0>\n"
+        "mov (M1_NM, 8) U(5,1)<4> %7(0,8)<1;1,0>\n"
+        "mov (M1_NM, 8) U(1,2)<4> %8(0,0)<1;1,0>\n"
+        "mov (M1_NM, 8) U(5,2)<4> %8(0,8)<1;1,0>\n"
+        "mov (M1_NM, 8) U(1,3)<4> %9(0,0)<1;1,0>\n"
+        "mov (M1_NM, 8) U(5,3)<4> %9(0,8)<1;1,0>\n"
+        "mov (M1_NM, 8) U(2,0)<4> %10(0,0)<1;1,0>\n"
+        "mov (M1_NM, 8) U(6,0)<4> %10(0,8)<1;1,0>\n"
+        "mov (M1_NM, 8) U(2,1)<4> %11(0,0)<1;1,0>\n"
+        "mov (M1_NM, 8) U(6,1)<4> %11(0,8)<1;1,0>\n"
+        "mov (M1_NM, 8) U(2,2)<4> %12(0,0)<1;1,0>\n"
+        "mov (M1_NM, 8) U(6,2)<4> %12(0,8)<1;1,0>\n"
+        "mov (M1_NM, 8) U(2,3)<4> %13(0,0)<1;1,0>\n"
+        "mov (M1_NM, 8) U(6,3)<4> %13(0,8)<1;1,0>\n"
+        "mov (M1_NM, 8) U(3,0)<4> %14(0,0)<1;1,0>\n"
+        "mov (M1_NM, 8) U(7,0)<4> %14(0,8)<1;1,0>\n"
+        "mov (M1_NM, 8) U(3,1)<4> %15(0,0)<1;1,0>\n"
+        "mov (M1_NM, 8) U(7,1)<4> %15(0,8)<1;1,0>\n"
+        "mov (M1_NM, 8) U(3,2)<4> %16(0,0)<1;1,0>\n"
+        "mov (M1_NM, 8) U(7,2)<4> %16(0,8)<1;1,0>\n"
+        "mov (M1_NM, 8) U(3,3)<4> %17(0,0)<1;1,0>\n"
+        "mov (M1_NM, 8) U(7,3)<4> %17(0,8)<1;1,0>\n"
+        "mov (M1_NM, 2) PA0Q(0,0)<1> U_UQ(0,0)<8;1,0>\n"
+        "mov (M1_NM, 2) PA0Q(0,2)<1> U_UQ(2,0)<8;1,0>\n"
+        "mov (M1_NM, 2) PA0Q(0,4)<1> U_UQ(0,1)<8;1,0>\n"
+        "mov (M1_NM, 2) PA0Q(0,6)<1> U_UQ(2,1)<8;1,0>\n"
+        "mov (M1_NM, 2) PA0Q(1,0)<1> U_UQ(0,2)<8;1,0>\n"
+        "mov (M1_NM, 2) PA0Q(1,2)<1> U_UQ(2,2)<8;1,0>\n"
+        "mov (M1_NM, 2) PA0Q(1,4)<1> U_UQ(0,3)<8;1,0>\n"
+        "mov (M1_NM, 2) PA0Q(1,6)<1> U_UQ(2,3)<8;1,0>\n"
+        "mov (M1_NM, 2) PA0Q(2,0)<1> U_UQ(0,4)<8;1,0>\n"
+        "mov (M1_NM, 2) PA0Q(2,2)<1> U_UQ(2,4)<8;1,0>\n"
+        "mov (M1_NM, 2) PA0Q(2,4)<1> U_UQ(0,5)<8;1,0>\n"
+        "mov (M1_NM, 2) PA0Q(2,6)<1> U_UQ(2,5)<8;1,0>\n"
+        "mov (M1_NM, 2) PA0Q(3,0)<1> U_UQ(0,6)<8;1,0>\n"
+        "mov (M1_NM, 2) PA0Q(3,2)<1> U_UQ(2,6)<8;1,0>\n"
+        "mov (M1_NM, 2) PA0Q(3,4)<1> U_UQ(0,7)<8;1,0>\n"
+        "mov (M1_NM, 2) PA0Q(3,6)<1> U_UQ(2,7)<8;1,0>\n"
+        "mov (M1_NM, 2) PA1Q(0,0)<1> U_UQ(4,0)<8;1,0>\n"
+        "mov (M1_NM, 2) PA1Q(0,2)<1> U_UQ(6,0)<8;1,0>\n"
+        "mov (M1_NM, 2) PA1Q(0,4)<1> U_UQ(4,1)<8;1,0>\n"
+        "mov (M1_NM, 2) PA1Q(0,6)<1> U_UQ(6,1)<8;1,0>\n"
+        "mov (M1_NM, 2) PA1Q(1,0)<1> U_UQ(4,2)<8;1,0>\n"
+        "mov (M1_NM, 2) PA1Q(1,2)<1> U_UQ(6,2)<8;1,0>\n"
+        "mov (M1_NM, 2) PA1Q(1,4)<1> U_UQ(4,3)<8;1,0>\n"
+        "mov (M1_NM, 2) PA1Q(1,6)<1> U_UQ(6,3)<8;1,0>\n"
+        "mov (M1_NM, 2) PA1Q(2,0)<1> U_UQ(4,4)<8;1,0>\n"
+        "mov (M1_NM, 2) PA1Q(2,2)<1> U_UQ(6,4)<8;1,0>\n"
+        "mov (M1_NM, 2) PA1Q(2,4)<1> U_UQ(4,5)<8;1,0>\n"
+        "mov (M1_NM, 2) PA1Q(2,6)<1> U_UQ(6,5)<8;1,0>\n"
+        "mov (M1_NM, 2) PA1Q(3,0)<1> U_UQ(4,6)<8;1,0>\n"
+        "mov (M1_NM, 2) PA1Q(3,2)<1> U_UQ(6,6)<8;1,0>\n"
+        "mov (M1_NM, 2) PA1Q(3,4)<1> U_UQ(4,7)<8;1,0>\n"
+        "mov (M1_NM, 2) PA1Q(3,6)<1> U_UQ(6,7)<8;1,0>\n"
+        "}\n"
+        : "=rw"(pa0), "=rw"(pa1)
+        : "rw"(p[0]), "rw"(p[1]), "rw"(p[2]), "rw"(p[3]), "rw"(p[4]), "rw"(p[5]), "rw"(p[6]), "rw"(p[7]),
+          "rw"(p[8]), "rw"(p[9]), "rw"(p[10]), "rw"(p[11]), "rw"(p[12]), "rw"(p[13]), "rw"(p[14]), "rw"(p[15]));
 #endif
 }
 
@@ -950,32 +1070,36 @@ struct DecodeKernel {
   }
 };
 
-// Multi-row shared-KV store helper (16 active lanes = kRowsPerSg * HeadGroupNum heads)
-// Templated on HasGate so ungated calls omit all 256 gate/sigmoid branches (5x smaller epilogue ISA).
-template <int HeadGroupNum, int H16, bool HasGate = true>
+// Multi-row shared-KV store helper (16 active lanes = kRowsPerSg * HeadGroupNum
+// heads) Templated on HasGate so ungated calls omit all 256 gate/sigmoid
+// branches (5x smaller epilogue ISA). PermD: O register Ds lane n holds d = 64
+// * (Ds / 4) + 8 * (Ds % 4) + 32 * (n / 8) + n % 8 instead of 16 * Ds + n.
+template <int HeadGroupNum, int H16, bool HasGate = true, bool PermD = false>
 Q4B_INLINE void store_head_out_16(const QsaSparseAttnParams &p,
                                   sycl::sub_group sub, uint32_t lane,
                                   float inv_vec, int row0, int head0) {
   constexpr int kRLocal = H16 / HeadGroupNum;
   constexpr int kHLocal = H16 % HeadGroupNum;
   const float inv_h = sycl::select_from_group(sub, inv_vec, H16);
+  const uint32_t lane_d = PermD ? 32u * (lane >> 3) + (lane & 7u) : lane;
   uint16_t *dst = reinterpret_cast<uint16_t *>(p.o_ptr) +
                   int64_t(row0 + kRLocal) * p.so_n +
-                  int64_t(head0 + kHLocal) * p.so_h + lane;
+                  int64_t(head0 + kHLocal) * p.so_h + lane_d;
   const uint16_t *g_src = nullptr;
   if constexpr (HasGate) {
     if (p.g_ptr != nullptr) {
       g_src = reinterpret_cast<const uint16_t *>(p.g_ptr) +
               int64_t(row0 + kRLocal) * p.sg_n +
-              int64_t(head0 + kHLocal) * p.sg_h + lane;
+              int64_t(head0 + kHLocal) * p.sg_h + lane_d;
     }
   }
   auto store_ds = [&]<int Ds>() {
+    constexpr int kOff = PermD ? 64 * (Ds / 4) + 8 * (Ds % 4) : 16 * Ds;
     float val = o_read_row_16<Ds, H16>() * inv_h;
     uint16_t out_bits;
     if constexpr (HasGate) {
       if (g_src != nullptr) {
-        const uint16_t g_bits = g_src[Ds * 16];
+        const uint16_t g_bits = g_src[kOff];
         if (p.round_before_gate) {
           out_bits = uint16_t(qsa_attn::rounded_gate_bf16(val, g_bits));
         } else {
@@ -990,20 +1114,23 @@ Q4B_INLINE void store_head_out_16(const QsaSparseAttnParams &p,
     } else {
       out_bits = sycl::bit_cast<uint16_t>(sycl::ext::oneapi::bfloat16(val));
     }
-    dst[Ds * 16] = out_bits;
+    dst[kOff] = out_bits;
   };
   [&]<int... Ds>(std::integer_sequence<int, Ds...>) {
     (store_ds.template operator()<Ds>(), ...);
   }(std::make_integer_sequence<int, 16>{});
 }
 
-template <int HeadGroupNum, int H16 = 0, bool HasGate = true>
+template <int HeadGroupNum, int H16 = 0, bool HasGate = true,
+          bool PermD = false>
 Q4B_INLINE void store_all_out_16(const QsaSparseAttnParams &p,
                                  sycl::sub_group sub, uint32_t lane,
                                  float inv_vec, int row0, int head0) {
-  store_head_out_16<HeadGroupNum, H16, HasGate>(p, sub, lane, inv_vec, row0, head0);
+  store_head_out_16<HeadGroupNum, H16, HasGate, PermD>(p, sub, lane, inv_vec,
+                                                       row0, head0);
   if constexpr (H16 + 1 < 16)
-    store_all_out_16<HeadGroupNum, H16 + 1, HasGate>(p, sub, lane, inv_vec, row0, head0);
+    store_all_out_16<HeadGroupNum, H16 + 1, HasGate, PermD>(
+        p, sub, lane, inv_vec, row0, head0);
 }
 
 // Stage 1 of 2-Row Sorted-Union Prefill:
@@ -1110,6 +1237,105 @@ struct PrefillPairPlanKernel {
     // Gate at 17% (midpoint with >5-sigma margin on both sides).
     if (valid0 == 0 || valid1 == 0 || total_hits * 100 < (valid0 + valid1) * 17) {
       if (lane == 0) pair_union_len[pair] = 0;
+      return;
+    }
+
+    // Block ids below 16384: per-row bitmaps in SLM give the same sorted
+    // shared / r0-only / r1-only lists without sorting.
+    const int max_vis = sycl::max(bsel0.visible, bsel1.visible);
+    if (max_vis <= 16384) {
+      const int nw = (max_vis + 31) >> 5;
+      sycl::group_barrier(sub);
+      for (int w = int(lane); w < nw; w += 16) {
+        slm_a[w] = 0u;
+        slm_b[w] = 0u;
+      }
+      sycl::group_barrier(sub);
+      bool dup = false;
+#pragma unroll
+      for (int j = 0; j < 32; ++j) {
+        const uint32_t k0 = v0_reg[j];
+        if (k0 != 0xffffffffu) {
+          const uint32_t bit = 1u << (k0 & 31u);
+          const uint32_t old =
+              sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed,
+                               sycl::memory_scope::sub_group,
+                               sycl::access::address_space::local_space>(
+                  slm_a[k0 >> 5])
+                  .fetch_or(bit);
+          dup |= (old & bit) != 0u;
+        }
+        const uint32_t k1 = v1_reg[j];
+        if (k1 != 0xffffffffu) {
+          const uint32_t bit = 1u << (k1 & 31u);
+          const uint32_t old =
+              sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed,
+                               sycl::memory_scope::sub_group,
+                               sycl::access::address_space::local_space>(
+                  slm_b[k1 >> 5])
+                  .fetch_or(bit);
+          dup |= (old & bit) != 0u;
+        }
+      }
+      sycl::group_barrier(sub);
+      if (sycl::any_of_group(sub, dup)) {
+        if (lane == 0)
+          pair_union_len[pair] = 0;
+        return;
+      }
+      int sh_cnt = 0, ao_cnt = 0, bo_cnt = 0;
+      for (int w = int(lane); w < nw; w += 16) {
+        const uint32_t a = slm_a[w], b = slm_b[w];
+        sh_cnt += sycl::popcount(a & b);
+        ao_cnt += sycl::popcount(a & ~b);
+        bo_cnt += sycl::popcount(b & ~a);
+      }
+      const int n_shared =
+          sycl::reduce_over_group(sub, sh_cnt, sycl::plus<int>());
+      const int n_a_only =
+          sycl::reduce_over_group(sub, ao_cnt, sycl::plus<int>());
+      const int n_b_only =
+          sycl::reduce_over_group(sub, bo_cnt, sycl::plus<int>());
+      const int union_len = n_shared + n_a_only + n_b_only;
+      if (union_len <= 0 || union_len * 10 > (valid0 + valid1) * 8) {
+        if (lane == 0)
+          pair_union_len[pair] = 0;
+        return;
+      }
+      uint32_t *dst_u = union_buf + int64_t(pair) * 1024;
+      int sh_base = 0, ao_base = n_shared, bo_base = n_shared + n_a_only;
+      for (int wb = 0; wb < nw; wb += 16) {
+        const int w = wb + int(lane);
+        const uint32_t a = w < nw ? slm_a[w] : 0u;
+        const uint32_t b = w < nw ? slm_b[w] : 0u;
+        uint32_t ms = a & b, ma = a & ~b, mb = b & ~a;
+        const int cs = sycl::popcount(ms), ca = sycl::popcount(ma),
+                  cb = sycl::popcount(mb);
+        int os = sh_base +
+                 sycl::exclusive_scan_over_group(sub, cs, sycl::plus<int>());
+        int oa = ao_base +
+                 sycl::exclusive_scan_over_group(sub, ca, sycl::plus<int>());
+        int ob = bo_base +
+                 sycl::exclusive_scan_over_group(sub, cb, sycl::plus<int>());
+        sh_base += sycl::reduce_over_group(sub, cs, sycl::plus<int>());
+        ao_base += sycl::reduce_over_group(sub, ca, sycl::plus<int>());
+        bo_base += sycl::reduce_over_group(sub, cb, sycl::plus<int>());
+        const uint32_t kb = uint32_t(w) << 5;
+        while (ms) {
+          dst_u[os++] = ((kb + uint32_t(sycl::ctz(ms))) << 2) | 3u;
+          ms &= ms - 1u;
+        }
+        while (ma) {
+          dst_u[oa++] = ((kb + uint32_t(sycl::ctz(ma))) << 2) | 1u;
+          ma &= ma - 1u;
+        }
+        while (mb) {
+          dst_u[ob++] = ((kb + uint32_t(sycl::ctz(mb))) << 2) | 2u;
+          mb &= mb - 1u;
+        }
+      }
+      if (lane == 0)
+        pair_union_len[pair] = union_len;
       return;
     }
 
@@ -1229,8 +1455,493 @@ struct PrefillPairPlanKernel {
 
 // Stage 2 of 2-Row Sorted-Union Prefill: pure 2-row fused BDPAS union kernel.
 // Zero SLM, zero sort_keys, zero 1-row fallback, HasGate-specialized epilogue,
-// and top-of-loop resolve -> 0 spills and minimal ISA well inside 80 KiB I-cache!
-template <int HeadGroupNum, bool HasGate, int N_SG = 8>
+// and top-of-loop resolve -> 0 spills and minimal ISA well inside 80 KiB
+// I-cache! The K / V dequant of PrefillUnionOnlyKernel split into pack (and)
+// and bdpas parts, same instructions and operands as the fused forms.
+
+using SelT = Blk16;
+
+template <int C, int Half>
+Q4B_INLINE Blk4 k_pack(const Blk2 (&r)[8], uint32_t mask) {
+  Blk4 pk{};
+#if defined(__SYCL_DEVICE_ONLY__)
+#define ROW(i, op)                                                             \
+  ".decl R" #i " v_type=G type=UD num_elts=8 alias=<%" #op ",%10>\n"
+#define PACK(i, br, bs, l)                                                     \
+  "and (M1_NM, 8) PK(" #br "," #bs ")<1> R" #i "(0,0)<1;1,0> %9(0," #l         \
+  ")<0;1,0>\n"
+#define Q4B_KP_BODY(PACKS)                                                     \
+  asm("{\n" ROW(0, 1) ROW(1, 2) ROW(2, 3) ROW(3, 4) ROW(4, 5) ROW(5, 6) ROW(6, \
+                                                                            7) \
+          ROW(7,                                                               \
+              8) ".decl PK v_type=G type=UD num_elts=64 alias=<%0,0>\n" PACKS  \
+                 "}\n"                                                         \
+      : "=rw"(pk)                                                              \
+      : "rw"(r[0]), "rw"(r[1]), "rw"(r[2]), "rw"(r[3]), "rw"(r[4]),            \
+        "rw"(r[5]), "rw"(r[6]), "rw"(r[7]), "rw"(mask), "P"(C * 32))
+  if constexpr (Half == 0) {
+    Q4B_KP_BODY(PACK(0, 0, 0, 0) PACK(1, 0, 8, 1) PACK(2, 1, 0, 2)
+                    PACK(3, 1, 8, 3) PACK(4, 2, 0, 4) PACK(5, 2, 8, 5)
+                        PACK(6, 3, 0, 6) PACK(7, 3, 8, 7));
+  } else {
+    Q4B_KP_BODY(PACK(0, 0, 0, 8) PACK(1, 0, 8, 9) PACK(2, 1, 0, 10)
+                    PACK(3, 1, 8, 11) PACK(4, 2, 0, 12) PACK(5, 2, 8, 13)
+                        PACK(6, 3, 0, 14) PACK(7, 3, 8, 15));
+  }
+#undef Q4B_KP_BODY
+#undef ROW
+#undef PACK
+#endif
+  return pk;
+}
+
+template <int C>
+Q4B_INLINE void k_bdpas(const Blk4 &pk, const Blk4 &sct, const SelT &sel,
+                        Blk8 &cv0, Blk8 &cv1) {
+#if defined(__SYCL_DEVICE_ONLY__)
+  asm("{\n"
+      ".decl S4 v_type=G type=UB num_elts=64 alias=<%3,%5>\n"
+      ".decl SEL0 v_type=G type=UD num_elts=128 alias=<%4,192>\n"
+      ".decl SEL1 v_type=G type=UD num_elts=128 alias=<%4,128>\n"
+      ".decl SEL2 v_type=G type=UD num_elts=128 alias=<%4,64>\n"
+      ".decl SEL3 v_type=G type=UD num_elts=128 alias=<%4,0>\n"
+      ".decl ONE v_type=G type=UB num_elts=64 alias=<%4,960>\n"
+      ".decl PK v_type=G type=UD num_elts=64 alias=<%2,0>\n"
+      ".decl CV0 v_type=G type=bf num_elts=256 alias=<%0,0>\n"
+      ".decl CV0B v_type=G type=bf num_elts=128 alias=<%0,256>\n"
+      ".decl CV1 v_type=G type=bf num_elts=256 alias=<%1,0>\n"
+      ".decl CV1B v_type=G type=bf num_elts=128 alias=<%1,256>\n"
+      "bdpas.e2m1.e2m1.8.8 (M1_NM, 16) CV0.0 %%null.0 SEL0.0 PK.0 ONE(0,0) "
+      "S4(0,0)\n"
+      "bdpas.e2m1.e2m1.8.8 (M1_NM, 16) CV0B.0 %%null.0 SEL1.0 PK.0 ONE(0,0) "
+      "S4(0,0)\n"
+      "bdpas.e2m1.e2m1.8.8 (M1_NM, 16) CV1.0 %%null.0 SEL2.0 PK.0 ONE(0,0) "
+      "S4(0,0)\n"
+      "bdpas.e2m1.e2m1.8.8 (M1_NM, 16) CV1B.0 %%null.0 SEL3.0 PK.0 ONE(0,0) "
+      "S4(0,0)\n"
+      "}\n"
+      : "=rw"(cv0), "=rw"(cv1)
+      : "rw"(pk), "rw"(sct), "rw"(sel), "P"(C * 64));
+#endif
+}
+
+// V pack of one key group (Hk 0: keys 0-7 from r = vr0, Hk 1: keys 8-15 from r
+// = vr1), chunk BP.
+template <int BP, int Hk>
+Q4B_INLINE Blk4 v_pack(const Blk2 (&r)[8], uint32_t mask) {
+  Blk4 pk{};
+#if defined(__SYCL_DEVICE_ONLY__)
+#define ROWV(i, op)                                                            \
+  ".decl R" #i " v_type=G type=UD num_elts=8 alias=<%" #op ",%10>\n"
+#define PKV(g, a, b, la, lb)                                                   \
+  "and (M1_NM, 4) PK(" #g ",0)<1> R" #a "(0,0)<1;1,0> %9(0," #la ")<0;1,0>\n"  \
+  "and (M1_NM, 4) PK(" #g ",4)<1> R" #b "(0,0)<1;1,0> %9(0," #lb ")<0;1,0>\n"  \
+  "and (M1_NM, 4) PK(" #g ",8)<1> R" #a "(0,4)<1;1,0> %9(0," #la ")<0;1,0>\n"  \
+  "and (M1_NM, 4) PK(" #g ",12)<1> R" #b "(0,4)<1;1,0> %9(0," #lb ")<0;1,0>\n"
+#define Q4B_VP_BODY(PACKS)                                                     \
+  asm("{\n" ROWV(0, 1) ROWV(1, 2) ROWV(2, 3) ROWV(3, 4) ROWV(4, 5) ROWV(5, 6)  \
+          ROWV(6, 7) ROWV(                                                     \
+              7,                                                               \
+              8) ".decl PK v_type=G type=UD num_elts=64 alias=<%0,0>\n" PACKS  \
+                 "}\n"                                                         \
+      : "=rw"(pk)                                                              \
+      : "rw"(r[0]), "rw"(r[1]), "rw"(r[2]), "rw"(r[3]), "rw"(r[4]),            \
+        "rw"(r[5]), "rw"(r[6]), "rw"(r[7]), "rw"(mask), "P"(BP * 32))
+  if constexpr (Hk == 0) {
+    Q4B_VP_BODY(PKV(0, 0, 1, 0, 1) PKV(1, 2, 3, 2, 3) PKV(2, 4, 5, 4, 5)
+                    PKV(3, 6, 7, 6, 7));
+  } else {
+    Q4B_VP_BODY(PKV(0, 0, 1, 8, 9) PKV(1, 2, 3, 10, 11) PKV(2, 4, 5, 12, 13)
+                    PKV(3, 6, 7, 14, 15));
+  }
+#undef Q4B_VP_BODY
+#undef ROWV
+#undef PKV
+#endif
+  return pk;
+}
+
+// A-scale register of one V key group for chunk BP; the scale byte of (key l,
+// block c) in scm is 64 * (c / 4) + 4 * l + c % 4.
+template <int BP, int Hk> Q4B_INLINE uint32_t v_scale(const Blk2 &scm) {
+  uint32_t s4 = 0;
+#if defined(__SYCL_DEVICE_ONLY__)
+  constexpr int kScOff = 64 * (BP / 2) + 2 * (BP % 2) + 32 * Hk;
+  asm("{\n"
+      ".decl SC v_type=G type=UB num_elts=128 alias=<%1,0>\n"
+      ".decl S4 v_type=G type=UB num_elts=64 alias=<%0,0>\n"
+      "mov (M1_NM, 8) S4(0,0)<1> SC(0,%2)<8;2,1>\n"
+      "mov (M1_NM, 8) S4(0,32)<1> SC(0,%3)<8;2,1>\n"
+      "}\n"
+      : "=rw"(s4)
+      : "rw"(scm), "P"(kScOff), "P"(kScOff + 4));
+#endif
+  return s4;
+}
+
+// Part 0: vta (steps 0 | 1), part 1: vtb (steps 2 | 3), from both key groups.
+template <int Part>
+Q4B_INLINE void v_bdpas(const Blk4 &pkl, const Blk4 &pkh, uint32_t s4l,
+                        uint32_t s4h, const SelT &sel, Blk16 &vt) {
+#if defined(__SYCL_DEVICE_ONLY__)
+  constexpr int kSa = Part == 0 ? 192 : 64;
+  constexpr int kSb = Part == 0 ? 128 : 0;
+  asm("{\n"
+      ".decl SA v_type=G type=UD num_elts=128 alias=<%5,%6>\n"
+      ".decl SB v_type=G type=UD num_elts=128 alias=<%5,%7>\n"
+      ".decl ONE v_type=G type=UB num_elts=64 alias=<%5,960>\n"
+      ".decl PL v_type=G type=UD num_elts=64 alias=<%1,0>\n"
+      ".decl PH v_type=G type=UD num_elts=64 alias=<%2,0>\n"
+      ".decl SL v_type=G type=UB num_elts=64 alias=<%3,0>\n"
+      ".decl SH v_type=G type=UB num_elts=64 alias=<%4,0>\n"
+      ".decl DAL v_type=G type=bf num_elts=128 alias=<%0,0>\n"
+      ".decl DAH v_type=G type=bf num_elts=128 alias=<%0,256>\n"
+      ".decl DBL v_type=G type=bf num_elts=128 alias=<%0,512>\n"
+      ".decl DBH v_type=G type=bf num_elts=128 alias=<%0,768>\n"
+      "bdpas.e2m1.e2m1.8.8 (M1_NM, 16) DAL.0 %%null.0 SA.0 PL.0 ONE(0,0) "
+      "SL(0,0)\n"
+      "bdpas.e2m1.e2m1.8.8 (M1_NM, 16) DAH.0 %%null.0 SA.0 PH.0 ONE(0,0) "
+      "SH(0,0)\n"
+      "bdpas.e2m1.e2m1.8.8 (M1_NM, 16) DBL.0 %%null.0 SB.0 PL.0 ONE(0,0) "
+      "SL(0,0)\n"
+      "bdpas.e2m1.e2m1.8.8 (M1_NM, 16) DBH.0 %%null.0 SB.0 PH.0 ONE(0,0) "
+      "SH(0,0)\n"
+      "}\n"
+      : "=rw"(vt)
+      : "rw"(pkl), "rw"(pkh), "rw"(s4l), "rw"(s4h), "rw"(sel), "P"(kSa),
+        "P"(kSb));
+#endif
+}
+
+// V dequant part (as v_bdpas) with the packs of key group Hk for chunk BP + 1
+// interleaved, 4 ands per bdpas.
+template <int Part, int BP, int Hk>
+Q4B_INLINE void v_bdpas_il(const Blk4 &pkl, const Blk4 &pkh, uint32_t s4l,
+                           uint32_t s4h, const SelT &sel, const Blk2 (&r)[8],
+                           uint32_t mask, Blk16 &vt, Blk4 &pkn) {
+#if defined(__SYCL_DEVICE_ONLY__)
+  constexpr int kSa = Part == 0 ? 192 : 64;
+  constexpr int kSb = Part == 0 ? 128 : 0;
+#define ROWV(i, op)                                                            \
+  ".decl R" #i " v_type=G type=UD num_elts=8 alias=<%" #op ",%18>\n"
+#define PKV(g, a, b, la, lb)                                                   \
+  "and (M1_NM, 4) PN(" #g ",0)<1> R" #a "(0,0)<1;1,0> %15(0," #la ")<0;1,0>\n" \
+  "and (M1_NM, 4) PN(" #g ",4)<1> R" #b "(0,0)<1;1,0> %15(0," #lb ")<0;1,0>\n" \
+  "and (M1_NM, 4) PN(" #g ",8)<1> R" #a "(0,4)<1;1,0> %15(0," #la ")<0;1,0>\n" \
+  "and (M1_NM, 4) PN(" #g ",12)<1> R" #b "(0,4)<1;1,0> %15(0," #lb             \
+  ")<0;1,0>\n"
+#define Q4B_VIL_BODY(P0, P1, P2, P3)                                           \
+  asm("{\n" ROWV(0, 7) ROWV(1, 8) ROWV(2, 9) ROWV(3, 10) ROWV(4, 11)           \
+          ROWV(5, 12) ROWV(6, 13) ROWV(                                        \
+              7,                                                               \
+              14) ".decl SA v_type=G type=UD num_elts=128 alias=<%6,%16>\n"    \
+                  ".decl SB v_type=G type=UD num_elts=128 alias=<%6,%17>\n"    \
+                  ".decl ONE v_type=G type=UB num_elts=64 alias=<%6,960>\n"    \
+                  ".decl PL v_type=G type=UD num_elts=64 alias=<%2,0>\n"       \
+                  ".decl PH v_type=G type=UD num_elts=64 alias=<%3,0>\n"       \
+                  ".decl PN v_type=G type=UD num_elts=64 alias=<%1,0>\n"       \
+                  ".decl SL v_type=G type=UB num_elts=64 alias=<%4,0>\n"       \
+                  ".decl SH v_type=G type=UB num_elts=64 alias=<%5,0>\n"       \
+                  ".decl DAL v_type=G type=bf num_elts=128 alias=<%0,0>\n"     \
+                  ".decl DAH v_type=G type=bf num_elts=128 alias=<%0,256>\n"   \
+                  ".decl DBL v_type=G type=bf num_elts=128 alias=<%0,512>\n"   \
+                  ".decl DBH v_type=G type=bf num_elts=128 alias=<%0,768>\n"   \
+                  "bdpas.e2m1.e2m1.8.8 (M1_NM, 16) DAL.0 %%null.0 SA.0 PL.0 "  \
+                  "ONE(0,0) SL(0,0)\n" P0 "fence_sw\n"                         \
+                  "bdpas.e2m1.e2m1.8.8 (M1_NM, 16) DAH.0 %%null.0 SA.0 PH.0 "  \
+                  "ONE(0,0) SH(0,0)\n" P1 "fence_sw\n"                         \
+                  "bdpas.e2m1.e2m1.8.8 (M1_NM, 16) DBL.0 %%null.0 SB.0 PL.0 "  \
+                  "ONE(0,0) SL(0,0)\n" P2 "fence_sw\n"                         \
+                  "bdpas.e2m1.e2m1.8.8 (M1_NM, 16) DBH.0 %%null.0 SB.0 PH.0 "  \
+                  "ONE(0,0) SH(0,0)\n" P3 "}\n"                                \
+      : "=rw"(vt), "=rw"(pkn)                                                  \
+      : "rw"(pkl), "rw"(pkh), "rw"(s4l), "rw"(s4h), "rw"(sel), "rw"(r[0]),     \
+        "rw"(r[1]), "rw"(r[2]), "rw"(r[3]), "rw"(r[4]), "rw"(r[5]),            \
+        "rw"(r[6]), "rw"(r[7]), "rw"(mask), "P"(kSa), "P"(kSb),                \
+        "P"((BP + 1) * 32))
+  if constexpr (Hk == 0) {
+    Q4B_VIL_BODY(PKV(0, 0, 1, 0, 1), PKV(1, 2, 3, 2, 3), PKV(2, 4, 5, 4, 5),
+                 PKV(3, 6, 7, 6, 7));
+  } else {
+    Q4B_VIL_BODY(PKV(0, 0, 1, 8, 9), PKV(1, 2, 3, 10, 11), PKV(2, 4, 5, 12, 13),
+                 PKV(3, 6, 7, 14, 15));
+  }
+#undef Q4B_VIL_BODY
+#undef ROWV
+#undef PKV
+#endif
+}
+
+// V^T path: V gathered with lane = key (the e2m1 B layout of bdpas),
+// dequantized by one-hot A selectors straight into V^T (the PV A operand), PV
+// as O^T = V^T P^T. PVO register d then holds O[lane][d].
+using BlkV = vec_t<uint32_t, 32>;
+
+// K selectors of mxfp4_selectors_il plus the V^T A selector (rows m pick k = m)
+// in its unused registers 11-14.
+Q4B_INLINE Blk16 mxfp4_selectors_il_vt() {
+  Blk16 sel = mxfp4_selectors_il();
+#if defined(__SYCL_DEVICE_ONLY__)
+#define VS(g, l, v) "mov (M1_NM, 1) E(" #g "," #l ")<1> " #v ":ud\n"
+  asm("{\n"
+      ".decl E v_type=G type=UD num_elts=256 alias=<%0,0>\n" VS(11, 0, 0x2)
+          VS(11, 8, 0x20) VS(12, 0, 0x200) VS(12, 8, 0x2000) VS(13, 0, 0x20000)
+              VS(13, 8, 0x200000) VS(14, 0, 0x2000000)
+                  VS(14, 8, 0x20000000) "}\n"
+      : "+rw"(sel));
+#undef VS
+#endif
+  return sel;
+}
+
+// V^T A selector, rows m pick k = 56 + m.
+Q4B_INLINE Blk4 vt_selector7() {
+  Blk4 e{};
+#if defined(__SYCL_DEVICE_ONLY__)
+#define VZ(g) "mov (M1_NM, 16) E(" #g ",0)<1> 0x0:ud\n"
+#define VS(g, l, v) "mov (M1_NM, 1) E(" #g "," #l ")<1> " #v ":ud\n"
+  asm("{\n"
+      ".decl E v_type=G type=UD num_elts=64 alias=<%0,0>\n" VZ(0) VZ(1) VZ(2)
+          VZ(3) VS(0, 7, 0x2) VS(0, 15, 0x20) VS(1, 7, 0x200) VS(1, 15, 0x2000)
+              VS(2, 7, 0x20000) VS(2, 15, 0x200000) VS(3, 7, 0x2000000)
+                  VS(3, 15, 0x20000000) "}\n"
+      : "=rw"(e));
+#undef VZ
+#undef VS
+#endif
+  return e;
+}
+
+// 16 V rows (lane = key) as 4 d32x8 gathers: register g, lane l = bytes
+// 4g..4g+3 of key l.
+Q4B_INLINE void load_v_t(const uint8_t *base, uint64_t off, BlkV &vg) {
+#if defined(__SYCL_DEVICE_ONLY__)
+  const uint64_t a = reinterpret_cast<uint64_t>(base) + off;
+  asm volatile("{\n"
+               ".decl G0 v_type=G type=UD num_elts=128 alias=<%0,0>\n"
+               ".decl G1 v_type=G type=UD num_elts=128 alias=<%0,512>\n"
+               ".decl G2 v_type=G type=UD num_elts=128 alias=<%0,1024>\n"
+               ".decl G3 v_type=G type=UD num_elts=128 alias=<%0,1536>\n"
+               "lsc_load.ugm.ca.ca.uc (M1, 16) G0:d32x8 flat[%1]:a64\n"
+               "lsc_load.ugm.ca.ca.uc (M1, 16) G1:d32x8 flat[%1+0x20]:a64\n"
+               "lsc_load.ugm.ca.ca.uc (M1, 16) G2:d32x8 flat[%1+0x40]:a64\n"
+               "lsc_load.ugm.ca.ca.uc (M1, 16) G3:d32x8 flat[%1+0x60]:a64\n"
+               "}\n"
+               : "=rw"(vg)
+               : "rw"(a));
+#endif
+}
+
+// O^T rows 8g .. 8g + 7 (g = G .. G + 3) += V^T (buf) . P^T (pt, VNNI key
+// pairs).
+template <int G> Q4B_INLINE void vt_dpas4(const Blk16 &buf, const Blk8 &pt) {
+#if defined(__SYCL_DEVICE_ONLY__)
+  asm volatile("{\n"
+               ".decl O0 v_type=G type=F num_elts=128 alias=<PVO,%2>\n"
+               ".decl O1 v_type=G type=F num_elts=128 alias=<PVO,%3>\n"
+               ".decl O2 v_type=G type=F num_elts=128 alias=<PVO,%4>\n"
+               ".decl O3 v_type=G type=F num_elts=128 alias=<PVO,%5>\n"
+               ".decl A0 v_type=G type=UD num_elts=64 alias=<%0,0>\n"
+               ".decl A1 v_type=G type=UD num_elts=64 alias=<%0,256>\n"
+               ".decl A2 v_type=G type=UD num_elts=64 alias=<%0,512>\n"
+               ".decl A3 v_type=G type=UD num_elts=64 alias=<%0,768>\n"
+               ".decl PT v_type=G type=UD num_elts=128 alias=<%1,0>\n"
+               "dpas.bf.bf.8.8 (M1_NM, 16) O0.0 O0.0 PT.0 A0(0,0)\n"
+               "dpas.bf.bf.8.8 (M1_NM, 16) O1.0 O1.0 PT.0 A1(0,0)\n"
+               "dpas.bf.bf.8.8 (M1_NM, 16) O2.0 O2.0 PT.0 A2(0,0)\n"
+               "dpas.bf.bf.8.8 (M1_NM, 16) O3.0 O3.0 PT.0 A3(0,0)\n"
+               "}\n"
+               :
+               : "rw"(buf), "rw"(pt), "P"(G * 512), "P"(G * 512 + 512),
+                 "P"(G * 512 + 1024), "P"(G * 512 + 1536));
+#endif
+}
+
+// Dequant of V^T rows d = 8g .. 8g + 7 (g = G .. G + N - 1, one scale block)
+// into buf (4 registers each): B window at register g with the selector in sel
+// registers 11-14 (k = m), or at g - 7 with e7 (k = 56 + m). sreg (set to unit
+// scales before the loop) keeps the B scales; each group writes the 16 bytes of
+// the block its selector reads (block stride 32 B).
+#define Q4B_VTSDECL ".decl S v_type=G type=UB num_elts=64 alias=<%1,0>\n"
+#define Q4B_VTSMOV "mov (M1_NM, 16) S(0,%14)<1> SC(%12,%13)<4;1,0>\n"
+#define Q4B_VTW(g) ((g) < 24 ? (g) : (g) - 7)
+#define Q4B_VTE(g) ((g) < 24 ? 1 : 0)
+template <int G, int N>
+Q4B_INLINE void vt_bdpas(const BlkV &vg, const Blk4 &e7, const Blk2 &scm,
+                         const SelT &sel, vec_t<uint32_t, 4 * N> &buf,
+                         uint32_t &sreg) {
+#if defined(__SYCL_DEVICE_ONLY__)
+  static_assert(N == 2 || N == 4, "N");
+  constexpr int kB = G / 4;
+#define Q4B_VTD                                                                \
+  ".decl SC v_type=G type=UB num_elts=128 alias=<%3,0>\n" Q4B_VTSDECL          \
+  ".decl EA v_type=G type=UD num_elts=64 alias=<%5,704>\n"                     \
+  ".decl EB v_type=G type=UD num_elts=64 alias=<%4,0>\n"                       \
+  ".decl ONE v_type=G type=UB num_elts=64 alias=<%5,960>\n"                    \
+  ".decl W0 v_type=G type=UD num_elts=128 alias=<%2,%6>\n"                     \
+  ".decl W1 v_type=G type=UD num_elts=128 alias=<%2,%7>\n"                     \
+  ".decl D0 v_type=G type=bf num_elts=128 alias=<%0,0>\n"                      \
+  ".decl D1 v_type=G type=bf num_elts=128 alias=<%0,256>\n" Q4B_VTSMOV
+#define Q4B_VTB(i, ev)                                                         \
+  "bdpas.e2m1.e2m1.8.8 (M1_NM, 16) D" #i ".0 %%null.0 W" #i ".0 " ev           \
+  ".0 S(0,0) ONE(0,0)\n"
+#define Q4B_VTOPS(...)                                                                                          \
+        : "=rw"(buf), "+rw"(sreg)                                                                                      \
+        : "rw"(vg), "rw"(scm), "rw"(e7), "rw"(sel), "P"(Q4B_VTW(G) * 64), "P"(Q4B_VTW(G + 1) * 64),                    \
+          "P"(Q4B_VTW(G + 2 < 32 ? G + 2 : G) * 64), "P"(Q4B_VTW(G + 3 < 32 ? G + 3 : G) * 64), "P"(0), "P"(0),        \
+          "P"(kB / 4), "P"(kB % 4), "P"(Q4B_VTE(G) ? 0 : 32)
+  // Selector choice per g is fixed by G: all g of one call use the same
+  // selector (g < 24 or g >= 24).
+  static_assert(Q4B_VTE(G) == Q4B_VTE(G + N - 1), "mixed selectors");
+  if constexpr (N == 2) {
+    if constexpr (Q4B_VTE(G)) {
+      asm("{\n" Q4B_VTD Q4B_VTB(0, "EA") Q4B_VTB(1, "EA") "}\n" Q4B_VTOPS());
+    } else {
+      asm("{\n" Q4B_VTD Q4B_VTB(0, "EB") Q4B_VTB(1, "EB") "}\n" Q4B_VTOPS());
+    }
+  } else {
+#define Q4B_VTD4                                                               \
+  ".decl W2 v_type=G type=UD num_elts=128 alias=<%2,%8>\n"                     \
+  ".decl W3 v_type=G type=UD num_elts=128 alias=<%2,%9>\n"                     \
+  ".decl D2 v_type=G type=bf num_elts=128 alias=<%0,512>\n"                    \
+  ".decl D3 v_type=G type=bf num_elts=128 alias=<%0,768>\n"
+    if constexpr (Q4B_VTE(G)) {
+      asm("{\n" Q4B_VTD Q4B_VTD4 Q4B_VTB(0, "EA") Q4B_VTB(1, "EA")
+              Q4B_VTB(2, "EA") Q4B_VTB(3, "EA") "}\n" Q4B_VTOPS());
+    } else {
+      asm("{\n" Q4B_VTD Q4B_VTD4 Q4B_VTB(0, "EB") Q4B_VTB(1, "EB")
+              Q4B_VTB(2, "EB") Q4B_VTB(3, "EB") "}\n" Q4B_VTOPS());
+    }
+#undef Q4B_VTD4
+  }
+#undef Q4B_VTD
+#undef Q4B_VTB
+#undef Q4B_VTOPS
+#endif
+}
+
+template <int G, int N>
+Q4B_INLINE void vt_dpas(const vec_t<uint32_t, 4 * N> &buf, const Blk8 &pt) {
+#if defined(__SYCL_DEVICE_ONLY__)
+  if constexpr (N == 2) {
+    asm volatile("{\n"
+                 ".decl O0 v_type=G type=F num_elts=128 alias=<PVO,%2>\n"
+                 ".decl O1 v_type=G type=F num_elts=128 alias=<PVO,%3>\n"
+                 ".decl A0 v_type=G type=UD num_elts=64 alias=<%0,0>\n"
+                 ".decl A1 v_type=G type=UD num_elts=64 alias=<%0,256>\n"
+                 ".decl PT v_type=G type=UD num_elts=128 alias=<%1,0>\n"
+                 "dpas.bf.bf.8.8 (M1_NM, 16) O0.0 O0.0 PT.0 A0(0,0)\n"
+                 "dpas.bf.bf.8.8 (M1_NM, 16) O1.0 O1.0 PT.0 A1(0,0)\n"
+                 "}\n"
+                 :
+                 : "rw"(buf), "rw"(pt), "P"(G * 512), "P"(G * 512 + 512));
+  } else {
+    vt_dpas4<G>(buf, pt);
+  }
+#endif
+}
+
+// P^T in the VNNI B layout: register kp, lane q = (P[2kp][q], P[2kp + 1][q]) as
+// BF16.
+Q4B_INLINE Blk8 pack_pt(const float *p) {
+  Blk8 pt{};
+#if defined(__SYCL_DEVICE_ONLY__)
+#define PK(g, a, b)                                                            \
+  "mov (M1_NM, 16) T(" #g ",0)<2> %" #a "(0,0)<1;1,0>\n"                       \
+  "mov (M1_NM, 16) T(" #g ",1)<2> %" #b "(0,0)<1;1,0>\n"
+  asm("{\n"
+      ".decl T v_type=G type=bf num_elts=256 alias=<%0,0>\n" PK(0, 1, 2)
+          PK(1, 3, 4) PK(2, 5, 6) PK(3, 7, 8) PK(4, 9, 10) PK(5, 11, 12)
+              PK(6, 13, 14) PK(7, 15, 16) "}\n"
+      : "=rw"(pt)
+      : "rw"(p[0]), "rw"(p[1]), "rw"(p[2]), "rw"(p[3]), "rw"(p[4]), "rw"(p[5]),
+        "rw"(p[6]), "rw"(p[7]), "rw"(p[8]), "rw"(p[9]), "rw"(p[10]),
+        "rw"(p[11]), "rw"(p[12]), "rw"(p[13]), "rw"(p[14]), "rw"(p[15]));
+#undef PK
+#endif
+  return pt;
+}
+
+template <int D = 0> Q4B_INLINE void o_rescale_t(float fac) {
+#if defined(__SYCL_DEVICE_ONLY__)
+#define Q4B_MT(r)                                                              \
+  "mul (M1_NM, 16) O(" #r ",0)<1> O(" #r ",0)<1;1,0> FA(0,0)<1;1,0>\n"
+  asm volatile("{\n"
+               ".decl O v_type=G type=F num_elts=256 alias=<PVO,%1>\n"
+               ".decl FA v_type=G type=F num_elts=16 alias=<%0,0>\n" Q4B_MT(0)
+                   Q4B_MT(1) Q4B_MT(2) Q4B_MT(3) Q4B_MT(4) Q4B_MT(5) Q4B_MT(6)
+                       Q4B_MT(7) Q4B_MT(8) Q4B_MT(9) Q4B_MT(10) Q4B_MT(11)
+                           Q4B_MT(12) Q4B_MT(13) Q4B_MT(14) Q4B_MT(15) "}\n"
+               :
+               : "rw"(fac), "P"(D * 1024));
+#undef Q4B_MT
+#endif
+  if constexpr (D + 1 < 16)
+    o_rescale_t<D + 1>(fac);
+}
+
+template <int D> Q4B_INLINE float o_read_t() {
+  float val = 0.0f;
+#if defined(__SYCL_DEVICE_ONLY__)
+  asm volatile("{\n.decl SRC v_type=G type=F num_elts=16 alias=<PVO,%1>\n"
+               "mov (M1_NM, 16) %0(0,0)<1> SRC(0,0)<1;1,0>\n}\n"
+               : "=rw"(val)
+               : "P"(D * 64));
+#endif
+  return val;
+}
+
+// O^T epilogue; needs 32 B aligned output / gate rows (checked by the
+// launcher).
+template <bool HasGate>
+Q4B_INLINE void store_out_t(const QsaSparseAttnParams &p, uint32_t lane,
+                            float inv, int row0, int head0) {
+  const int r = row0 + int(lane >> 3), h = head0 + int(lane & 7u);
+  uint16_t *dst = reinterpret_cast<uint16_t *>(p.o_ptr) + int64_t(r) * p.so_n +
+                  int64_t(h) * p.so_h;
+  const uint16_t *g_src = nullptr;
+  if constexpr (HasGate) {
+    if (p.g_ptr != nullptr)
+      g_src = reinterpret_cast<const uint16_t *>(p.g_ptr) +
+              int64_t(r) * p.sg_n + int64_t(h) * p.sg_h;
+  }
+  auto out_bf16 = [&](float val, uint16_t g_bits) -> uint32_t {
+    if constexpr (HasGate) {
+      if (g_src != nullptr) {
+        if (p.round_before_gate)
+          return uint32_t(uint16_t(qsa_attn::rounded_gate_bf16(val, g_bits)));
+        const float gv =
+            float(sycl::bit_cast<sycl::ext::oneapi::bfloat16>(g_bits));
+        val *= 1.0f / (1.0f + sycl::native::exp(-gv));
+      }
+    }
+    return uint32_t(sycl::bit_cast<uint16_t>(sycl::ext::oneapi::bfloat16(val)));
+  };
+  auto store_k = [&]<int K>() {
+    Blk8 gw{};
+    if constexpr (HasGate) {
+      if (g_src != nullptr)
+        gw = *reinterpret_cast<const Blk8 *>(g_src + 16 * K);
+    }
+    Blk8 ow;
+    auto pair = [&]<int J>() {
+      const uint32_t lo =
+          out_bf16(o_read_t<16 * K + 2 * J>() * inv, uint16_t(gw[J] & 0xffffu));
+      const uint32_t hi =
+          out_bf16(o_read_t<16 * K + 2 * J + 1>() * inv, uint16_t(gw[J] >> 16));
+      ow[J] = lo | (hi << 16);
+    };
+    [&]<int... Js>(std::integer_sequence<int, Js...>) {
+      (pair.template operator()<Js>(), ...);
+    }(std::make_integer_sequence<int, 8>{});
+    *reinterpret_cast<Blk8 *>(dst + 16 * K) = ow;
+  };
+  [&]<int... Ks>(std::integer_sequence<int, Ks...>) {
+    (store_k.template operator()<Ks>(), ...);
+  }(std::make_integer_sequence<int, 16>{});
+}
+
+template <int HeadGroupNum, bool HasGate, int N_SG = 8, bool VT = false>
 struct PrefillUnionOnlyKernel {
   static_assert(HeadGroupNum == 8, "PrefillUnionOnlyKernel supports HeadGroupNum == 8");
   QsaSparseAttnBlockParams P;
@@ -1246,11 +1957,14 @@ struct PrefillUnionOnlyKernel {
     const uint32_t total = num_pairs * uint32_t(P.num_kv_heads);
     if (gid >= total) return;
 
-    const int pair = int(gid / uint32_t(P.num_kv_heads));
+    // Last pairs first: causal rows grow with the pair id, so the long ones
+    // start early.
+    const uint32_t gpair = gid / uint32_t(P.num_kv_heads);
+    const int pair = int(num_pairs - 1u - gpair);
     const int union_len = pair_union_len[pair];
     if (union_len <= 0) return;
 
-    const int kvh = int(gid - uint32_t(pair) * uint32_t(P.num_kv_heads));
+    const int kvh = int(gid - gpair * uint32_t(P.num_kv_heads));
     const int r0 = pair * 2;
     const int r1 = r0 + 1;
     const int req0 = P.t2r_ptr[r0];
@@ -1286,9 +2000,47 @@ struct PrefillUnionOnlyKernel {
 #endif
       q[c] = v;
     }
+// Reorder each 64-d chunk of Q to the K dequant's lane order: register r of
+// q[4C + j] holds the BF16 pair (d = 64C + 8j + r, d = 64C + 32 + 8j + r).
+#pragma unroll
+    for (int c = 0; c < 4; ++c) {
+      Blk8 nat[4] = {q[4 * c], q[4 * c + 1], q[4 * c + 2], q[4 * c + 3]};
+#pragma unroll
+      for (int jj = 0; jj < 4; ++jj) {
+        Blk8 v;
+#pragma unroll
+        for (int r = 0; r < 8; ++r) {
+          const int x = 8 * jj + r, y = 32 + 8 * jj + r;
+          const uint32_t lo =
+              (nat[x >> 4][(x & 15) >> 1] >> ((x & 1) * 16)) & 0xffffu;
+          const uint32_t hi =
+              (nat[y >> 4][(y & 15) >> 1] >> ((y & 1) * 16)) & 0xffffu;
+          v[r] = lo | (hi << 16);
+        }
+        q[4 * c + jj] = v;
+      }
+    }
 
-    const Blk16 sel = mxfp4_selectors();
+    // V^T path: Q kept in SLM (8 KiB per sub-group), each 64-d chunk reloaded
+    // per tile.
+    constexpr bool kQS = VT;
+    uint32_t q_slm = 0;
+    if constexpr (kQS) {
+      q_slm =
+          uint32_t(reinterpret_cast<uintptr_t>(deepklox::scratch_ptr<void>())) +
+          sg * 8192u;
+#pragma unroll
+      for (int c = 0; c < 16; ++c)
+        slm_store_q(q_slm + uint32_t(c) * 512u, q[c]);
+      sycl::group_barrier(sub);
+    }
+
+    const Blk16 sel = VT ? mxfp4_selectors_il_vt() : mxfp4_selectors_il();
     o_zero_16();
+    Blk4 vte{};
+    if constexpr (VT)
+      vte = vt_selector7();
+    uint32_t vsreg = 0x7F7F7F7Fu;
 
     const int32_t *bt = P.bt_ptr + int64_t(req0) * P.sbt_r;
     const int64_t head_off = int64_t(kvh) * P.skv_h;
@@ -1373,17 +2125,36 @@ struct PrefillUnionOnlyKernel {
 
       const Blk4 ks0 = scales_for_bdpas<0>(ksc, mask);
       const Blk4 ks1 = scales_for_bdpas<1>(ksc, mask);
-      order_fence();
 
       Acc8 s0{}, s1{};
+      Blk4 kpk0 = k_pack<0, 0>(kr0, mask), kpk1 = k_pack<0, 1>(kr1, mask);
       auto qk_step = [&]<int C>() {
         Blk8 a0, a1, b0, b1;
-        bdpas_dequant_chunk64<C, 0>(kr0[0], kr0[1], kr0[2], kr0[3], kr0[4], kr0[5], kr0[6], kr0[7], ks0, sel, mask, a0, a1);
-        bdpas_dequant_chunk64<C, 1>(kr1[0], kr1[1], kr1[2], kr1[3], kr1[4], kr1[5], kr1[6], kr1[7], ks1, sel, mask, b0, b1);
-        qk_block<2 * C>(s0, q[4 * C], q[4 * C + 1], a0);
-        qk_block<2 * C + 1>(s0, q[4 * C + 2], q[4 * C + 3], a1);
-        qk_block<2 * C>(s1, q[4 * C], q[4 * C + 1], b0);
-        qk_block<2 * C + 1>(s1, q[4 * C + 2], q[4 * C + 3], b1);
+        Blk8 qj[4];
+        if constexpr (kQS) {
+#pragma unroll
+          for (int i = 0; i < 4; ++i)
+            slm_load_q(q_slm + uint32_t(4 * C + i) * 512u, qj[i]);
+        }
+        auto QV = [&](int i) -> const Blk8 & {
+          if constexpr (kQS)
+            return qj[i];
+          else
+            return q[4 * C + i];
+        };
+        k_bdpas<C>(kpk0, ks0, sel, a0, a1);
+        order_fence();
+        k_bdpas<C>(kpk1, ks1, sel, b0, b1);
+        if constexpr (C < 3) {
+          kpk0 = k_pack<C + 1, 0>(kr0, mask);
+          kpk1 = k_pack<C + 1, 1>(kr1, mask);
+        }
+        order_fence();
+        qk_block<2 * C>(s0, QV(0), QV(1), a0);
+        qk_block<2 * C + 1>(s0, QV(2), QV(3), a1);
+        qk_block<2 * C>(s1, QV(0), QV(1), b0);
+        qk_block<2 * C + 1>(s1, QV(2), QV(3), b1);
+        order_fence();
       };
       qk_step.template operator()<0>();
       qk_step.template operator()<1>();
@@ -1411,14 +2182,25 @@ struct PrefillUnionOnlyKernel {
       Blk2 vsc{};
       load_scales_8(vc, off, vsc);
       Blk2 vr0[8], vr1[8];
-      load_row_128<0>(vc, off, vr0[0]); load_row_128<1>(vc, off, vr0[1]);
-      load_row_128<2>(vc, off, vr0[2]); load_row_128<3>(vc, off, vr0[3]);
-      load_row_128<4>(vc, off, vr0[4]); load_row_128<5>(vc, off, vr0[5]);
-      load_row_128<6>(vc, off, vr0[6]); load_row_128<7>(vc, off, vr0[7]);
-      load_row_128<8>(vc, off, vr1[0]); load_row_128<9>(vc, off, vr1[1]);
-      load_row_128<10>(vc, off, vr1[2]); load_row_128<11>(vc, off, vr1[3]);
-      load_row_128<12>(vc, off, vr1[4]); load_row_128<13>(vc, off, vr1[5]);
-      load_row_128<14>(vc, off, vr1[6]); load_row_128<15>(vc, off, vr1[7]);
+      BlkV vg;
+      if constexpr (!VT) {
+        load_row_128<0>(vc, off, vr0[0]);
+        load_row_128<1>(vc, off, vr0[1]);
+        load_row_128<2>(vc, off, vr0[2]);
+        load_row_128<3>(vc, off, vr0[3]);
+        load_row_128<4>(vc, off, vr0[4]);
+        load_row_128<5>(vc, off, vr0[5]);
+        load_row_128<6>(vc, off, vr0[6]);
+        load_row_128<7>(vc, off, vr0[7]);
+        load_row_128<8>(vc, off, vr1[0]);
+        load_row_128<9>(vc, off, vr1[1]);
+        load_row_128<10>(vc, off, vr1[2]);
+        load_row_128<11>(vc, off, vr1[3]);
+        load_row_128<12>(vc, off, vr1[4]);
+        load_row_128<13>(vc, off, vr1[5]);
+        load_row_128<14>(vc, off, vr1[6]);
+        load_row_128<15>(vc, off, vr1[7]);
+      }
 
       // Lazy base-2 softmax across all 16 lanes
       float m0 = sycl::fmax(sycl::fmax(s0[0], s0[1]), sycl::fmax(s0[2], s0[3]));
@@ -1443,42 +2225,94 @@ struct PrefillUnionOnlyKernel {
       }
       lsum = lsum * fac + (a0 + a1);
       Blk4 pa0{}, pa1{};
-      pack_p_to_src2_16(pv, pa0, pa1);
+      Blk8 pt{};
+      if constexpr (VT) {
+        pt = pack_pt(pv);
+        load_v_t(vc, off, vg);
+      } else {
+        pack_p_to_src2_16_v2(pv, pa0, pa1);
+      }
 
-      if (sycl::any_of_group(sub, moved))
-        o_rescale_16(fac);
+      if (sycl::any_of_group(sub, moved)) {
+        if constexpr (VT)
+          o_rescale_t(fac);
+        else
+          o_rescale_16(fac);
+      }
 
-      const Blk4 vs0 = scales_for_bdpas<0>(vsc, mask);
-      const Blk4 vs1 = scales_for_bdpas<1>(vsc, mask);
+      Blk2 vscm;
+      vscm[0] = vsc[0] & mask;
+      vscm[1] = vsc[1] & mask;
       order_fence();
 
-      auto pv_step = [&]<int C>() {
-        Blk8 va0, va1, vb0, vb1;
-        bdpas_dequant_chunk64<C, 0>(vr0[0], vr0[1], vr0[2], vr0[3], vr0[4], vr0[5], vr0[6], vr0[7], vs0, sel, mask, va0, va1);
-        bdpas_dequant_chunk64<C, 1>(vr1[0], vr1[1], vr1[2], vr1[3], vr1[4], vr1[5], vr1[6], vr1[7], vs1, sel, mask, vb0, vb1);
-        Blk16 vt0;
-        vt_interleave(va0, vb0, vt0);
-        o_dpas_16<4 * C, 0>(vt0, pa0, pa1);
-        o_dpas_16<4 * C + 1, 512>(vt0, pa0, pa1);
-        Blk16 vt1;
-        vt_interleave(va1, vb1, vt1);
-        o_dpas_16<4 * C + 2, 0>(vt1, pa0, pa1);
-        o_dpas_16<4 * C + 3, 512>(vt1, pa0, pa1);
-      };
-      pv_step.template operator()<0>();
-      pv_step.template operator()<1>();
-      pv_step.template operator()<2>();
-      pv_step.template operator()<3>();
+      if constexpr (VT) {
+        constexpr int kN = 4;
+        vec_t<uint32_t, 4 * kN> b0, b1;
+        vt_bdpas<0, kN>(vg, vte, vscm, sel, b0, vsreg);
+        [&]<int... Js>(std::integer_sequence<int, Js...>) {
+          (
+              [&] {
+                constexpr int j = Js;
+                if constexpr (j + 1 < 32 / kN)
+                  vt_bdpas<kN *(j + 1), kN>(vg, vte, vscm, sel,
+                                            (j + 1) % 2 ? b1 : b0, vsreg);
+                vt_dpas<kN * j, kN>(j % 2 ? b1 : b0, pt);
+              }(),
+              ...);
+        }(std::make_integer_sequence<int, 32 / kN>{});
+      } else {
+        Blk4 vpl = v_pack<0, 0>(vr0, mask), vph = v_pack<0, 1>(vr1, mask);
+        auto pv_step = [&]<int BP>() {
+          Blk16 vta, vtb;
+          {
+            const uint32_t s4l = v_scale<BP, 0>(vscm),
+                           s4h = v_scale<BP, 1>(vscm);
+            if constexpr (BP < 3) {
+              Blk4 nl, nh;
+              v_bdpas_il<0, BP, 0>(vpl, vph, s4l, s4h, sel, vr0, mask, vta, nl);
+              order_fence();
+              v_bdpas_il<1, BP, 1>(vpl, vph, s4l, s4h, sel, vr1, mask, vtb, nh);
+              vpl = nl;
+              vph = nh;
+            } else {
+              v_bdpas<0>(vpl, vph, s4l, s4h, sel, vta);
+              order_fence();
+              v_bdpas<1>(vpl, vph, s4l, s4h, sel, vtb);
+            }
+            order_fence();
+          }
+          o_dpas_16<4 * BP, 0>(vta, pa0, pa1);
+          o_dpas_16<4 * BP + 1, 512>(vta, pa0, pa1);
+          o_dpas_16<4 * BP + 2, 0>(vtb, pa0, pa1);
+          o_dpas_16<4 * BP + 3, 512>(vtb, pa0, pa1);
+          order_fence();
+        };
+        pv_step.template operator()<0>();
+        pv_step.template operator()<1>();
+        pv_step.template operator()<2>();
+        pv_step.template operator()<3>();
+      }
     }
 
     const float inv = lsum > 0.0f ? (1.0f / lsum) : 0.0f;
-    store_all_out_16<HeadGroupNum, 0, HasGate>(P, sub, lane, inv, r0, kvh * HeadGroupNum);
+    if constexpr (VT)
+      store_out_t<HasGate>(P, lane, inv, r0, kvh * HeadGroupNum);
+    else
+      store_all_out_16<HeadGroupNum, 0, HasGate, /*PermD=*/true>(
+          P, sub, lane, inv, r0, kvh * HeadGroupNum);
   }
 
   auto get(sycl::ext::oneapi::experimental::properties_tag) const {
-    return sycl::ext::oneapi::experimental::properties{
-        sycl::ext::oneapi::experimental::sub_group_size<16>,
-        DEEPKLOX_GRF_PROP(512)};
+    if constexpr (VT)
+      return sycl::ext::oneapi::experimental::properties{
+          sycl::ext::oneapi::experimental::sub_group_size<16>,
+          DEEPKLOX_GRF_PROP(512),
+          sycl::ext::oneapi::experimental::work_group_scratch_size(
+              size_t(N_SG) * 8192)};
+    else
+      return sycl::ext::oneapi::experimental::properties{
+          sycl::ext::oneapi::experimental::sub_group_size<16>,
+          DEEPKLOX_GRF_PROP(512)};
   }
 };
 
@@ -1496,14 +2330,21 @@ struct Prefill1RowSkipUnionKernel {
     const uint32_t lane = sub.get_local_id()[0];
     const uint32_t gid = uint32_t(it.get_group(0)) * uint32_t(N_SG) + sg;
     const uint32_t total = uint32_t(P.rows) * uint32_t(P.num_kv_heads);
-    if (gid >= total) return;
+    const uint32_t stride = uint32_t(it.get_group_range(0)) * uint32_t(N_SG);
+    o_decl<HeadGroupNum>();
+    for (uint32_t g = gid; g < total; g += stride)
+      attend_row(sub, lane, g);
+  }
 
+  Q4B_INLINE void attend_row(const sycl::sub_group &sub, uint32_t lane,
+                             uint32_t gid) const {
     const int row = int(gid / uint32_t(P.num_kv_heads));
     if (pair_union_len[row >> 1] > 0) return;
 
     const int kvh = int(gid - uint32_t(row) * uint32_t(P.num_kv_heads));
     float ref = 0.0f, lsum = 0.0f;
-    attend_tiles_bdpas<HeadGroupNum, /*Blocks=*/true>(P, sub, lane, row, kvh, 0, 1, ref, lsum);
+    attend_tiles_bdpas<HeadGroupNum, /*Blocks=*/true, /*DeclareO=*/false>(
+        P, sub, lane, row, kvh, 0, 1, ref, lsum);
     const float inv = lsum > 0.0f ? (1.0f / lsum) : 0.0f;
     const int head0 = kvh * HeadGroupNum;
     uint16_t *op = reinterpret_cast<uint16_t *>(P.o_ptr) +
@@ -2319,7 +3160,25 @@ inline void launch_prefill_union_bdpas(const QsaSparseAttnBlockParams &bp) {
     const uint32_t wgs = (total + uint32_t(N_SG) - 1u) / uint32_t(N_SG);
     const sycl::nd_range<1> rng(sycl::range<1>(size_t(wgs) * size_t(N_SG) * 16),
                                 sycl::range<1>(size_t(N_SG) * 16));
-    if (bp.g_ptr != nullptr) {
+    // The V^T kernel stores O rows as 32 B blocks.
+    const bool rows_aligned =
+        reinterpret_cast<uintptr_t>(bp.o_ptr) % 32 == 0 && bp.so_n % 16 == 0 &&
+        bp.so_h % 16 == 0 &&
+        (bp.g_ptr == nullptr ||
+         (reinterpret_cast<uintptr_t>(bp.g_ptr) % 32 == 0 &&
+          bp.sg_n % 16 == 0 && bp.sg_h % 16 == 0));
+    if (rows_aligned) {
+      if (bp.g_ptr != nullptr)
+        deepklox::nd_launch(
+            queue, rng,
+            PrefillUnionOnlyKernel<HeadGroupNum, true, N_SG, true>{
+                bp, union_buf, pair_len});
+      else
+        deepklox::nd_launch(
+            queue, rng,
+            PrefillUnionOnlyKernel<HeadGroupNum, false, N_SG, true>{
+                bp, union_buf, pair_len});
+    } else if (bp.g_ptr != nullptr) {
       deepklox::nd_launch(
           queue, rng,
           PrefillUnionOnlyKernel<HeadGroupNum, true, N_SG>{bp, union_buf, pair_len});
@@ -2331,8 +3190,10 @@ inline void launch_prefill_union_bdpas(const QsaSparseAttnBlockParams &bp) {
   }
   // Stage 3: Pure 1-row fallback for non-union pairs (0 SLM, 0 ICACHE_MISS)
   {
+    // Grid-strided: most rows usually take the union path and exit at once.
     const uint32_t total = uint32_t(bp.rows) * uint32_t(bp.num_kv_heads);
-    const uint32_t wgs = (total + uint32_t(N_SG) - 1u) / uint32_t(N_SG);
+    const uint32_t wgs =
+        std::min((total + uint32_t(N_SG) - 1u) / uint32_t(N_SG), 512u);
     const sycl::nd_range<1> rng(sycl::range<1>(size_t(wgs) * size_t(N_SG) * 16),
                                 sycl::range<1>(size_t(N_SG) * 16));
     deepklox::nd_launch(

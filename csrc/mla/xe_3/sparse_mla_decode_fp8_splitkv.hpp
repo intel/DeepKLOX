@@ -24,7 +24,8 @@ void launch_chunk(const XPUSparseDecodeAttnFwdParams& params) {
     const sycl::event attention_event =
         submit_sparse_mla_decode_fp8_v1_splitkv_attention<
             D_QK, HAVE_TOPK_LENGTH, MODEL_TYPE>(params);
-    if constexpr (MODEL_TYPE == ModelType::V41
+    if constexpr (MODEL_TYPE == ModelType::V4
+                      || MODEL_TYPE == ModelType::V41
                       || MODEL_TYPE == ModelType::V32_NO_ROPE_RAW) {
         submit_decode_split_reduce(params, attention_event);
     } else {

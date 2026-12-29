@@ -2,7 +2,7 @@
  * Copyright (C) 2026 Intel Corporation, All rights reserved.
  * SPDX-License-Identifier: BSD-3-Clause
  **************************************************************************************************/
-#include <torch/extension.h>
+#include <torch/types.h>
 
 #include <cmath>
 #include <limits>
@@ -34,9 +34,9 @@ FmhaFwdStride tensor_stride(
     int batch_dim) {
     int const elements = elements_per_storage_unit(tensor);
     return {
-        static_cast<int>(tensor.stride(seq_dim)) * elements,
-        static_cast<int>(tensor.stride(head_dim)) * elements,
-        batch_dim < 0 ? 0 : static_cast<int>(tensor.stride(batch_dim)) * elements};
+        tensor.stride(seq_dim) * elements,
+        tensor.stride(head_dim) * elements,
+        batch_dim < 0 ? 0 : tensor.stride(batch_dim) * elements};
 }
 
 // Page stride of a [num_pages, page_size, heads, dim] cache in whole pages, 0 if not a multiple.
@@ -241,18 +241,10 @@ __attribute__((visibility("hidden"))) void dispatch_mha_xe3_prefill_dtypes(
     fwd_args.k = args.k_cache;
     fwd_args.v = args.v_cache;
     fwd_args.o = args.out;
-    fwd_args.stride_q = {static_cast<int>(args.q_stride_seq),
-                         static_cast<int>(args.q_stride_heads),
-                         static_cast<int>(args.q_stride_batch)};
-    fwd_args.stride_k = {static_cast<int>(args.k_stride_seq),
-                         static_cast<int>(args.k_stride_heads),
-                         is_paged ? 0 : static_cast<int>(args.k_stride_page)};
-    fwd_args.stride_v = {static_cast<int>(args.v_stride_seq),
-                         static_cast<int>(args.v_stride_heads),
-                         is_paged ? 0 : static_cast<int>(args.v_stride_page)};
-    fwd_args.stride_o = {static_cast<int>(args.o_stride_seq),
-                         static_cast<int>(args.o_stride_heads),
-                         static_cast<int>(args.o_stride_batch)};
+    fwd_args.stride_q = {args.q_stride_seq, args.q_stride_heads, args.q_stride_batch};
+    fwd_args.stride_k = {args.k_stride_seq, args.k_stride_heads, is_paged ? 0 : args.k_stride_page};
+    fwd_args.stride_v = {args.v_stride_seq, args.v_stride_heads, is_paged ? 0 : args.v_stride_page};
+    fwd_args.stride_o = {args.o_stride_seq, args.o_stride_heads, args.o_stride_batch};
     fwd_args.descale_q = static_cast<float const*>(q_scale_is_block ? nullptr : args.q_scale);
     fwd_args.fast_exp = args.fast_exp;
     fwd_args.descale_k = static_cast<float const*>(k_scale_is_block ? nullptr : args.k_scale);
@@ -477,10 +469,9 @@ void mha_xe3_prefill_interface(
         (is_varlen_q == is_varlen_k &&
          valid_cu_seqlens(cu_seqlens_q) &&
          kv_lengths_valid);
-    auto valid_scale_layout = [&](const std::optional<at::Tensor>& scale, bool is_block) {
+    auto valid_scale_layout = [](const std::optional<at::Tensor>& scale, bool is_block) {
         return !scale.has_value() || is_block ||
-            (scale->numel() == 1 &&
-             scale->scalar_type() == at::ScalarType::Float);
+            (scale->numel() == 1 && scale->scalar_type() == at::ScalarType::Float);
     };
     bool const scale_layout_valid = valid_scale_layout(q_scale, q_scale_is_block) &&
         valid_scale_layout(k_scale, k_scale_is_block) &&
@@ -589,10 +580,6 @@ void mha_xe3_prefill_interface(
          q.scalar_type() == at::ScalarType::Float8_e4m3fn);
     params.q_scale_per_token_per_head =
         is_fp8_q && q_scale.has_value() && q_scale->dim() >= 2;
-    if (params.q_scale_per_token_per_head) {
-        params.q_scale_head_stride = static_cast<int>(q_scale->stride(1));
-        params.q_scale_batch_stride = static_cast<int>(q_scale->stride(0));
-    }
     bool const is_lse = false;
     // The DISPATCH_* macros only run their "not built" / "unsupported" checks here.
     int dispatch_head_dim = 0;

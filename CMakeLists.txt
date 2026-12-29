@@ -12,14 +12,12 @@ endif()
 foreach(_required
         DEEPKLOX_OUTPUT_DIR
         DEEPKLOX_SOURCE_MANIFEST
-        DEEPKLOX_PYTHON_EXECUTABLE
-        DEEPKLOX_PYTHON_INCLUDE_DIRS
-        DEEPKLOX_EXTENSION_SUFFIX
         DEEPKLOX_TORCH_LIB_DIR
         DEEPKLOX_SYCL_HOME
         DEEPKLOX_SYCL_TLA_DIR
         DEEPKLOX_CXX11_ABI
         DEEPKLOX_COMPILE_JOBS
+        DEEPKLOX_HEAVY_COMPILE_JOBS
         DEEPKLOX_PARALLEL_LINKS
         DEEPKLOX_LINK_JOBS
         DEEPKLOX_GRF_SIZE
@@ -43,6 +41,12 @@ set_property(
   GLOBAL PROPERTY JOB_POOLS
                   deepklox_compile=${DEEPKLOX_COMPILE_JOBS}
                   deepklox_link=${DEEPKLOX_PARALLEL_LINKS})
+set(DEEPKLOX_HEAVY_COMPILE_POOL deepklox_compile)
+if(DEEPKLOX_HEAVY_COMPILE_JOBS GREATER 0)
+  set_property(GLOBAL APPEND PROPERTY JOB_POOLS
+                                      deepklox_heavy_compile=${DEEPKLOX_HEAVY_COMPILE_JOBS})
+  set(DEEPKLOX_HEAVY_COMPILE_POOL deepklox_heavy_compile)
+endif()
 # DEEPKLOX_MHA_COMPILE_TIERS lists the non-empty MHA kernel tiers (source manifest).
 # DEEPKLOX_MHA_HEAVY_JOBS=0 compiles the heavy tier in the light pool.
 if(DEEPKLOX_MHA_COMPILE_TIERS)
@@ -55,9 +59,6 @@ if(DEEPKLOX_MHA_COMPILE_TIERS)
     set(DEEPKLOX_MHA_HEAVY_POOL deepklox_mha_heavy)
   endif()
 endif()
-
-set(Python_EXECUTABLE "${DEEPKLOX_PYTHON_EXECUTABLE}")
-find_package(Python REQUIRED COMPONENTS Interpreter Development.Module)
 
 set(DEEPKLOX_COMMON_INCLUDE_DIRS
     "${CMAKE_CURRENT_SOURCE_DIR}/build/generated"
@@ -72,7 +73,6 @@ set(DEEPKLOX_COMMON_INCLUDE_DIRS
     "${DEEPKLOX_SYCL_TLA_DIR}/examples"
     "${DEEPKLOX_SYCL_TLA_DIR}/examples/common"
     ${DEEPKLOX_TORCH_INCLUDE_DIRS}
-    ${DEEPKLOX_PYTHON_INCLUDE_DIRS}
     "${DEEPKLOX_SYCL_HOME}/include"
     "${DEEPKLOX_SYCL_HOME}/include/sycl")
 
@@ -102,7 +102,6 @@ deepklox_find_library(DEEPKLOX_LIB_C10_XPU c10_xpu)
 deepklox_find_library(DEEPKLOX_LIB_TORCH torch)
 deepklox_find_library(DEEPKLOX_LIB_TORCH_CPU torch_cpu)
 deepklox_find_library(DEEPKLOX_LIB_TORCH_XPU torch_xpu)
-deepklox_find_library(DEEPKLOX_LIB_TORCH_PYTHON torch_python)
 deepklox_find_library(DEEPKLOX_LIB_SYCL sycl)
 
 set(DEEPKLOX_RUNTIME_LIBRARIES
@@ -132,9 +131,7 @@ function(deepklox_configure_common target)
   target_compile_definitions(
     ${target}
     PRIVATE ${DEEPKLOX_COMPILE_DEFINITIONS}
-            TORCH_API_INCLUDE_EXTENSION_H
-          TORCH_EXTENSION_NAME=_C
-          _GLIBCXX_USE_CXX11_ABI=${DEEPKLOX_CXX11_ABI})
+            _GLIBCXX_USE_CXX11_ABI=${DEEPKLOX_CXX11_ABI})
   target_compile_options(
     ${target}
     PRIVATE -O3 -DNDEBUG -g0 -ftemplate-backtrace-limit=0
@@ -147,16 +144,18 @@ set(DEEPKLOX_FAMILY_TARGETS)
 function(deepklox_add_family family)
   string(TOUPPER "${family}" _family_upper)
   set(_sycl_var "DEEPKLOX_${_family_upper}_SYCL_SOURCES")
+  set(_heavy_sycl_var "DEEPKLOX_${_family_upper}_HEAVY_SYCL_SOURCES")
   set(_host_var "DEEPKLOX_${_family_upper}_HOST_SOURCES")
   set(_tiers)
   if(family STREQUAL "mha")
     set(_tiers ${DEEPKLOX_MHA_COMPILE_TIERS})
   endif()
-  if("${${_sycl_var}}" STREQUAL "" AND "${${_host_var}}" STREQUAL "" AND NOT _tiers)
+  if("${${_sycl_var}}" STREQUAL "" AND "${${_heavy_sycl_var}}" STREQUAL "" AND "${${_host_var}}" STREQUAL "" AND NOT _tiers)
     return()
   endif()
 
   deepklox_resolve_sources(_sycl_sources ${${_sycl_var}})
+  deepklox_resolve_sources(_heavy_sycl_sources ${${_heavy_sycl_var}})
   deepklox_resolve_sources(_host_sources ${${_host_var}})
   set(_target "deepklox_${family}")
   set(_family_include_dirs ${DEEPKLOX_${_family_upper}_INCLUDE_DIRS})
@@ -167,9 +166,24 @@ function(deepklox_add_family family)
     target_include_directories(${_target}_host PRIVATE ${_family_include_dirs})
   endif()
 
+  if(_heavy_sycl_sources)
+    add_library(${_target}_heavy_compile OBJECT ${_heavy_sycl_sources})
+    deepklox_configure_common(${_target}_heavy_compile)
+    target_include_directories(${_target}_heavy_compile PRIVATE ${_family_include_dirs})
+    target_compile_options(
+      ${_target}_heavy_compile
+      PRIVATE -fsycl
+              -fsycl-targets=spir64_gen
+              -fno-sycl-instrument-device-code)
+    set_property(TARGET ${_target}_heavy_compile PROPERTY JOB_POOL_COMPILE ${DEEPKLOX_HEAVY_COMPILE_POOL})
+  endif()
+
   add_library(${_target} SHARED ${_sycl_sources})
   if(_host_sources)
     target_sources(${_target} PRIVATE $<TARGET_OBJECTS:${_target}_host>)
+  endif()
+  if(_heavy_sycl_sources)
+    target_sources(${_target} PRIVATE $<TARGET_OBJECTS:${_target}_heavy_compile>)
   endif()
   deepklox_configure_common(${_target})
   target_include_directories(${_target} PRIVATE ${_family_include_dirs})
@@ -255,24 +269,32 @@ if(_mha_kernel_objects)
     if(TARGET ${_target}_host)
       add_dependencies(${_target}_host deepklox_mha_kernels)
     endif()
+    if(TARGET ${_target}_heavy_compile)
+      add_dependencies(${_target}_heavy_compile deepklox_mha_kernels)
+    endif()
   endforeach()
 endif()
 
-add_library(_C MODULE "${CMAKE_CURRENT_SOURCE_DIR}/csrc/flash_api.cpp")
-deepklox_configure_common(_C)
+if(TARGET deepklox_mha)
+  # Rotate acc0..acc7 across the mad -> math.exp pairs in the Xe3p FP8 Q16xK64
+  # softmax ring so IGC does not serialize all exp inputs through acc0.
+  target_link_options(
+    deepklox_mha PRIVATE
+    -Xs "-options \"-igc_opts 'VISAOptions=-roundRobinAccSub'\"")
+endif()
+
+add_library(deepklox_ops SHARED csrc/torch_bindings.cpp)
+deepklox_configure_common(deepklox_ops)
 target_link_libraries(
-  _C PRIVATE ${DEEPKLOX_FAMILY_TARGETS} ${DEEPKLOX_RUNTIME_LIBRARIES}
-             ${DEEPKLOX_LIB_TORCH_PYTHON})
+  deepklox_ops PRIVATE ${DEEPKLOX_FAMILY_TARGETS} ${DEEPKLOX_RUNTIME_LIBRARIES})
 set_target_properties(
-  _C
-  PROPERTIES PREFIX ""
-             SUFFIX "${DEEPKLOX_EXTENSION_SUFFIX}"
-             LIBRARY_OUTPUT_DIRECTORY "${DEEPKLOX_OUTPUT_DIR}"
+  deepklox_ops
+  PROPERTIES LIBRARY_OUTPUT_DIRECTORY "${DEEPKLOX_OUTPUT_DIR}"
              BUILD_RPATH "$ORIGIN"
              INSTALL_RPATH "$ORIGIN"
              JOB_POOL_LINK deepklox_link)
 
-add_custom_target(deepklox_all DEPENDS _C ${DEEPKLOX_FAMILY_TARGETS})
+add_custom_target(deepklox_all DEPENDS deepklox_ops ${DEEPKLOX_FAMILY_TARGETS})
 
 message(STATUS "DeepKLOX family targets: ${DEEPKLOX_FAMILY_TARGETS}")
 message(STATUS "DeepKLOX output directory: ${DEEPKLOX_OUTPUT_DIR}")

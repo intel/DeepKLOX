@@ -68,9 +68,10 @@ using GreedyBucket = std::integral_constant<TileId, Id>;
 // scales_ahead, peel_first_ktile). WorkStealing: the atomic tile handout (All only). Tiles: the
 // launch's GreedyTiles. weights_k: B's K as stored (stored_b_k(K)). M_uniform: the shared M of a
 // uniform-M launch. kBias adds the [num_experts, N] Bias (MoeBias: fp32, bf16 or fp16) to
-// every output in the fp32 epilogue; without it Bias is not read. The element types come from
+// every output in the fp32 epilogue; without it Bias is not read. MoeSiluMxQuantActivation
+// stores D MX quantized to quant_args (MoeGateUpQuantArgs). The element types come from
 // the pointers.
-template <GreedyKind KKind, bool NoMid, bool WorkStealing, bool kBias, class Mainloop, class DeferStore,
+template <GreedyKind KKind, bool NoMid, int32_t TallMidM, bool WorkStealing, bool kBias, class Mainloop, class DeferStore,
           class GmemTiledCopyA, class GmemTiledCopyB, class GmemTiledCopyD,
           class LayoutA, class LayoutB, class LayoutD, class Tiles, class Activation = MoeNoActivation,
           typename ElementA, typename ElementB, typename ElementS, typename ElementD>
@@ -80,13 +81,13 @@ MoEGEMMGreedy(const ElementA *Activations, const ElementB *Weights,
               ElementD *Outputs, const int32_t *M_per_expert,
               const int32_t num_experts, const int32_t N, const int32_t K,
               const int32_t weights_k, const int32_t GroupN, const int32_t GroupK,
-              const int32_t M_uniform, const MidMask mid_mask,
+              const int32_t M_uniform, const int32_t mid_max_m,
               const bool use_decode_plan, int32_t *scratch,
               const GreedyDivmods host_divmods, const GreedySchedule schedule,
               const bool fp16_scales,     // INT4 x INT8: see MoeScaleSource
-              const MoeBias Bias = {}) {
+              const MoeBias Bias = {}, const MoeGateUpQuantArgs quant_args = {}) {
   constexpr bool kScaled = !kMoePlainMainloop<Mainloop>;
-  using Grid = GreedyGrid<KKind, NoMid, kGreedyEqualSplitFor<ElementA, ElementB>, Tiles>;
+  using Grid = GreedyGrid<KKind, NoMid, TallMidM, kGreedyEqualSplitFor<ElementA, ElementB>, Tiles>;
   // The Tiny kernel sizes the scale surfaces from the tiny tile (its BLK_N, BLK_K or SG layout
   // may differ from the large tile's, e.g. tiny N=256 SG_4x8 or BigK tiny K=256); every other
   // kernel from the large.
@@ -98,7 +99,7 @@ MoEGEMMGreedy(const ElementA *Activations, const ElementB *Weights,
                                         /*TrustHostDivmods=*/kScaled>;
 
   const Scales expert_scales(ScalesA, ScalesB, N, K, GroupN, GroupK, fp16_scales);
-  Scheduler scheduler(M_per_expert, num_experts, N, K, M_uniform, mid_mask, use_decode_plan, scratch,
+  Scheduler scheduler(M_per_expert, num_experts, N, K, M_uniform, mid_max_m, use_decode_plan, scratch,
                       host_divmods, schedule, expert_scales.a_block);
 
   // The current expert's operands.
@@ -133,6 +134,12 @@ MoEGEMMGreedy(const ElementA *Activations, const ElementB *Weights,
   auto D = make_D(0, M_uniform);
   auto scales = expert_scales.operands(0, 0, M_uniform, 0);
   cute::conditional_t<kBias, MoeBias, MoeNoBias> bias{};
+  MoeGateUpQuant quant{};
+  if constexpr (kMoeQuantOut<Activation> && Tiles::kQuantStageWords > 0) {
+    quant.stage = reinterpret_cast<float *>(
+        scratch + greedy_quant_stage_offset(greedy_scratch_words(
+                      num_experts, use_decode_plan, use_decode_plan && schedule.mix_hot_rows > 0, WorkStealing)));
+  }
   // A bias kernel stores D after its epilogue, where the bias is added: the host runs it as
   // MoeDeferStoreOff (select_kernel, launch_kernel_kind).
   static_assert(!kBias || (!DeferStore::enabled && !DeferStore::in_place && !DeferStore::scales_ahead),
@@ -160,6 +167,9 @@ MoEGEMMGreedy(const ElementA *Activations, const ElementB *Weights,
       scales = expert_scales.operands(work.expert, work.scale_a_offset, work.rows, work.row_offset);
       if constexpr (kBias) {
         bias = Bias.row(work.expert, N);
+      }
+      if constexpr (kMoeQuantOut<Activation>) {
+        quant.select_expert<ElementA>(quant_args, num_experts, work.expert, work.row_offset, output_n);
       }
     }
 
@@ -200,12 +210,12 @@ MoEGEMMGreedy(const ElementA *Activations, const ElementB *Weights,
           if (a_rows > work.rows) {
             moe_mainloop<GmemTiledCopyA, GmemTiledCopyB, TileCopyD, Mainloop, TilePolicy, Activation>(
                 make_A(work.row_offset, a_rows), B, scales, D, tile_coord, TileMma{}, store, bias,
-                schedule.store_spins);
+                schedule.store_spins, {}, quant);
             return;
           }
         }
         moe_mainloop<GmemTiledCopyA, GmemTiledCopyB, TileCopyD, Mainloop, TilePolicy, Activation>(
-            A, B, scales, D, tile_coord, TileMma{}, store, bias, schedule.store_spins);
+            A, B, scales, D, tile_coord, TileMma{}, store, bias, schedule.store_spins, {}, quant);
       }
     };
 

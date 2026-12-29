@@ -11,7 +11,7 @@
  * Parameter conventions follow FlashInfer's gdn_decode.py.
  ******************************************************************************/
 
-#include <torch/extension.h>
+#include <torch/types.h>
 #include <ATen/xpu/XPUContext.h>
 #include <cmath>
 #include <limits>
@@ -20,15 +20,11 @@
 #include "../namespace_config.h"
 #include "../flash_common_xpu.hpp"
 #include "../utils.h"
+#include "gdn_host_checks.h"
 #include "gdn_interface.h"
 #include "xe_3/gdn_decode_xe3.h"
 
 namespace FLASH_NAMESPACE {
-
-static int gdn_dim_i32(int64_t v, const char* what) {
-    TORCH_CHECK(v <= std::numeric_limits<int32_t>::max(), "gdn: ", what, " exceeds int32 range");
-    return static_cast<int>(v);
-}
 
 // ============================================================================
 // Helper: validate common decode inputs (q, k, v, A_log, a, dt_bias, b)
@@ -83,18 +79,12 @@ static void validate_decode_inputs(
         // A_log / dt_bias are tiny per-head vectors ([HV]); accept float32,
         // float16 or bfloat16 and upcast to float32 in the wrapper so the
         // caller does not have to pre-cast them every step.
-        TORCH_CHECK(A_log_t.scalar_type() == at::kFloat ||
-                        A_log_t.scalar_type() == at::kHalf ||
-                        A_log_t.scalar_type() == at::kBFloat16,
-                    "A_log must be float32, float16, or bfloat16");
+        check_gate_param_dtype(A_log_t, "A_log");
         TORCH_CHECK(A_log_t.dim() == 1 && A_log_t.size(0) == HV,
                     "A_log must be 1D [HV=", HV, "], got ", A_log_t.sizes());
         TORCH_CHECK(dt_bias_t.dim() == 1 && dt_bias_t.size(0) == HV,
                     "dt_bias must be 1D [HV=", HV, "], got ", dt_bias_t.sizes());
-        TORCH_CHECK(dt_bias_t.scalar_type() == at::kFloat ||
-                        dt_bias_t.scalar_type() == at::kHalf ||
-                        dt_bias_t.scalar_type() == at::kBFloat16,
-                    "dt_bias must be float32, float16, or bfloat16");
+        check_gate_param_dtype(dt_bias_t, "dt_bias");
         TORCH_CHECK(A_log_t.is_contiguous(), "A_log must be contiguous");
         TORCH_CHECK(dt_bias_t.is_contiguous(), "dt_bias must be contiguous");
         TORCH_CHECK(a.scalar_type() == q_type, "a must have same dtype as q");
@@ -346,6 +336,115 @@ gated_delta_rule_decode(
 
 
 // ============================================================================
+// Conv + decode: gated_delta_rule_decode_with_conv
+// ============================================================================
+
+std::vector<at::Tensor>
+gated_delta_rule_decode_with_conv(
+    const at::Tensor &x,                                 // [B, dim] or [B, 1, dim]
+    const at::Tensor &weight,                            // [dim, conv_width]
+    const std::optional<at::Tensor> &bias,               // [dim]
+    const std::string &activation,
+    at::Tensor &conv_state,                              // [pool, dim, conv_width - 1], rolled in place
+    const at::Tensor &A_log,                             // [HV]
+    const at::Tensor &a,                                 // [B, 1, HV]
+    const at::Tensor &dt_bias,                           // [HV]
+    const at::Tensor &b,                                 // [B, 1, HV]
+    at::Tensor &initial_state,                           // [pool, HV, V, K], updated in place
+    const at::Tensor &cache_indices,                     // [B], int32: slot of both pools
+    const std::optional<at::Tensor> &out_,               // [B, 1, HV, V]
+    int64_t num_k_heads,
+    int64_t num_v_heads,
+    int64_t head_k_dim,
+    int64_t head_v_dim,
+    double scale,                                        // 0 selects 1 / sqrt(K)
+    const std::optional<at::Tensor> &weight_tap_major    // [conv_width, dim]
+) {
+    // cache_indices: -1 or distinct slots in [0, pool); read on the device, so not checked here.
+    const c10::DeviceGuard device_guard(x.device());
+    TORCH_CHECK(x.is_xpu() && is_xe3p_arch(x.device().index()),
+                "gated_delta_rule_decode_with_conv: requires an Xe3P (CRI) device");
+    check_same_device("gated_delta_rule_decode_with_conv", x,
+                      {&weight, &conv_state, &A_log, &a, &dt_bias, &b, &initial_state,
+                       &cache_indices},
+                      {&bias, &out_, &weight_tap_major});
+    TORCH_CHECK(x.dim() == 2 || (x.dim() == 3 && x.size(1) == 1),
+                "x must be [B, dim] or [B, 1, dim], got ", x.sizes());
+    const int64_t B_val = x.size(0);
+    const int64_t H = num_k_heads, HV = num_v_heads;
+    const int64_t K_val = head_k_dim, V_val = head_v_dim;
+    const auto x_2d = x.view({B_val, x.size(-1)});
+
+    at::Tensor output;
+    if (out_.has_value()) {
+        output = out_.value();
+        CHECK_DEVICE(output);
+        CHECK_SHAPE(output, B_val, 1, HV, V_val);
+        TORCH_CHECK(output.scalar_type() == x.scalar_type(), "output must have x's dtype");
+        TORCH_CHECK(output.is_contiguous(), "output must be contiguous");
+        TORCH_CHECK(!output.is_alias_of(x) && !output.is_alias_of(conv_state) &&
+                        !output.is_alias_of(initial_state),
+                    "output must not share storage with x, conv_state or initial_state");
+    } else {
+        output = torch::empty({B_val, 1, HV, V_val}, x.options());
+    }
+    const float _scale = (scale != 0.0) ? static_cast<float>(scale)
+                                        : 1.0f / std::sqrt(static_cast<float>(K_val));
+
+    // The conv rolls conv_state before the decode runs: check here what only the decode checks.
+    TORCH_CHECK(H > 0 && HV > 0 && HV % H == 0,
+                "num_k_heads and num_v_heads must be positive and num_v_heads divisible by "
+                "num_k_heads, got ", H, " and ", HV);
+    CHECK_DEVICE(initial_state);
+    CHECK_DEVICE(a);
+    CHECK_DEVICE(b);
+    CHECK_DEVICE(A_log);
+    CHECK_DEVICE(dt_bias);
+    TORCH_CHECK(K_val == 32 || K_val == 64 || K_val == 128,
+                "head_k_dim must be 32, 64 or 128, got ", K_val);
+    TORCH_CHECK(scale >= 0.0, "scale must be >= 0 (0 selects 1 / sqrt(head_k_dim)), got ",
+                scale);
+    TORCH_CHECK(initial_state.dim() == 4, "initial_state must be [pool, HV, V, K]");
+    CHECK_SHAPE(initial_state, initial_state.size(0), HV, V_val, K_val);
+    TORCH_CHECK(conv_state.dim() == 3 && conv_state.size(0) == initial_state.size(0),
+                "conv_state and initial_state must be pools of the same size");
+    check_state_pool_layout(initial_state, V_val, K_val);
+    TORCH_CHECK(initial_state.stride(0) >= HV * V_val * K_val,
+                "initial_state slots must not overlap");
+    TORCH_CHECK(initial_state.scalar_type() == at::kFloat ||
+                    initial_state.scalar_type() == at::kBFloat16,
+                "initial_state must be float32 or bfloat16");
+    CHECK_SHAPE(a, B_val, 1, HV);
+    CHECK_SHAPE(b, B_val, 1, HV);
+    TORCH_CHECK(a.scalar_type() == x.scalar_type() && b.scalar_type() == x.scalar_type(),
+                "a and b must have x's dtype");
+    TORCH_CHECK(a.is_contiguous() && b.is_contiguous(), "a and b must be contiguous");
+    TORCH_CHECK(A_log.dim() == 1 && A_log.size(0) == HV && A_log.is_contiguous() &&
+                    dt_bias.dim() == 1 && dt_bias.size(0) == HV && dt_bias.is_contiguous(),
+                "A_log and dt_bias must be contiguous [HV=", HV, "]");
+    const auto gate_param_dtype = [](const at::Tensor &t) {
+        return t.scalar_type() == at::kFloat || t.scalar_type() == at::kHalf ||
+            t.scalar_type() == at::kBFloat16;
+    };
+    TORCH_CHECK(gate_param_dtype(A_log) && gate_param_dtype(dt_bias),
+                "A_log and dt_bias must be float32, float16 or bfloat16");
+    std::optional<at::Tensor> indices = cache_indices;
+    auto qkv = causal_conv1d_update(
+        x_2d, conv_state, weight, bias, activation, indices, std::nullopt,
+        std::nullopt, /*apply_qkv_split=*/true, H, H, HV, K_val, K_val, V_val,
+        /*apply_l2norm=*/false, 1e-6, weight_tap_major);
+    if (B_val == 0) return {output};  // the decode rejects B = 0
+    std::optional<at::Tensor> no_state, A_log_o = A_log, dt_bias_o = dt_bias;
+    std::optional<at::Tensor> out_o = output, pool = initial_state, none;
+    gated_delta_rule_decode(
+        qkv[0], qkv[1], qkv[2], no_state, A_log_o, a, dt_bias_o, b, out_o, pool,
+        indices, none, _scale, /*use_qk_l2norm=*/true,
+        /*use_fused_gated_rmsnorm=*/false, none, none, 1e-5, "silu");
+    return {output};
+}
+
+
+// ============================================================================
 // MTP Decode: gated_delta_rule_mtp
 // ============================================================================
 
@@ -410,7 +509,7 @@ gated_delta_rule_mtp(
                     "cu_seqlens must be 1D [num_seqs + 1]");
         TORCH_CHECK(cs.scalar_type() == at::kInt || cs.scalar_type() == at::kLong,
                     "cu_seqlens must be int32 or int64");
-        B_val = static_cast<int>(cs.size(0)) - 1;
+        B_val = gdn_dim_i32(cs.size(0) - 1, "B_val");
         TORCH_CHECK(q.dim() == 4 && q.size(0) == 1,
                     "varlen q must be packed [1, total, H, K]");
         T_val = gdn_dim_i32(q.size(1), "T_val");

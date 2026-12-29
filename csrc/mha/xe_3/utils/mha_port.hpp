@@ -34,6 +34,16 @@
 
 namespace MHA_NAMESPACE {
 
+inline c10::DeviceIndex queue_device_index(sycl::queue const& queue) {
+  sycl::device const device = queue.get_device();
+  for (c10::DeviceIndex index = 0; index < c10::xpu::device_count(); ++index) {
+    if (c10::xpu::get_raw_device(index) == device) {
+      return index;
+    }
+  }
+  return -1;
+}
+
 // Uninitialized device memory for `count` elements of T on the device `queue` targets, taken
 // from the framework allocator (PyTorch: at::empty on the XPU caching allocator). Released on
 // the next reset() or on destruction without waiting: the caching allocator only hands the block
@@ -42,8 +52,10 @@ template <class T>
 class DeviceBuffer {
 public:
   void reset(sycl::queue const& queue, size_t count) {
+    auto const index = queue_device_index(queue);
+    TORCH_CHECK(index >= 0, "MHA: the queue's device is not a PyTorch XPU device");
     storage_ = at::empty({static_cast<int64_t>(count * sizeof(T))},
-                         at::TensorOptions().dtype(at::kByte).device(at::kXPU, device_index(queue)));
+                         at::TensorOptions().dtype(at::kByte).device(at::kXPU, index));
   }
 
   // Copies `count` host elements to the start of the buffer; returns once `src` may be reused.
@@ -71,16 +83,6 @@ public:
   size_t size() const { return storage_.defined() ? storage_.numel() / sizeof(T) : 0; }
 
 private:
-  static c10::DeviceIndex device_index(sycl::queue const& queue) {
-    sycl::device const device = queue.get_device();
-    for (c10::DeviceIndex i = 0; i < c10::xpu::device_count(); ++i) {
-      if (c10::xpu::get_raw_device(i) == device) {
-        return i;
-      }
-    }
-    TORCH_CHECK(false, "MHA: the queue's device is not a PyTorch XPU device");
-  }
-
   at::Tensor storage_;
 };
 

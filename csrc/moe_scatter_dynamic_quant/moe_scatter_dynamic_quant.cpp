@@ -9,7 +9,7 @@
 #include <ATen/ATen.h>
 #include <ATen/core/Tensor.h>
 
-#include <torch/extension.h>
+#include <torch/torch.h>
 #include <c10/util/Float8_e4m3fn.h>
 #include <c10/xpu/XPUStream.h>
 #include <c10/core/DeviceGuard.h>
@@ -210,13 +210,13 @@ static sycl::event compact_slots_subgroup_scan(
 
 template <typename T_in, typename T_out>
 void moe_scatter_dynamic_quant_impl(
-    torch::Tensor& selected_experts,
-    torch::Tensor& moe_weights,
+    const torch::Tensor& selected_experts,
+    const torch::Tensor& moe_weights,
     torch::Tensor& token_to_scatter_offset,
     torch::Tensor& experts_token_count,
     torch::Tensor& experts_token_start,
-    torch::Tensor& hidden_states,
-    torch::Tensor& experts_smooth_scale,
+    const torch::Tensor& hidden_states,
+    const torch::Tensor& experts_smooth_scale,
     torch::Tensor& scatter_tokens,
     torch::Tensor& scatter_per_token_scale,
     torch::Tensor& scatter_tokens_offset,
@@ -241,7 +241,7 @@ void moe_scatter_dynamic_quant_impl(
 
     constexpr float quant_max = QuantMax<T_out>::value;
 
-    auto selected_experts_ptr = selected_experts.data_ptr<int32_t>();
+    const auto selected_experts_ptr = selected_experts.const_data_ptr<int32_t>();
     auto ext_tokens_cnt_ptr = experts_token_count.data_ptr<int32_t>();
     auto ext_tokens_start_ptr = experts_token_start.data_ptr<int32_t>();
     auto token_to_scatter_offset_ptr =
@@ -711,13 +711,13 @@ void moe_scatter_dynamic_quant_impl(
     }
 
 void moe_scatter_dynamic_quant(
-    torch::Tensor& selected_experts,
-    torch::Tensor& moe_weights,
+    const torch::Tensor& selected_experts,
+    const torch::Tensor& moe_weights,
     torch::Tensor& token_to_scatter_offset,
     torch::Tensor& experts_token_count,
     torch::Tensor& experts_token_start,
-    torch::Tensor& hidden_states,
-    torch::Tensor& experts_smooth_scale,
+    const torch::Tensor& hidden_states,
+    const torch::Tensor& experts_smooth_scale,
     torch::Tensor& scatter_tokens,
     torch::Tensor& scatter_per_token_scale,
     torch::Tensor& scatter_tokens_offset,

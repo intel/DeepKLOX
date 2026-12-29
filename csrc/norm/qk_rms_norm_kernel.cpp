@@ -10,7 +10,7 @@
 #include <ATen/ATen.h>
 #include <c10/xpu/XPUStream.h>
 #include <sycl/sycl.hpp>
-#include <torch/extension.h>
+#include <torch/torch.h>
 
 #include <cstdint>
 

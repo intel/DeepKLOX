@@ -42,7 +42,6 @@ namespace FLASH_NAMESPACE {
 
 namespace qsa_attn {
 
-
 // Gated: apply output_gate (g_ptr); Rounded: as rounded_gate_bf16
 // (round_before_gate).
 template <int HeadDim, bool Gated = false, bool Rounded = false>
@@ -93,50 +92,50 @@ public:
     const float *lse = p.plse_ptr + int64_t(row) * p.num_heads + h;
     const float kNegInf = -std::numeric_limits<float>::infinity();
 
-    float w[MAX_SPLITS];
-    float inv_den = 0.f;
-
-    // Only lane 0 reads LSE and computes exp2 weights, then broadcasts to the sub-group
-    if (lane_idx == 0) {
-      float mx = kNegInf;
-      CUTE_UNROLL
-      for (int s = 0; s < n_splits; ++s) {
-        const float l = lse[s * lse_split];
-        w[s] = l;
-        mx = sycl::max(mx, l);
-      }
-
-      float den = 0.f;
-      if (mx > kNegInf) {
-        CUTE_UNROLL
-        for (int s = 0; s < n_splits; ++s) {
-          const float weight = (w[s] > kNegInf) ? sycl::native::exp2(w[s] - mx) : 0.f;
-          w[s] = weight;
-          den += weight;
-        }
-      }
-      inv_den = (den > 0.f) ? (1.f / den) : 0.f;
-    }
-
-    CUTE_UNROLL
-    for (int s = 0; s < n_splits; ++s) {
-      w[s] = sycl::select_from_group(sgrp, w[s], 0);
-    }
-    inv_den = sycl::select_from_group(sgrp, inv_den, 0);
-
     VecFloat accum(0.f);
+    // The sub-group's 16 lanes read the splits' LSEs (split lane + 16 j)
+    // and reduce their max and weight sum; split s's weight is then lane
+    // s % 16 of w[s / 16].
+    constexpr int kLaneGroups =
+        (MAX_SPLITS + THREADS_PER_HEAD - 1) / THREADS_PER_HEAD;
+    float w[kLaneGroups];
+    float mx = kNegInf;
+    CUTE_UNROLL
+    for (int j = 0; j < kLaneGroups; ++j) {
+      const int sp = j * THREADS_PER_HEAD + lane_idx;
+      w[j] = sp < n_splits ? lse[sp * lse_split] : kNegInf;
+      mx = sycl::max(mx, w[j]);
+    }
+    mx = sycl::reduce_over_group(sgrp, mx, sycl::maximum<float>());
+    float den = 0.f;
+    CUTE_UNROLL
+    for (int j = 0; j < kLaneGroups; ++j) {
+      w[j] = (mx > kNegInf && w[j] > kNegInf) ? sycl::native::exp2(w[j] - mx)
+                                              : 0.f;
+      den += w[j];
+    }
+    den = sycl::reduce_over_group(sgrp, den, sycl::plus<float>());
+    const float inv_den = (den > 0.f) ? (1.f / den) : 0.f;
+
     if (inv_den > 0.f) {
       const float *po_base =
           p.po_ptr + (int64_t(row) * p.num_heads + h) * HeadDim + d_offset;
-
       CUTE_UNROLL
-      for (int s = 0; s < n_splits; ++s) {
-        const auto p_val = *reinterpret_cast<const VecFloat *>(po_base + s * po_split);
-        accum += p_val * w[s];
+      for (int j = 0; j < kLaneGroups; ++j) {
+        if (j * THREADS_PER_HEAD < n_splits) {
+          CUTE_UNROLL
+          for (int t = 0; t < THREADS_PER_HEAD; ++t) {
+            const int sp = j * THREADS_PER_HEAD + t;
+            const float ws = sycl::select_from_group(sgrp, w[j], t);
+            const int sl = sp < n_splits ? sp : 0;
+            const auto p_val =
+                *reinterpret_cast<const VecFloat *>(po_base + sl * po_split);
+            accum += p_val * ws;
+          }
+        }
       }
       accum *= inv_den;
     }
-
     VecRawBF16 out_vec;
     CUTE_UNROLL
     for (int i = 0; i < VEC_SIZE; ++i) {

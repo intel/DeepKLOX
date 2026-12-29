@@ -44,7 +44,6 @@ from deepklox import (
     sageattn_v3_hybrid_prequant_accumulate,
     sageattn_v3_hybrid_quantize,
 )
-from deepklox import sageattn_interface as _si
 from deepklox.phhybrid_interface import _HAS_PHYBRID
 from deepklox.sageattn_interface import _HAS_V3_HYBRID, _is_cri
 
@@ -390,10 +389,10 @@ def test_hmt_native_is_off_by_default_and_isolated_per_call(layout, entrypoint):
         q, k, v = (_nhd(t) for t in (q, k, v))
     if entrypoint == "quantize":
         args = (q, k, v, layout == "NHD")
-        default = _si._C.sageattn_v3_hybrid_quantize(*args)
-        enabled = _si._C.sageattn_v3_hybrid_quantize(*args, True)
-        disabled = _si._C.sageattn_v3_hybrid_quantize(*args, False)
-        default_after = _si._C.sageattn_v3_hybrid_quantize(*args)
+        default = torch.ops.deepklox.sageattn_v3_hybrid_quantize(*args)
+        enabled = torch.ops.deepklox.sageattn_v3_hybrid_quantize(*args, True)
+        disabled = torch.ops.deepklox.sageattn_v3_hybrid_quantize(*args, False)
+        default_after = torch.ops.deepklox.sageattn_v3_hybrid_quantize(*args)
         assert len(default) == len(enabled) == len(disabled) == len(default_after) == 6
         for before, after, omitted in zip(default, disabled, default_after):
             assert torch.equal(before, after)
@@ -406,7 +405,7 @@ def test_hmt_native_is_off_by_default_and_isolated_per_call(layout, entrypoint):
             for _ in outputs
         ]
         for out, lse, hmt_args in zip(outputs, lses, [(), (True,), (False,), ()]):
-            _si._C.sageattn_v3_hybrid(
+            torch.ops.deepklox.sageattn_v3_hybrid(
                 q, k, v, out, layout == "NHD", lse, 127, *hmt_args
             )
         for index in (2, 3):

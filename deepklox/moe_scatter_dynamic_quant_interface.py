@@ -4,7 +4,6 @@ from typing import Optional
 
 import torch
 
-from . import _C
 
 
 def moe_scatter_dynamic_quant(
@@ -33,7 +32,7 @@ def moe_scatter_dynamic_quant(
         compact_counter_workspace = torch.empty(
             1, dtype=torch.int32, device=scatter_tokens.device
         )
-    _C.moe_scatter_dynamic_quant(
+    torch.ops.deepklox.moe_scatter_dynamic_quant(
         selected_experts,
         moe_weights,
         token_to_scatter_offset,

@@ -8,7 +8,7 @@
 #include <limits>
 
 // Include these 2 headers instead of torch/extension.h since we don't need all of the torch headers.
-#include <torch/python.h>
+#include <torch/types.h>
 #include <torch/nn/functional.h>
 
 #define CHECK_DEVICE(x) TORCH_CHECK((x).is_xpu(), #x " must be on XPU")

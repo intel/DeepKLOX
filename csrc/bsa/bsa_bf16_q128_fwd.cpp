@@ -16,7 +16,7 @@
 // instantiations: bf16 -> Q128 route blocks (here), fp8 e4m3 -> Q64
 // (bsa_fp8_q64_fwd.cpp).
 
-#include <torch/extension.h>
+#include <torch/types.h>
 #include <ATen/xpu/XPUContext.h>
 #include <c10/xpu/XPUFunctions.h>  // c10::xpu::device_synchronize
 #include <c10/core/DeviceGuard.h>

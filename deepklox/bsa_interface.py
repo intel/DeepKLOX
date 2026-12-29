@@ -29,15 +29,14 @@ from typing import NamedTuple, Optional
 
 import torch
 
-from . import _C
 from .sageattn_interface import (
     _attention_shape,
     _is_cri,
     _normalize_layout,
 )
 
-_HAS_BSA64 = hasattr(_C, "bsa64_attn")        # FP8 Q64 family
-_HAS_BSA_BF16 = hasattr(_C, "bsa_bf16_attn")  # BF16 family
+_HAS_BSA64 = hasattr(torch.ops.deepklox, "bsa64_attn")        # FP8 Q64 family
+_HAS_BSA_BF16 = hasattr(torch.ops.deepklox, "bsa_bf16_attn")  # BF16 family
 
 BLOCK_SIZE = 64  # Legacy FP8 default route-block unit
 _FP8_ROUTE_BLOCK_SIZES = (64,)
@@ -84,7 +83,7 @@ def _prepare_sage_qrow_k16(
     ``tile_dest`` (int32 old -> new 64-token tile map) writes the quantized
     K/V tiles and K scales in permuted order.
     """
-    if not _HAS_BSA64 or not hasattr(_C, "bsa64_prepare_sage_qrow_k16"):
+    if not _HAS_BSA64 or not hasattr(torch.ops.deepklox, "bsa64_prepare_sage_qrow_k16"):
         raise RuntimeError("direct Sage BSA preparation was not built")
     layout = _normalize_layout(tensor_layout)
     if block_size not in _FP8_ROUTE_BLOCK_SIZES:
@@ -103,7 +102,7 @@ def _prepare_sage_qrow_k16(
     compute_block_size = 64 if block_size == 256 else block_size
     extra = {} if tile_dest is None else {"tile_dest": tile_dest}
     q_quant, k_quant, v_quant, q_scale, k_scale, v_scale = (
-        _C.bsa64_prepare_sage_qrow_k16(
+        torch.ops.deepklox.bsa64_prepare_sage_qrow_k16(
             q, k, v, layout == "NHD", compute_block_size, **extra
         )
     )
@@ -299,7 +298,7 @@ def bsa_attention(
                 f"{block_size}"
             )
         _require_bsa_family(_HAS_BSA_BF16, "BF16")
-        entry = _C.bsa_bf16_attn
+        entry = torch.ops.deepklox.bsa_bf16_attn
     elif block_size in _FP8_ROUTE_BLOCK_SIZES:
         _require_bsa_family(_HAS_BSA64, "FP8 Q64")
     elif block_size == 128:
@@ -342,7 +341,7 @@ def bsa_attention(
         )
         return out
 
-    counts, indices = _C.bsa64_routing(
+    counts, indices = torch.ops.deepklox.bsa64_routing(
         q, k, layout == "NHD", ratio, route_optimized, block_size
     )
     prepared = _prepare_sage_qrow_k16(
@@ -430,7 +429,7 @@ def _attention_sage_prepared(
                     device=out.device,
                 )
             )
-            _C.bsa64_attn_prepared_sage(
+            torch.ops.deepklox.bsa64_attn_prepared_sage(
                 q[start:end].flatten(),
                 k[start:end].flatten(),
                 v[start:end].flatten(),
@@ -460,7 +459,7 @@ def _attention_sage_prepared(
             if prepared.layout == "NHD":
                 out[:, :, start:end].copy_(chunk_out)
         return out
-    _C.bsa64_attn_prepared_sage(
+    torch.ops.deepklox.bsa64_attn_prepared_sage(
         prepared.q_quant, prepared.k_quant, prepared.v_quant,
         prepared.q_scale, prepared.k_scale, prepared.v_scale,
         prepared.counts, prepared.indices, out, prepared.layout == "NHD",
@@ -715,7 +714,7 @@ def _lower_bsa_block_sizes(
 
 def _bsa_short_tiles_last_enabled(sq: int, skv: int, max_blocks: int) -> bool:
     """Short tiles go last for KV-partitioned walks unless the env overrides."""
-    return _C.bsa64_short_tiles_last(sq, skv, max_blocks)
+    return torch.ops.deepklox.bsa64_short_tiles_last(sq, skv, max_blocks)
 
 
 _BSA_SHORT_TILES_ROW_CHUNK = 1 << 26
@@ -744,8 +743,8 @@ def _short_tiles_last_metadata(
     inverse[order] = torch.arange(tiles, device=order.device)
     inverse = inverse.to(torch.int32)
     full_tiles = int(body_full.sum().item())
-    if hasattr(_C, "bsa64_short_tiles_remap"):
-        remapped = _C.bsa64_short_tiles_remap(
+    if hasattr(torch.ops.deepklox, "bsa64_short_tiles_remap"):
+        remapped = torch.ops.deepklox.bsa64_short_tiles_remap(
             counts, indices, inverse, full_tiles
         )
         return order, inverse, tile_valid[:, order].contiguous(), remapped
@@ -773,9 +772,10 @@ def _bsa_fused_tile_dest() -> bool:
     """Whether the built quantizer writes K/V tiles through ``tile_dest``."""
     global _BSA_FUSED_TILE_DEST
     if _BSA_FUSED_TILE_DEST is None:
-        doc = getattr(
-            getattr(_C, "bsa64_prepare_sage_qrow_k16", None), "__doc__", ""
-        ) or ""
+        op = getattr(torch.ops.deepklox, "bsa64_prepare_sage_qrow_k16", None)
+        doc = (getattr(op, "__doc__", "") or "") + str(
+            getattr(getattr(op, "default", None), "_schema", "")
+        )
         _BSA_FUSED_TILE_DEST = "tile_dest" in doc
     return _BSA_FUSED_TILE_DEST
 
@@ -898,7 +898,7 @@ class BSA:
             block_sizes, q_tensor, skv, heads, block
         )
         o_tensor = torch.empty_like(q_tensor)
-        _C.bsa_bf16_metadata_fwd(
+        torch.ops.deepklox.bsa_bf16_metadata_fwd(
             q_tensor,
             k_tensor,
             v_tensor,
@@ -1020,7 +1020,7 @@ class BSA:
                     (order, inverse),
                     permuted_valid,
                     permuted_indices,
-                    _C.bsa64_encode_runs(counts, permuted_indices),
+                    torch.ops.deepklox.bsa64_encode_runs(counts, permuted_indices),
                 )
                 q2k_block_index._deepklox_bsa_fp8_short = cached
             _, _, tile_order, tile_valid, indices, runs = cached
@@ -1036,7 +1036,7 @@ class BSA:
             ):
                 runs = getattr(q2k_block_index, "_deepklox_bsa_fp8_runs", None)
             if runs is None and block <= 128:
-                runs = _C.bsa64_encode_runs(counts, indices)
+                runs = torch.ops.deepklox.bsa64_encode_runs(counts, indices)
         fused_tile_dest = (
             tile_order[1]
             if tile_order is not None and _bsa_fused_tile_dest()

@@ -112,9 +112,12 @@ struct SoftmaxTopK {
         bf16 v;
         if (a.router_w) {
           v = bf16(router_partials<T>(a)[t * T::kExperts + idx]);
-          a.logits[int64_t(t) * T::kExperts + idx] = v;
-        } else {
+          if constexpr (!T::kSharedMx8)
+            a.logits[int64_t(t) * T::kExperts + idx] = v;
+        } else if constexpr (!T::kSharedMx8) {
           v = a.logits[int64_t(t) * T::kExperts + idx];
+        } else {
+          v = bf16(0.0f);
         }
         key = Key::pack(v, idx);
       }

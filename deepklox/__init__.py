@@ -96,6 +96,7 @@ from .mqa_logits_interface import (
 
 from .hc_interface import (
     hc_combine,
+    hc_combine_down,
     hc_combine_norm,
     hc_gate_mix,
     hc_silu,
@@ -197,6 +198,7 @@ from .gdn_interface import (
     chunk_gated_delta_rule_with_conv,
     fused_gdn_gating,
     gated_delta_rule_decode,
+    gated_delta_rule_decode_with_conv,
     gated_delta_rule_mtp,
     gated_delta_rule_prepare_verify_tensor,
     gated_delta_rule_verify,
@@ -232,6 +234,7 @@ __all__ = [
     "chunk_gated_delta_rule_with_conv",
     "fused_gdn_gating",
     "gated_delta_rule_decode",
+    "gated_delta_rule_decode_with_conv",
     "gated_delta_rule_mtp",
     "gated_delta_rule_prepare_verify_tensor",
     "gated_delta_rule_verify",
@@ -256,6 +259,7 @@ __all__ = [
     "qsa_sparse_paged_attention_blocks",
     "grouped_gemma_rmsnorm",
     "hc_combine",
+    "hc_combine_down",
     "hc_combine_norm",
     "hc_gate_mix",
     "hc_silu",

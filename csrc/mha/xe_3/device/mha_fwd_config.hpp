@@ -56,6 +56,9 @@ namespace MHA_NAMESPACE::device::detail {
 
 using namespace cute;
 
+using FmhaStrideQKO = Stride<int64_t, _1, int64_t, int64_t>;
+using FmhaStrideV = Stride<_1, int64_t, int64_t, int64_t>;
+
 // Element types and data-format flags of a configuration.
 template <bool BlockScale_,
           typename ElementQ_,
@@ -123,13 +126,13 @@ template <bool Causal,
           bool kGqaFusion = false,
           typename ElementO = bfloat16_t,
           typename MMAOperation_ = void,    /* void -> default */
-          typename StrideQ = Stride<int, _1, int, int>,
-          typename StrideK = Stride<int, _1, int, int>,
-          typename StrideV = Stride<_1, int, int, int>,
-          typename StrideO = Stride<int, _1, int, int>,
-          typename StrideScaleQ = Stride<_1, int, int, int>,
-          typename StrideScaleK = Stride<_1, int, int, int>,
-          typename StrideScaleV = Stride<_1, int, int, int>,
+          typename StrideQ = FmhaStrideQKO,
+          typename StrideK = FmhaStrideQKO,
+          typename StrideV = FmhaStrideV,
+          typename StrideO = FmhaStrideQKO,
+          typename StrideScaleQ = FmhaStrideV,
+          typename StrideScaleK = FmhaStrideV,
+          typename StrideScaleV = FmhaStrideV,
           typename GmemTiledCopyQ = void,   /* void -> default block 2D */
           typename GmemTiledCopyK = void,
           typename GmemTiledCopyV = void,

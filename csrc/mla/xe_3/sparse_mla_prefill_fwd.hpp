@@ -630,9 +630,8 @@ public:
             / Traits::SUBGROUP_SIZE;
         // The staged rows stay live across QK/PV: PF_ROWS * PF_ITERS * 4 GRFs
         // (32 for B_H=16/32). B_H=8 has 8 rows per subgroup on top of its
-        // fully staged K tiles; prefetching them (all, or half with the rest
-        // gathered before the store barrier) measured 17% slower, so it keeps
-        // the synchronous gather.
+        // fully staged K tiles; prefetching them adds register pressure and
+        // hurts throughput, so it keeps the synchronous gather.
         constexpr bool KV_PF =
             KV_V41 && IDX_PF && SPARSE_MLA_PREFILL_V41_KV_PF
             && PF_ROWS <= SPARSE_MLA_PREFILL_V41_KV_PF_ROWS;
@@ -2537,11 +2536,10 @@ public:
 };
 
 // --- Wide subgroup-cooperative global copy via inline vISA LSC messages -------
-// The sparse-prefill gather is memory-latency-bound (profiled XVE_STALL_SBID
-// ~78% at ~half the dense kernel's achieved BW). Moving only one uint64 per lane
-// per message leaves too few requests in flight. These helpers issue a single
-// wide LSC message (d32xN, SIMD16), so one message transfers SUBGROUP_SIZE*N*4
-// contiguous bytes, greatly raising memory-level parallelism. Operand/constraint
+// The sparse-prefill gather is memory-latency-bound. Moving only one uint64 per
+// lane per message leaves too few requests in flight. These helpers issue a
+// single wide LSC message (d32xN, SIMD16), so one message transfers
+// SUBGROUP_SIZE*N*4 contiguous bytes, greatly raising memory-level parallelism. Operand/constraint
 // style mirrors the known-good asm in cute/arch/copy_xe.hpp. Cache controls:
 // loads .ca.ca (KV rows are reused across many topk indices), stores .uc.wb
 // (gathered_k is written once and consumed by the dense kernel from L3, so skip
@@ -2608,8 +2606,7 @@ public:
     // Batch this many topk rows in flight per subgroup: issue all their loads
     // before any store, so ~WIDE_ROWS*WIDE_MSGS scattered KV reads are
     // outstanding at once. The gather is memory-latency-bound on the scattered
-    // read (profiled XVE_STALL_SBID ~72% even L3-resident); batching hides that
-    // read latency behind other loads.
+    // read; batching hides that read latency behind other loads.
     // WIDE_ROWS=4 keeps eight loads in flight per subgroup without spilling at
     // grf128 on the standalone gather path.
     static constexpr int WIDE_ROWS = WIDE_ROWS_;
@@ -2655,8 +2652,8 @@ public:
           if (can_pack) {
             // Batched wide fast path: each subgroup processes WIDE_ROWS topk rows
             // at a time, issuing all their scattered KV loads before any store so
-            // several reads are in flight to hide scatter-read latency (the
-            // profiled ~98% SBID stall). valid_token is subgroup-uniform per row.
+            // several reads are in flight to hide scatter-read latency.
+            // valid_token is subgroup-uniform per row.
             for (int base = sg_id; base < B_TOPK; base += NUM_SUBGROUPS * WIDE_ROWS) {
                 int gathered_row_offset[WIDE_ROWS];
                 uintptr_t kv_row_addr[WIDE_ROWS];
@@ -2867,7 +2864,7 @@ public:
 // Opt-in persistent variant of the direct fused kernel. Unlike the historical
 // 32-WG implementation, this launches PersistentWaves workgroups per Xe core
 // (4/6/8 are host-dispatched) so the physical grid can retain the direct
-// kernel's measured ~49% occupancy. Each physical WG reuses one compact
+// kernel's occupancy. Each physical WG reuses one compact
 // [B_TOPK,D_QK] scratch slot across all of its logical tasks, eliminating the
 // full-grid scratch writeback. The core-major static swizzle groups the waves
 // associated with one conceptual core onto adjacent logical tasks while the

@@ -1058,6 +1058,15 @@ def test_with_conv_rejects_int64_query_start_loc():
         )
 
 
+@pytest.mark.parametrize("name", ["A_log", "dt_bias"])
+def test_with_conv_rejects_a_gate_parameter_of_another_dtype(name):
+    _skip_unless_xe3p()
+    p = _make_problem([64], 16, 32, 128, 128, 1, [0], [True])
+    p[name] = p[name].to(torch.int32)
+    with pytest.raises(RuntimeError, match=f"{name} must be float32, float16, or bfloat16"):
+        _run_fused(p)
+
+
 def test_with_conv_rejects_unknown_placement():
     _skip_unless_xe3p()
     p = _make_problem([64], 16, 32, 128, 128, 1, [0], [True])

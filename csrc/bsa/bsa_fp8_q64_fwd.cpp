@@ -11,7 +11,7 @@
  * (sparse_counts, sparse_indices) metadata. Q/K/V are quantized internally to
  * FP8 E4M3 with Sage Q-row/centered-K16/V-channel scales.
  **************************************************************************************************/
-#include <torch/extension.h>
+#include <torch/types.h>
 #include <ATen/ops/bmm.h>
 #include <ATen/ops/matmul.h>
 #include <ATen/xpu/XPUContext.h>

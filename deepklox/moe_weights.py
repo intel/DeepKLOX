@@ -3,9 +3,9 @@
 """Expert-weight prepacking for the Xe3 (CRI) MoE grouped GEMM (deepklox.moe_gemm).
 
 On an XPU tensor the pack is the kernel's own (deepklox::moe::prepack_b, the
-device cute::xe_vnni_pack, through deepklox._C.moe_prepack_b), so it always
-matches the kernel's layout; the torch permutation below is the CPU fallback
-and the test oracle for it.
+device cute::xe_vnni_pack, through torch.ops.deepklox.moe_prepack_b), so it
+always matches the kernel's layout; the torch permutation below is the CPU
+fallback and the test oracle for it.
 
 The greedy MoE kernel reads B as the DPAS B register image, not its natural
 [E, N, K] layout: the host permutes each expert's weight once, and the kernel
@@ -24,9 +24,10 @@ Layout (deepklox::moe::prepack_b_kn / prepack_mxfp4_b in runner/moe_inputs.hpp):
 a dword holds kPack = 32/bits consecutive K of one N column, lowest K in the
 lowest bits; a DPAS atom spans kKAtom = 256/bits K (64 e2m1, 32 fp8, 16 bf16);
 dwords are laid out [K/kKAtom][N/16][8 K-dwords][16 N], so every 64-byte row is
-one DPAS B register. bf16 and fp8 store G = 2 K atoms of one N block back to
-back: [K/(G*kKAtom)][N/16][G][8][16]. The pack is a pure permutation of whole elements
-(whole dwords for e2m1), so it runs on any device on a raw integer view of `b`.
+one DPAS B register. bf16 stores G = 2 K atoms of one N block back to back,
+fp8 G = 1: [K/(G*kKAtom)][N/16][G][8][16]. The pack is a pure permutation of
+whole elements (whole dwords for e2m1), so it runs on any device on a raw
+integer view of `b`.
 
 W4A8 (mxfp4 weights under mxfp8 activations): the kernel loads the 4-bit B
 and converts it to e4m3 in registers, so after the e2m1 dword permutation
@@ -40,7 +41,8 @@ activation_dtype=torch.int8 for the s4 placement
 two per byte, lower K in the low nibble, like e2m1.
 
 This module assumes the kernel's defaults MOE_PREPACKED_B_LOAD_{MXFP4,FP8,BF16}
-= 1 and MOE_PREPACKED_B_ATOM_GROUP_{BF16,FP8} = 2; the adapter static_asserts them.
+= 1, MOE_PREPACKED_B_ATOM_GROUP_BF16 = 2 and MOE_PREPACKED_B_ATOM_GROUP_FP8 = 1;
+the adapter static_asserts them.
 """
 
 from typing import Optional
@@ -49,7 +51,7 @@ import torch
 
 # deepklox::moe::prepack_atom_group(16 / 8): bf16 / fp8 K atoms per prepacked group.
 XE3_PREPACK_ATOM_GROUP_BF16 = 2
-XE3_PREPACK_ATOM_GROUP_FP8 = 2
+XE3_PREPACK_ATOM_GROUP_FP8 = 1
 
 
 def prepack_geometry_xe3(bits):
@@ -85,12 +87,8 @@ def _check_shape(bits, n, k):
 
 
 def _device_prepack():
-    """deepklox._C.moe_prepack_b when this build has it (Xe3 moe_gemm builds), else None."""
-    try:
-        from . import _C
-    except ImportError:
-        return None
-    return getattr(_C, "moe_prepack_b", None)
+    """torch.ops.deepklox.moe_prepack_b when this build has it (Xe3 moe_gemm builds), else None."""
+    return getattr(torch.ops.deepklox, "moe_prepack_b", None)
 
 
 def _placement(b, activation_dtype):

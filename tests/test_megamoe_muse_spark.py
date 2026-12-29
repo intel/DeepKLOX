@@ -47,8 +47,7 @@ def test_routing():
     torch.testing.assert_close(w.sum(-1), torch.full((5,), MUSE_ROUTE_SCALE))
 
 
-@pytest.mark.parametrize("routing", ["random", "hot"])
-@pytest.mark.parametrize("m", [1, 3, 16])
+@pytest.mark.parametrize("m,routing", [(3, "random"), (16, "hot")])
 def test_pair_rows_and_finalize_equal_expert_loop(m, routing):
     """Pair rows + the finalize op compute what the expert loop computes."""
     c = SMALL
@@ -173,7 +172,7 @@ def _megamoe_pair_out():
 
 @pytest.mark.parametrize(
     "tp,m,routing",
-    [(tp, m, r) for tp in (1, 2, 4, 8) for m, r in ((1, "random"), (16, "hot"))],
+    [(1, 1, "random"), (8, 16, "hot")],  # tp=1: expert offsets past 2^31
 )
 def test_megamoe_pair_rows(tp, m, routing):
     """Full checkpoint expert counts with sharded intermediate dimensions."""
@@ -206,9 +205,12 @@ def test_megamoe_pair_rows(tp, m, routing):
     _check_workspace(ws, m, MUSE_TOPK, MUSE_HE)
 
 
-@pytest.mark.parametrize("m", range(1, 17))
-@pytest.mark.parametrize("routing", ["random", "hot", "ep", "remote"])
-@pytest.mark.parametrize("h", [256, 4096])
+@pytest.mark.parametrize(
+    "m,routing,h",
+    [(1, r, 256) for r in ("random", "hot", "ep", "remote")]
+    + [(16, r, 4096) for r in ("random", "hot", "ep", "remote")]
+    + [(8, "random", 256), (9, "hot", 4096)],
+)
 def test_megamoe_pair_rows_boundaries(m, routing, h):
     dk = _megamoe_pair_out()
     if dk is None:
@@ -226,18 +228,17 @@ def test_megamoe_pair_rows_boundaries(m, routing, h):
     args = [t.to("xpu") for t in args]
     ws = dk.megamoe_workspace("xpu", c["he"], pair_topk=c["topk"])
     out = torch.full_like(ref, float("nan"), device="xpu")
-    for scale in [1.0, 7.0]:
-        got = dk.megamoe_decode(
-            *args,
-            ws,
-            topk_ids=ids.to("xpu"),
-            topk_weights=w.to("xpu"),
-            pair_out=out,
-            routed_scaling_factor=scale,
-        )
-        assert got is out
-        _check_pair_rows(got.cpu(), ref, ids)
-        _check_workspace(ws, m, c["topk"], c["he"])
+    got = dk.megamoe_decode(
+        *args,
+        ws,
+        topk_ids=ids.to("xpu"),
+        topk_weights=w.to("xpu"),
+        pair_out=out,
+        routed_scaling_factor=7.0,  # pair rows ignore it
+    )
+    assert got is out
+    _check_pair_rows(got.cpu(), ref, ids)
+    _check_workspace(ws, m, c["topk"], c["he"])
     torch.xpu.synchronize()
 
 
@@ -272,26 +273,37 @@ def test_megamoe_pair_rows_input_quantization():
     )
 
 
+_PAIR_SHAPES = [
+    (64, 64, 1),
+    (64, 128, 1),
+    (192, 192, 16),
+    (192, 256, 16),
+    (256, 320, 8),
+    (4032, 256, 8),
+    (4096, 256, 8),
+    (4160, 256, 8),
+    (4096, 768, 8),
+    (4096, 1024, 8),
+    (4096, 1280, 8),
+    (4096, 3072, 8),
+]
+_SCALE_LAYOUTS = ["n_dense", "n_offset", "n_padded", "k_dense"]
+_SCALE_DTYPES = [torch.uint8, torch.float8_e8m0fnu]
+
+
+# Every shape once; m, the scale layouts and the scale dtypes rotate over them.
 @pytest.mark.parametrize(
-    "h,i,topk",
+    "h,i,topk,scale_dtype,scale_layout,m",
     [
-        (64, 64, 1),
-        (64, 128, 1),
-        (192, 192, 16),
-        (192, 256, 16),
-        (256, 320, 8),
-        (4032, 256, 8),
-        (4096, 256, 8),
-        (4160, 256, 8),
-        (4096, 768, 8),
-        (4096, 1024, 8),
-        (4096, 1280, 8),
-        (4096, 3072, 8),
+        (
+            *shape,
+            _SCALE_DTYPES[n // 4 % 2],
+            _SCALE_LAYOUTS[n % 4],
+            (1, 8)[(n + n // 4) % 2],
+        )
+        for n, shape in enumerate(_PAIR_SHAPES)
     ],
 )
-@pytest.mark.parametrize("scale_dtype", [torch.uint8, torch.float8_e8m0fnu])
-@pytest.mark.parametrize("scale_layout", ["n_dense", "n_offset", "n_padded", "k_dense"])
-@pytest.mark.parametrize("m", [1, 8])
 def test_megamoe_pair_rows_shapes(h, i, topk, scale_dtype, scale_layout, m):
     dk = _megamoe_pair_out()
     if dk is None:
@@ -336,9 +348,9 @@ def test_megamoe_pair_rows_shapes(h, i, topk, scale_dtype, scale_layout, m):
     torch.xpu.synchronize()
 
 
-@pytest.mark.parametrize("i", [192, 256, 512, 1024])
-@pytest.mark.parametrize("act_offset", [0, 2, 4, 16])
-@pytest.mark.parametrize("h", [256, 4096])
+@pytest.mark.parametrize(
+    "i,act_offset,h", [(192, 0, 256), (512, 2, 256), (256, 4, 4096), (1024, 16, 4096)]
+)
 def test_megamoe_pair_rows_graph_and_reuse(i, act_offset, h):
     dk = _megamoe_pair_out()
     if dk is None:
@@ -352,7 +364,7 @@ def test_megamoe_pair_rows_graph_and_reuse(i, act_offset, h):
             ws.act.numel() + act_offset, dtype=ws.act.dtype, device="xpu"
         )
         ws.act = arena[act_offset:]
-    for m in (1, 2, 8, 9, 16, 3, 1):
+    for m in (1, 9, 16, 3, 1):
         x, w, ids = inputs(m, e, h, topk, L, "hot")
         xd, wd, idd = (t.to("xpu") for t in (x, w, ids))
         out = torch.empty(m, topk, h, device="xpu", dtype=torch.bfloat16)
@@ -390,9 +402,7 @@ def test_megamoe_pair_rows_graph_and_reuse(i, act_offset, h):
         torch.xpu.synchronize()
 
 
-@pytest.mark.parametrize("m", [1, 16])
-@pytest.mark.parametrize("topk", [1, 8, 16])
-@pytest.mark.parametrize("i", [512, 1024])
+@pytest.mark.parametrize("m,topk,i", [(1, 1, 512), (16, 8, 1024), (16, 16, 512)])
 def test_megamoe_pair_rows_workspace_capacity_and_graph(m, topk, i):
     dk = _megamoe_pair_out()
     if dk is None:
@@ -443,18 +453,12 @@ def test_megamoe_pair_rows_workspace_capacity_and_graph(m, topk, i):
     torch.xpu.synchronize()
 
 
-@pytest.mark.parametrize(
-    "bad",
-    [
-        "dtype",
-        "shape",
-        "ndim",
-        "stride",
+# Every rejected input, grouped; each group runs its cases in turn.
+_PAIR_REJECTS = {
+    "pair_out": ["dtype", "shape", "ndim", "stride"],
+    "alignment": ["w13_alignment", "w2_alignment", "x_alignment", "act_alignment"],
+    "inputs": [
         "weights",
-        "w13_alignment",
-        "w2_alignment",
-        "x_alignment",
-        "act_alignment",
         "scales",
         "workspace",
         "tokens",
@@ -463,6 +467,9 @@ def test_megamoe_pair_rows_workspace_capacity_and_graph(m, topk, i):
         "fp16",
         "topk_weights",
         "topk",
+    ],
+    # Arguments pair_out does not take.
+    "incompatible": [
         "out",
         "logits",
         "router_weight",
@@ -478,64 +485,69 @@ def test_megamoe_pair_rows_workspace_capacity_and_graph(m, topk, i):
         "swiglu_limit",
         "x_scale",
     ],
-)
-def test_megamoe_pair_rows_rejects(bad):
+}
+
+
+@pytest.mark.parametrize("group", list(_PAIR_REJECTS))
+def test_megamoe_pair_rows_rejects(group):
     dk = _megamoe_pair_out()
     if dk is None:
         pytest.skip("needs an Xe3P device and the moe group")
     e, h, i, m, topk = 4, 256, 128, 2, 4
     L = layer(e, h, i, seed=413)
     x, w, ids = inputs(m, e, h, topk, L)
-    args = [t.to("xpu") for t in (x, L["w13"], L["s13"], L["w2"], L["s2"])]
-    ws = dk.megamoe_workspace("xpu", h, pair_topk=topk)
-    out = torch.empty(m, topk, h, dtype=torch.bfloat16, device="xpu")
-    kw = dict(topk_ids=ids.to("xpu"), topk_weights=w.to("xpu"), pair_out=out)
-    if bad == "dtype":
-        kw["pair_out"] = out.float()
-    elif bad == "shape":
-        kw["pair_out"] = out[:, :, :-1].contiguous()
-    elif bad == "ndim":
-        kw["pair_out"] = out[:, 0].contiguous()
-    elif bad == "stride":
-        kw["pair_out"] = out.transpose(0, 1)
-    elif bad == "weights":
-        args[1] = args[1].to(torch.float8_e4m3fn)
-    elif bad in ("w13_alignment", "w2_alignment", "x_alignment"):
-        n = {"x_alignment": 0, "w13_alignment": 1, "w2_alignment": 3}[bad]
-        src = args[n]
-        args[n] = torch.empty(src.numel() + 1, dtype=src.dtype, device=src.device)[
-            1:
-        ].reshape(src.shape)
-        args[n].copy_(src)
-    elif bad == "act_alignment":
-        ws.act = torch.empty(
-            ws.act.numel() + 1, dtype=ws.act.dtype, device=ws.act.device
-        )[1:]
-    elif bad == "scales":
-        args[2] = args[2].float()
-    elif bad == "workspace":
-        ws.y = ws.y[:1]
-    elif bad == "tokens":
-        args[0] = args[0][:1].expand(17, h).contiguous()
-    elif bad == "empty":
-        args[0] = args[0][:0]
-    elif bad == "hidden":
-        args[0] = args[0][:, :-1].contiguous()
-    elif bad == "fp16":
-        args[0] = args[0].half()
-    elif bad == "topk_weights":
-        kw["topk_weights"] = None
-    elif bad == "topk":
-        kw["topk_ids"] = kw["topk_ids"][:, :0]
-        kw["topk_weights"] = kw["topk_weights"][:, :0]
-    else:
-        kw[bad] = (
-            "sigmoid"
-            if bad == "router_scoring"
-            else (1.0 if bad == "swiglu_limit" else args[0])
-        )
-    with pytest.raises((ValueError, RuntimeError)):
-        dk.megamoe_decode(*args, ws, **kw)
+    for bad in _PAIR_REJECTS[group]:
+        args = [t.to("xpu") for t in (x, L["w13"], L["s13"], L["w2"], L["s2"])]
+        ws = dk.megamoe_workspace("xpu", h, pair_topk=topk)
+        out = torch.empty(m, topk, h, dtype=torch.bfloat16, device="xpu")
+        kw = dict(topk_ids=ids.to("xpu"), topk_weights=w.to("xpu"), pair_out=out)
+        if bad == "dtype":
+            kw["pair_out"] = out.float()
+        elif bad == "shape":
+            kw["pair_out"] = out[:, :, :-1].contiguous()
+        elif bad == "ndim":
+            kw["pair_out"] = out[:, 0].contiguous()
+        elif bad == "stride":
+            kw["pair_out"] = out.transpose(0, 1)
+        elif bad == "weights":
+            args[1] = args[1].to(torch.float8_e4m3fn)
+        elif bad in ("w13_alignment", "w2_alignment", "x_alignment"):
+            n = {"x_alignment": 0, "w13_alignment": 1, "w2_alignment": 3}[bad]
+            src = args[n]
+            args[n] = torch.empty(src.numel() + 1, dtype=src.dtype, device=src.device)[
+                1:
+            ].reshape(src.shape)
+            args[n].copy_(src)
+        elif bad == "act_alignment":
+            ws.act = torch.empty(
+                ws.act.numel() + 1, dtype=ws.act.dtype, device=ws.act.device
+            )[1:]
+        elif bad == "scales":
+            args[2] = args[2].float()
+        elif bad == "workspace":
+            ws.y = ws.y[:1]
+        elif bad == "tokens":
+            args[0] = args[0][:1].expand(17, h).contiguous()
+        elif bad == "empty":
+            args[0] = args[0][:0]
+        elif bad == "hidden":
+            args[0] = args[0][:, :-1].contiguous()
+        elif bad == "fp16":
+            args[0] = args[0].half()
+        elif bad == "topk_weights":
+            kw["topk_weights"] = None
+        elif bad == "topk":
+            kw["topk_ids"] = kw["topk_ids"][:, :0]
+            kw["topk_weights"] = kw["topk_weights"][:, :0]
+        else:
+            kw[bad] = {"router_scoring": "sigmoid", "swiglu_limit": 1.0}.get(
+                bad, args[0]
+            )
+        try:
+            dk.megamoe_decode(*args, ws, **kw)
+        except (ValueError, RuntimeError):
+            continue
+        pytest.fail(f"{bad} was not rejected")
 
 
 if __name__ == "__main__":

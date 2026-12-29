@@ -166,7 +166,7 @@ public:
     auto converted = args_;
     auto const& ws = workspace_;
     bool const paged = args_.page_table != nullptr;
-    int const sequence_rows = params_.rows / args_.batch;
+    int64_t const sequence_rows = params_.rows / args_.batch;
     converted.k = ws.k.get();
     converted.v = ws.v.get();
     converted.stride_k = {args_.head_size_qk, (paged ? params_.rows : sequence_rows) * args_.head_size_qk,

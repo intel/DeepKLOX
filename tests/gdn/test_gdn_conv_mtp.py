@@ -1178,6 +1178,31 @@ def test_capacity_rejected_without_mutation():
     assert torch.equal(state, before)
 
 
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+def test_single_slot_stride_beyond_int32(dtype):
+    """A one-slot state view with a slot stride past int32 runs like a dense one."""
+    geom, x, pool, weight, bias, _, _ = fixture(4, dtype, [4])
+    dim, cols = pool.size(1), pool.size(2)
+    # Slot 0 only: the slot stride is never applied, so storage stays dim * cols.
+    storage = pool[0].transpose(0, 1).contiguous().reshape(-1)
+    dense = storage.clone().as_strided((1, dim, cols), (cols * dim, 1, dim))
+    wide = storage.clone().as_strided((1, dim, cols), (1 << 31, 1, dim))
+    accepted = torch.tensor([2], device="xpu", dtype=torch.int32)
+    outs = [
+        causal_conv1d_update(
+            x.reshape(1, 4, -1),
+            state,
+            weight,
+            bias=bias,
+            num_accepted_tokens=accepted,
+            **geom,
+        )
+        for state in (dense, wide)
+    ]
+    assert torch.equal(outs[0], outs[1])
+    assert torch.equal(dense, wide)
+
+
 @pytest.mark.parametrize("spec", [False, True])
 def test_overlapping_fp32_slots_rejected(spec):
     geom, x, pool, weight, _, _, _ = fixture(4, torch.float32, [1] * 4)

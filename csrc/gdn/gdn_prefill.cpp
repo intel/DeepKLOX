@@ -8,7 +8,7 @@
  * Parameter conventions follow FlashInfer's gdn_prefill.py.
  ******************************************************************************/
 
-#include <torch/extension.h>
+#include <torch/types.h>
 #include <ATen/MemoryOverlap.h>
 #include <ATen/xpu/XPUContext.h>
 #include <cmath>
@@ -17,16 +17,12 @@
 #include "../namespace_config.h"
 #include "../flash_common_xpu.hpp"
 #include "../utils.h"
+#include "gdn_host_checks.h"
 #include "gdn_interface.h"
 #include "common/gdn_seq_offsets.h"
 #include "xe_3/gdn_prefill_xe3.h"
 
 namespace FLASH_NAMESPACE {
-
-static int gdn_dim_i32(int64_t v, const char* what) {
-    TORCH_CHECK(v <= std::numeric_limits<int32_t>::max(), "gdn: ", what, " exceeds int32 range");
-    return static_cast<int>(v);
-}
 
 std::vector<at::Tensor>
 chunk_gated_delta_rule(
@@ -73,6 +69,8 @@ chunk_gated_delta_rule(
                     "g_or_a/beta_or_b");
         TORCH_CHECK(A_log.has_value() && dt_bias.has_value(),
                     "use_fused_gdn_gating requires A_log and dt_bias");
+        check_gate_param_dtype(A_log.value(), "A_log");
+        check_gate_param_dtype(dt_bias.value(), "dt_bias");
         TORCH_CHECK(softplus_beta > 0.0f, "softplus_beta must be positive");
     }
     TORCH_CHECK(q.dim() == 3, "q must be 3D [total_seq_len, num_q_heads, head_size]");
@@ -103,13 +101,13 @@ chunk_gated_delta_rule(
     int num_v_heads = gdn_dim_i32(v.size(1), "num_v_heads");
     int head_size = gdn_dim_i32(q.size(2), "head_size");
     int value_size = gdn_dim_i32(v.size(2), "value_size");
+    TORCH_CHECK(cu_seqlens.size(0) >= 2, "cu_seqlens must have at least 2 entries");
     int num_seqs = gdn_dim_i32(cu_seqlens.size(0) - 1, "num_seqs");
     int num_o_heads = std::max(num_q_heads, num_v_heads);
     int num_sab_heads = num_o_heads;
 
     TORCH_CHECK(num_q_heads > 0 && num_k_heads > 0 && num_v_heads > 0,
                 "chunk_gated_delta_rule: head counts must be positive");
-    TORCH_CHECK(num_seqs >= 1, "cu_seqlens must have at least 2 entries");
     check_same_device("chunk_gated_delta_rule", q, {&k, &v, &cu_seqlens},
                       {&g_or_a, &beta_or_b, &initial_state,
                        &initial_state_indices, &out_, &output_state_,

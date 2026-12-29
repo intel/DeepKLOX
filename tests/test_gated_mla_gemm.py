@@ -80,6 +80,22 @@ def test_gated_mla_gemm_small_m(m, n, k, pitch_pad):
 
 
 @xpu_required
+def test_output_has_no_autograd_history():
+    x = torch.randn(1, 256, device="xpu", dtype=torch.bfloat16)
+    w = torch.nn.Parameter(torch.randn(256, 256, device="xpu", dtype=torch.bfloat16))
+    x2 = torch.randn(1, 256, device="xpu", dtype=torch.bfloat16)
+
+    out = gated_mla_gemm(x, w, x2)
+
+    assert not out.requires_grad and out.grad_fn is None
+    torch.library.opcheck(
+        torch.ops.deepklox.gated_mla_gemm.default,
+        (x, w, x2),
+        test_utils=("test_autograd_registration",),
+    )
+
+
+@xpu_required
 def test_rejects_non_multiple_of_256_n():
     x = torch.randn(16, 512, device="xpu", dtype=torch.bfloat16)
     w = torch.randn(128, 512, device="xpu", dtype=torch.bfloat16)

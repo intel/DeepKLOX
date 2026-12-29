@@ -187,8 +187,8 @@ def test_query_supported_layouts_moe_gemm_and_megamoe():
     assert mm_bf16 == [expected_bf16]
     assert choose_layout([mm_bf16, mg_bf16]) == expected_bf16
 
-    # FP8 variants for moe_gemm: two-atom weights, E8M0 scales padded
-    expected_fp8 = [LayoutPair(int(LayoutTag.EKN_8R16C_K2), int(LayoutTag.EGN_PAD64))]
+    # FP8 variants for moe_gemm: one-atom weights, E8M0 scales padded
+    expected_fp8 = [LayoutPair(int(LayoutTag.EKN_8R16C), int(LayoutTag.EGN_PAD64))]
     assert (
         query_supported_layouts(
             "moe_gemm",
@@ -232,7 +232,7 @@ def test_query_supported_layouts_moe_gemm_and_megamoe():
             torch.float8_e4m3fn,
             torch.float32,
         )
-        == [LayoutPair(int(LayoutTag.EKN_8R16C_K2), int(LayoutTag.E))]
+        == [LayoutPair(int(LayoutTag.EKN_8R16C), int(LayoutTag.E))]
     )
     assert (
         query_supported_layouts(
@@ -247,7 +247,7 @@ def test_query_supported_layouts_moe_gemm_and_megamoe():
             torch.float8_e4m3fn,
             torch.float32,
         )
-        == [LayoutPair(int(LayoutTag.EKN_8R16C_K2), int(LayoutTag.ENG))]
+        == [LayoutPair(int(LayoutTag.EKN_8R16C), int(LayoutTag.ENG))]
     )
 
     # MXFP4: moe_gemm (EGN_PAD64) vs megamoe_decode (ENG/EGN) -> scale conflict caught
@@ -468,17 +468,17 @@ def test_convert_weight_scale_layout_tiled_matches_existing_packers():
     )
     assert torch.equal(tw_from_ekn.data.view(torch.int16), ref_bf16.view(torch.int16))
 
-    # FP8 -> EKN_8R16C_K2 matches prepack_moe_weights_xe3 (two K atoms per group)
+    # FP8 -> EKN_8R16C matches prepack_moe_weights_xe3 (one K atom per group)
     w_fp8 = torch.arange(e * n * k, dtype=torch.uint8).view(e, n, k).view(torch.float8_e4m3fn)
     ref_fp8 = prepack_moe_weights_xe3(w_fp8)
     tw_fp8, _ = convert_weight_scale_layout(
         w_fp8,
         None,
         LayoutPair(standard_layout("ENK"), standard_layout("NONE")),
-        LayoutPair(int(LayoutTag.EKN_8R16C_K2), int(LayoutTag.NONE)),
+        LayoutPair(int(LayoutTag.EKN_8R16C), int(LayoutTag.NONE)),
     )
     assert tw_fp8.data.shape == layout_shape(
-        LayoutTag.EKN_8R16C_K2, w_fp8.shape, torch.float8_e4m3fn
+        LayoutTag.EKN_8R16C, w_fp8.shape, torch.float8_e4m3fn
     )
     assert torch.equal(tw_fp8.data.view(torch.uint8), ref_fp8.view(torch.uint8))
 
@@ -721,7 +721,7 @@ def test_xpu_moe_gemm_e2e_matches_legacy_prepack(variant):
         pairs = query_supported_layouts(
             "moe_gemm", "xe3p", e, k, n, 0, 0, a.dtype, b.dtype, b_scale.dtype
         )
-        assert pairs == [LayoutPair(int(LayoutTag.EKN_8R16C_K2), int(LayoutTag.E))]
+        assert pairs == [LayoutPair(int(LayoutTag.EKN_8R16C), int(LayoutTag.E))]
         tw, ts = convert_weight_scale_layout(
             b, b_scale, LayoutPair(standard_layout("ENK"), standard_layout("E")), pairs[0]
         )

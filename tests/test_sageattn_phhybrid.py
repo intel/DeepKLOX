@@ -912,7 +912,7 @@ def test_phhybrid_wrapper_forwards_outlier_mode(
 def _check_wrapper_forwarding(layout, method, scale_mode, outlier_mode, monkeypatch):
     native = Mock(return_value=object())
     monkeypatch.setattr(
-        _pi, "_C", SimpleNamespace(sageattn_phhybrid=native, is_xe3p=lambda index: True)
+        torch.ops, "deepklox", SimpleNamespace(sageattn_phhybrid=native, is_xe3p=lambda index: True)
     )
     monkeypatch.setattr(_pi, "_HAS_PHYBRID", True)
     monkeypatch.setattr(_pi, "_HAS_V3_PURE", True)
@@ -954,7 +954,7 @@ def _check_wrapper_forwarding(layout, method, scale_mode, outlier_mode, monkeypa
 def test_phhybrid_wrapper_disables_hmt_when_head_dim_not_supported(method, monkeypatch):
     native = Mock(return_value=object())
     monkeypatch.setattr(
-        _pi, "_C", SimpleNamespace(sageattn_phhybrid=native, is_xe3p=lambda index: True)
+        torch.ops, "deepklox", SimpleNamespace(sageattn_phhybrid=native, is_xe3p=lambda index: True)
     )
     monkeypatch.setattr(_pi, "_HAS_PHYBRID", True)
     monkeypatch.setattr(_pi, "_HAS_V3_PURE", True)
@@ -983,7 +983,7 @@ def test_phhybrid_wrapper_disables_hmt_when_head_dim_not_supported(method, monke
 )
 def test_phhybrid_wrapper_hmt_requires_main_head_build(method, feature, monkeypatch):
     native = Mock()
-    monkeypatch.setattr(_pi, "_C", SimpleNamespace(sageattn_phhybrid=native))
+    monkeypatch.setattr(torch.ops, "deepklox", SimpleNamespace(sageattn_phhybrid=native))
     monkeypatch.setattr(_pi, "_HAS_PHYBRID", True)
     monkeypatch.setattr(_pi, feature, False)
     q = torch.empty((1, 2, 128, 128), dtype=torch.bfloat16)
@@ -1036,11 +1036,11 @@ def test_phhybrid_native_fp8_hmt_default_and_per_call_isolation(
     if layout == "NHD":
         inputs = tuple(t.transpose(1, 2).contiguous() for t in inputs)
     args = (*inputs, layout == "NHD", 1, "fp8", -1.0, 2, 8, scale_mode)
-    default = _pi._C.sageattn_phhybrid(*args)
-    enabled = _pi._C.sageattn_phhybrid(*args, hmt=True)
-    disabled = _pi._C.sageattn_phhybrid(*args, hmt=False)
+    default = torch.ops.deepklox.sageattn_phhybrid(*args)
+    enabled = torch.ops.deepklox.sageattn_phhybrid(*args, hmt=True)
+    disabled = torch.ops.deepklox.sageattn_phhybrid(*args, hmt=False)
     assert torch.equal(default, enabled)
-    assert torch.equal(default, _pi._C.sageattn_phhybrid(*args))
+    assert torch.equal(default, torch.ops.deepklox.sageattn_phhybrid(*args))
     assert not torch.equal(default, disabled)
     assert torch.equal(
         enabled,
@@ -1396,7 +1396,7 @@ def test_phhybrid_native_rejects_partition_capacity_overflow(layout, hmt):
     shape = (1, 129, 17, 128) if layout == "HND" else (1, 17, 129, 128)
     q = torch.empty(shape, dtype=torch.bfloat16, device="xpu")
     with pytest.raises(RuntimeError, match="head count must be <= 128"):
-        _pi._C.sageattn_phhybrid(q, q, q, layout == "NHD", 1, "fp8", hmt=hmt)
+        torch.ops.deepklox.sageattn_phhybrid(q, q, q, layout == "NHD", 1, "fp8", hmt=hmt)
 
 
 @requires_cri

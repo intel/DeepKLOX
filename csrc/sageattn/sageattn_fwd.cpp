@@ -11,7 +11,7 @@
  * V scales: UE8M0, one byte per 32-token group per channel, channel-fastest.
  **************************************************************************************************/
 
-#include <torch/extension.h>
+#include <torch/torch.h>
 #include <ATen/xpu/XPUContext.h>
 #include <c10/core/DeviceGuard.h>
 

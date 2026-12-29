@@ -6,13 +6,12 @@ from typing import Literal, Optional
 
 import torch
 
-from . import _C
 from .sageattn_interface import _rotation_mask, _rotation_signs
 
-_HAS_PHYBRID = hasattr(_C, "sageattn_phhybrid")
-_HAS_V2 = hasattr(_C, "sageattn_v2")
-_HAS_V3_PURE = hasattr(_C, "sageattn_v3")
-_HAS_V3_HYBRID = hasattr(_C, "sageattn_v3_hybrid")
+_HAS_PHYBRID = hasattr(torch.ops.deepklox, "sageattn_phhybrid")
+_HAS_V2 = hasattr(torch.ops.deepklox, "sageattn_v2")
+_HAS_V3_PURE = hasattr(torch.ops.deepklox, "sageattn_v3")
+_HAS_V3_HYBRID = hasattr(torch.ops.deepklox, "sageattn_v3_hybrid")
 
 _HMT_SUPPORTED_HEAD_DIMS = {
     "fp8": (64, 128, 256),
@@ -22,7 +21,7 @@ _HMT_SUPPORTED_HEAD_DIMS = {
 
 
 def _is_cri() -> bool:
-    return hasattr(_C, "is_xe3p") and bool(_C.is_xe3p())
+    return hasattr(torch.ops.deepklox, "is_xe3p") and bool(torch.ops.deepklox.is_xe3p())
 
 
 def sageattn_phhybrid(
@@ -200,9 +199,9 @@ def sageattn_phhybrid(
         )
     if not isinstance(outlier_heads, int) or not 0 <= outlier_heads < heads:
         raise ValueError("outlier_heads must be an integer in [0, H)")
-    if hasattr(_C, "is_xe3p"):
+    if hasattr(torch.ops.deepklox, "is_xe3p"):
         device_index = -1 if q.device.index is None else q.device.index
-        if not _C.is_xe3p(device_index):
+        if not torch.ops.deepklox.is_xe3p(device_index):
             raise RuntimeError("sageattn_phhybrid is supported on CRI (Xe3P) only")
 
     # Dynamic-threshold K selection is done INSIDE the C++ kernel (it reuses
@@ -216,7 +215,7 @@ def sageattn_phhybrid(
     signs = _rotation_signs(q.device, fallback_rotation_seed) if rotation_on else None
     mask = _rotation_mask(q.device, fallback_rotation_seed) if rotation_on else None
 
-    return _C.sageattn_phhybrid(
+    return torch.ops.deepklox.sageattn_phhybrid(
         q, k, v,
         tensor_layout == "NHD",
         outlier_heads,

@@ -5,8 +5,9 @@
 DeepKLOX is a kernel library for Intel GPUs exposing
 FlashAttention-style Python APIs: MHA/GQA/MQA, dense and sparse MLA, MQA
 logits, GDN/KDA, SageAttention, MoE GEMM, mHC and more. Kernels are SYCL C++
-built on SYCL\*TLA (`third-party/sycl-tla`) and registered as one
-PyTorch extension `deepklox._C`. The build currently targets CRI (Xe3P)
+built on SYCL\*TLA (`third-party/sycl-tla`). The default CMake build
+registers operators under `torch.ops.deepklox` when `deepklox/_C.py` loads
+`libdeepklox_ops.so`. The build currently targets CRI (Xe3P)
 only (see "Architecture support" under Shared review rules); future
 architectures will be added.
 
@@ -31,7 +32,7 @@ env vars) > `CMakeLists.txt` > `requirements.txt` > `README.md` / `docs/`.
 | Piece | Location |
 |---|---|
 | SYCL kernels / host launchers | `csrc/<group>/` (Xe3P-specific code in `xe_3/`) |
-| Op declaration + `m.def` registration | `csrc/flash_api.cpp`, guarded by `DEEPKLOX_ENABLED_KERNELS_<GROUP>`; Xe3P-only ops check the device at run time (`is_xe3p_arch()`), not with a build macro |
+| Op declaration + `m.def` registration | `csrc/torch_bindings.cpp` for the dispatcher and `csrc/flash_api.cpp` for legacy pybind bindings, guarded by `DEEPKLOX_ENABLED_KERNELS_<GROUP>`; Xe3P-only ops check the device at run time (`is_xe3p_arch()`), not with a build macro |
 | Kernel group name + source list | `setup.py` (`XPU_KERNEL_GROUPS`, `interface_sources`, `classify_cmake_family`) |
 | Python API | `deepklox/<name>_interface.py`, exported in `deepklox/__init__.py` |
 | Tests | `tests/test_<name>.py` or `tests/<group>/`, using `tests/utils.py::get_scope_params` (`DEEPKLOX_KERNEL_TEST_SCOPE=ci\|full`) |

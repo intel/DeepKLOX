@@ -26,14 +26,11 @@
  * deterministic. Selection is shared across the batch (per-head amax is maxed
  * over B) because the FA indexes heads by original position.
  *
- * The kernels follow the repo's bandwidth idioms from xe_3/x3_qkquant.hpp and
- * x3_vquant.hpp: 256-thread work groups, head_dim as a template parameter so the
- * per-token thread count is a compile-time constant, and tagged handler launches
- * — group_local_memory is only sized for kernels the runtime can name.
- * Amax and general quantization use 8 elements per lane (16-byte BF16 loads).
- * HMT quantization uses 32 elements per lane, reducing subgroup exchanges
- * without changing the FP32 butterfly order. Amax uses grf_size<128> for
- * occupancy; both quantization paths use grf_size<512> for wide accesses.
+ * Both kernels follow the repo's bandwidth idioms from xe_3/x3_qkquant.hpp and
+ * x3_vquant.hpp: 256-thread work groups, 8 elements per lane (16-byte loads),
+ * head_dim as a template parameter so the per-token thread count is a compile
+ * time constant, grf_size<128> for memory-bound occupancy, and a tagged handler
+ * launch — group_local_memory is only sized for kernels the runtime can name.
  **************************************************************************************************/
 
 #pragma once
@@ -46,10 +43,12 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <type_traits>
 #include <vector>
 
 #include "../../register_policy.h"
 #include "../../sycl_launch.h"
+#include "../hmt/sageattn_hmt_launch.hpp"
 
 #ifndef CUTLASS_PRAGMA_UNROLL
 #define CUTLASS_PRAGMA_UNROLL _Pragma("unroll")
@@ -63,12 +62,6 @@ constexpr int kWgSize = 256;
 constexpr int kSubGroups = kWgSize / 32;
 constexpr int kVec = 8;              // elements/lane: 16B BF16 in, 8B FP8 out
 constexpr int kSeqChunk = 128;       // tokens per (head, work group)
-
-// ||H_D x / sqrt(D)||_inf <= sqrt(D) ||x||_inf. A power-of-two
-// margin avoids another amax pass and preserves inverse-scale BF16 rounding.
-constexpr float hmt_scale_bound(int head_dim) {
-  return head_dim == 64 ? 8.f : 16.f;
-}
 
 using Fp8Native = sycl::ext::oneapi::experimental::fp8_e4m3;  // RNE, saturates
 
@@ -118,6 +111,186 @@ inline size_t num_partials(const Layout& lay, bool /*ignored*/) {
   return num_partials(lay);
 }
 
+constexpr float hmt_scale_bound(int head_dim);
+
+template <typename T>
+struct PerHeadFp8HmtEpilogue {
+  float scalar_inverse;
+
+  CUTLASS_DEVICE void store(
+      float const (&values)[32], uint8_t* payload, uint8_t* scales,
+      int64_t head, int64_t row, int channel, int64_t, int dimension,
+      int64_t sequence) const {
+    if (row >= sequence) return;
+    const T inverse(
+        (scales ? reinterpret_cast<float const*>(scales)[head] : scalar_inverse) /
+        hmt_scale_bound(dimension));
+    Vec<uint8_t, 32> encoded;
+    CUTLASS_PRAGMA_UNROLL
+    for (int i = 0; i < 32; ++i) {
+      encoded.v[i] = Fp8Native(T(values[i]) * inverse).vals[0];
+    }
+    *reinterpret_cast<Vec<uint8_t, 32>*>(
+        payload + (head * sequence + row) * dimension + channel) = encoded;
+  }
+};
+
+template <typename T>
+inline void launch_gemm_hmt_main(
+    sycl::queue& queue, const T* input, uint8_t* output, const int* head_map,
+    float amax, const Layout& layout, int heads, const float* inverse) {
+  TORCH_CHECK(layout.B == 1 && layout.D == 128 && !layout.output_nhd,
+              "per-head GEMM HMT requires B1, D128 and compact HND output");
+  static_assert(std::is_same_v<T, sycl::ext::oneapi::bfloat16>);
+  namespace common_hmt = deepklox::sageattn::hmt;
+  using Element = cutlass::bfloat16_t;
+  auto options = at::TensorOptions().device(at::kXPU).dtype(at::kBFloat16);
+  auto matrix = at::empty({128, 128}, options);
+  deepklox::nd_launch(
+      queue, sycl::nd_range<1>(128 * 128, 256),
+      common_hmt::BuildHmtMatrix<Element, 128>{
+          reinterpret_cast<Element*>(matrix.data_ptr()), nullptr});
+  auto* scales = reinterpret_cast<uint8_t*>(const_cast<float*>(inverse));
+  const int64_t padded = (static_cast<int64_t>(layout.S) + 63) / 64 * 64;
+  common_hmt::launch_pair<PerHeadFp8HmtEpilogue<T>>(
+      queue, reinterpret_cast<Element const*>(input),
+      reinterpret_cast<Element const*>(input), matrix, output, scales,
+      output, scales, layout.S, layout.S, padded, padded, heads, 0,
+      layout.stride_s, layout.stride_h, layout.stride_s, layout.stride_h,
+      head_map, layout.H, layout.H,
+      PerHeadFp8HmtEpilogue<T>{amax > 0.f ? kFP8Max / amax : 0.f});
+}
+
+// ============================================================================
+// Preserved fused FWHT comparator; the non-HMT quantizer above is unchanged.
+template <typename T>
+struct QuantMainHmt {
+  const T* in;
+  uint8_t* out;
+  const int* slot_to_head;
+  const float* inv_per_slot;
+  float inv;
+  int B, h_main, S, chunks, head_dim;
+  bool nhd;
+  int64_t stride_b, stride_h, stride_s;
+  int64_t out_b, out_h, out_s;
+
+  QuantMainHmt(const T* input, uint8_t* output, const int* head_map, float amax,
+               const Layout& layout, int heads, const float* inverse)
+      : in(input), out(output), slot_to_head(head_map), inv_per_slot(inverse),
+        inv(amax > 0.f ? kFP8Max / amax : 0.f), B(layout.B), h_main(heads),
+        S(layout.S), chunks(num_chunks(layout.S)), head_dim(layout.D),
+        nhd(layout.nhd), stride_b(layout.stride_b), stride_h(layout.stride_h),
+        stride_s(layout.stride_s) {
+    size_t b, h, s;
+    layout.compact(heads, b, h, s);
+    out_b = b;
+    out_h = h;
+    out_s = s;
+  }
+
+  auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+    return sycl::ext::oneapi::experimental::properties{
+        sycl::ext::oneapi::experimental::sub_group_size<32>,
+        DEEPKLOX_GRF_PROP(512)};
+  }
+
+  void operator()(sycl::nd_item<1> item) const {
+    if (head_dim == 128) run<128>(item);
+    else if (head_dim == 256) run<256>(item);
+    else run<64>(item);
+  }
+
+  template <int HeadDim>
+  void run(sycl::nd_item<1> item) const {
+    constexpr int width = 32;
+    constexpr int threads_per_token = HeadDim / width;
+    constexpr int rows = kWgSize / threads_per_token;
+    constexpr float norm = HeadDim == 128 ? 0x1.6a09e6p-4f :
+                           HeadDim == 256 ? 0.0625f : 0.125f;
+    const int64_t wg = item.get_group(0);
+    const int64_t total = static_cast<int64_t>(B) * h_main;
+    const int64_t bs = nhd ? wg % total : wg / chunks;
+    const int64_t chunk = nhd ? wg / total : wg % chunks;
+    const int64_t batch = bs / h_main, slot = bs % h_main;
+    const int64_t head = slot_to_head[slot];
+    const int tid = item.get_local_id(0);
+    const int token_off = tid / threads_per_token;
+    const int channel = (tid % threads_per_token) * width;
+    const int local_seq =
+        sycl::min(static_cast<int64_t>(kSeqChunk),
+                  static_cast<int64_t>(S) - chunk * kSeqChunk);
+    const T* src = in + batch * stride_b + head * stride_h +
+                   chunk * kSeqChunk * stride_s;
+    uint8_t* dst = out + batch * out_b + slot * out_h +
+                   chunk * kSeqChunk * out_s;
+    const T inverse((inv_per_slot ? inv_per_slot[slot] : inv) /
+                     hmt_scale_bound(HeadDim));
+    auto sg = item.get_sub_group();
+    const int lane = sg.get_local_id()[0];
+    for (int row = 0; row < local_seq; row += rows) {
+      const int t = row + token_off;
+      float values[width] = {};
+      if (t < local_seq) {
+        const auto pack = *reinterpret_cast<const Vec<T, width>*>(
+            src + static_cast<int64_t>(t) * stride_s + channel);
+        CUTLASS_PRAGMA_UNROLL
+        for (int j = 0; j < width; ++j)
+          values[j] = static_cast<float>(pack.v[j]);
+      }
+      CUTLASS_PRAGMA_UNROLL
+      for (int step = 1; step < width; step *= 2) {
+        CUTLASS_PRAGMA_UNROLL
+        for (int j = 0; j < width; ++j) {
+          if ((j & step) == 0) {
+            const float a = values[j], b = values[j + step];
+            values[j] = a + b;
+            values[j + step] = a - b;
+          }
+        }
+      }
+      CUTLASS_PRAGMA_UNROLL
+      for (int step = 1; step < threads_per_token; step *= 2) {
+        CUTLASS_PRAGMA_UNROLL
+        for (int j = 0; j < width; ++j) {
+          const float other = sycl::select_from_group(sg, values[j], lane ^ step);
+          values[j] = (lane & step) ? other - values[j] : values[j] + other;
+        }
+      }
+      if (t < local_seq) {
+        Vec<uint8_t, width> packed;
+        CUTLASS_PRAGMA_UNROLL
+        for (int j = 0; j < width; ++j)
+          packed.v[j] = Fp8Native(T(values[j] * norm) * inverse).vals[0];
+        *reinterpret_cast<Vec<uint8_t, width>*>(
+            dst + static_cast<int64_t>(t) * out_s + channel) = packed;
+      }
+    }
+  }
+};
+
+template <typename T>
+inline void launch_quant_main(sycl::queue& queue, const T* input, uint8_t* output,
+                              const int* head_map, float amax,
+                              const Layout& layout, int heads,
+                              const float* inverse, bool hmt) {
+  if (!hmt) {
+    launch_quant_main<T>(
+        queue, input, output, head_map, amax, layout, heads, inverse);
+    return;
+  }
+  if (deepklox::sageattn::hmt::gemm_enabled()) {
+    launch_gemm_hmt_main<T>(
+        queue, input, output, head_map, amax, layout, heads, inverse);
+    return;
+  }
+  const int64_t groups =
+      static_cast<int64_t>(layout.B) * heads * num_chunks(layout.S);
+  deepklox::nd_launch(
+      queue, sycl::nd_range<1>(groups * kWgSize, kWgSize),
+      QuantMainHmt<T>(input, output, head_map, amax, layout, heads, inverse));
+}
+
 // ============================================================================
 // Step 1a — per-head amax of K in one launch.
 //
@@ -137,13 +310,12 @@ struct HeadAmax {
   float* partial;  // [B*H][chunks], one slot per work group
   int B, H, S, chunks, head_dim;
   size_t stride_b, stride_h, stride_s;
-  bool nhd = false;
 
   HeadAmax() = default;
   HeadAmax(const T* k_, float* a, const Layout& l)
       : k(k_), partial(a), B(l.B), H(l.H), S(l.S),
         chunks(num_chunks(l.S)), head_dim(l.D), stride_b(l.stride_b),
-        stride_h(l.stride_h), stride_s(l.stride_s), nhd(l.nhd) {}
+        stride_h(l.stride_h), stride_s(l.stride_s) {}
 
   HeadAmax(const T* /*q_*/, const T* k_, const T* /*v_*/, float* a, const Layout& l)
       : HeadAmax(k_, a, l) {}
@@ -182,12 +354,8 @@ struct HeadAmax {
     constexpr int kRows = kWgSize / kTPT;         // rows one pass covers
 
     const int wg = int(item.get_group(0));
-    // In NHD ([B, S, H, D]), schedule all heads of the same kSeqChunk in
-    // adjacent workgroups so concurrent WGs share the L2/L3 cache lines of
-    // those token rows instead of thrashing across H*D token strides.
-    const int total_bh = B * H;
-    const int bh = nhd ? (wg % total_bh) : (wg / chunks);
-    const int chunk = nhd ? (wg / total_bh) : (wg - bh * chunks);
+    const int bh = wg / chunks;
+    const int chunk = wg - bh * chunks;
     const int b = bh / H, h = bh - b * H;
 
     const int tid = int(item.get_local_id(0));
@@ -214,7 +382,7 @@ struct HeadAmax {
     // writer is picked out afterwards.
     const float m = block_max(item, local_max);
     if (tid != 0) return;
-    partial[bh * chunks + chunk] = m;
+    partial[wg] = m;
   }
 };
 
@@ -238,8 +406,10 @@ struct Partition {
   std::array<float, kMaxHeads> slot_inv_v{};
 };
 
-// Inverses and amax retain the original K-only calibration. The fused
-// quantizer applies the margin to the inverse; attention needs its reciprocal.
+constexpr float hmt_scale_bound(int head_dim) {
+  return head_dim == 64 ? 8.f : 16.f;
+}
+
 inline void apply_hmt_dequant_scales(Partition& p, int head_dim) {
   const float margin = hmt_scale_bound(head_dim);
   p.scale_q *= margin;
@@ -387,7 +557,7 @@ inline Partition select_outliers_qk(const float* head_amax, int B, int H, int K)
 // scale is applied in the native type (7-bit mantissa, far above E4M3's 3-bit)
 // and the SYCL e4m3 constructor emits one hardware cvt that saturates to 448.
 // ============================================================================
-template <typename T, bool Hmt = false>
+template <typename T>
 struct QuantMain {
   const T* in;
   uint8_t* out;
@@ -397,7 +567,6 @@ struct QuantMain {
   int B, h_main, S, chunks, head_dim;
   size_t stride_b, stride_h, stride_s;   // source (H heads)
   size_t out_b, out_h, out_s;            // destination (h_main heads)
-  bool nhd = false;
 
   QuantMain() = default;
   QuantMain(const T* in_, uint8_t* o, const int* s2h, float amax,
@@ -407,7 +576,7 @@ struct QuantMain {
         inv_per_slot(inv_per_slot_),
         B(l.B), h_main(h_main_), S(l.S),
         chunks(num_chunks(l.S)), head_dim(l.D), stride_b(l.stride_b),
-        stride_h(l.stride_h), stride_s(l.stride_s), nhd(l.nhd) {
+        stride_h(l.stride_h), stride_s(l.stride_s) {
     l.compact(h_main_, out_b, out_h, out_s);
   }
 
@@ -425,18 +594,11 @@ struct QuantMain {
 
   template <int HeadDim>
   void run(sycl::nd_item<1> item) const {
-    constexpr int kVec = Hmt ? 32 : phhybrid_quant::kVec;
-    static_assert(HeadDim == 64 || HeadDim == 128 || HeadDim == 256);
-    static_assert(HeadDim % kVec == 0 && HeadDim / kVec <= 32);
     constexpr int kTPT = HeadDim / kVec;
-    static_assert(32 % kTPT == 0);
-    static_assert(kWgSize % 32 == 0 && kWgSize % kTPT == 0);
     constexpr int kRows = kWgSize / kTPT;
 
     const int wg = int(item.get_group(0));
-    const int total_bs = B * h_main;
-    const int bs = nhd ? (wg % total_bs) : (wg / chunks);
-    const int chunk = nhd ? (wg / total_bs) : (wg - bs * chunks);
+    const int bs = wg / chunks, chunk = wg - bs * chunks;
     const int b = bs / h_main, slot = bs - b * h_main;
     const int h = slot_to_head[slot];
 
@@ -452,65 +614,17 @@ struct QuantMain {
     uint8_t* dst = out + size_t(b) * out_b + size_t(slot) * out_h +
                    size_t(chunk) * kSeqChunk * out_s;
 
-    const float cur_inv = (inv_per_slot ? inv_per_slot[slot] : inv) /
-                         (Hmt ? hmt_scale_bound(HeadDim) : 1.f);
+    const float cur_inv = inv_per_slot ? inv_per_slot[slot] : inv;
     const T inv_t = T(cur_inv);
-    if constexpr (!Hmt) {
-      for (int t = token_off; t < local_seq; t += kRows) {
-        auto pack = *reinterpret_cast<const Vec<T, kVec>*>(
-            src + size_t(t) * stride_s + channel0);
-        Vec<uint8_t, kVec> vout;
-        CUTLASS_PRAGMA_UNROLL
-        for (int j = 0; j < kVec; ++j)
-          vout.v[j] = Fp8Native(pack.v[j] * inv_t).vals[0];
-        *reinterpret_cast<Vec<uint8_t, kVec>*>(
-            dst + size_t(t) * out_s + channel0) = vout;
-      }
-    } else {
-      constexpr float norm = HeadDim == 128 ? 0x1.6a09e6p-4f :
-                             HeadDim == 256 ? 0.0625f : 0.125f;
-      auto sg = item.get_sub_group();
-      const int lane = int(sg.get_local_id()[0]);
-      // Uniform iteration count is required even when only one of the rows
-      // sharing a subgroup is valid in the final chunk.
-      for (int row = 0; row < local_seq; row += kRows) {
-        const int t = row + token_off;
-        float values[kVec] = {};
-        if (t < local_seq) {
-          auto pack = *reinterpret_cast<const Vec<T, kVec>*>(
-              src + size_t(t) * stride_s + channel0);
-          CUTLASS_PRAGMA_UNROLL
-          for (int j = 0; j < kVec; ++j)
-            values[j] = static_cast<float>(pack.v[j]);
-        }
-        CUTLASS_PRAGMA_UNROLL
-        for (int step = 1; step < kVec; step *= 2) {
-          CUTLASS_PRAGMA_UNROLL
-          for (int j = 0; j < kVec; ++j) {
-            if ((j & step) == 0) {
-              const float a = values[j], b = values[j + step];
-              values[j] = a + b;
-              values[j + step] = a - b;
-            }
-          }
-        }
-        CUTLASS_PRAGMA_UNROLL
-        for (int step = 1; step < kTPT; step *= 2) {
-          CUTLASS_PRAGMA_UNROLL
-          for (int j = 0; j < kVec; ++j) {
-            const float other = sycl::select_from_group(sg, values[j], lane ^ step);
-            values[j] = (lane & step) ? other - values[j] : values[j] + other;
-          }
-        }
-        if (t < local_seq) {
-          Vec<uint8_t, kVec> vout;
-          CUTLASS_PRAGMA_UNROLL
-          for (int j = 0; j < kVec; ++j)
-            vout.v[j] = Fp8Native(T(values[j] * norm) * inv_t).vals[0];
-          *reinterpret_cast<Vec<uint8_t, kVec>*>(
-              dst + size_t(t) * out_s + channel0) = vout;
-        }
-      }
+    for (int t = token_off; t < local_seq; t += kRows) {
+      auto pack = *reinterpret_cast<const Vec<T, kVec>*>(
+          src + size_t(t) * stride_s + channel0);
+      Vec<uint8_t, kVec> vout;
+      CUTLASS_PRAGMA_UNROLL
+      for (int j = 0; j < kVec; ++j)
+        vout.v[j] = Fp8Native(pack.v[j] * inv_t).vals[0];
+      *reinterpret_cast<Vec<uint8_t, kVec>*>(
+          dst + size_t(t) * out_s + channel0) = vout;
     }
   }
 };
@@ -527,15 +641,6 @@ struct QuantMain {
 struct HeadAmaxTag {};
 struct HeadAmaxKTag {};
 struct QuantMainTag {};
-struct QuantMainHmtTag {};
-
-// GRF per kernel (set in each functor's get()), matching x3_vquant's two
-// stages exactly.
-//   amax  -> grf_size<128>. It reduces, so it wants many work groups resident
-//            to keep memory requests in flight (x3_qkquant uses the same).
-//   quant -> grf_size<512>. A pure read-convert-write with no barrier, so the
-//            wide register file lets each work group hold more of the row and
-//            issue wider bursts; a 128-wide file would cut that residency.
 
 // Step 1a: per-head amax of K in one launch.
 // `d_partial` holds num_partials(lay) floats; every slot is written, so it needs no zeroing.
@@ -556,22 +661,12 @@ inline void launch_head_amax(sycl::queue& q, const T* /*q_in*/, const T* k_in,
 
 // Steps 2/3 for one operand: quantize the main heads into the compact FP8
 // tensor. `d_s2h` is the device slot->head map (h_main ints), `amax` the
-// main-head amax passed by value. HMT applies a full normalized FWHT before
-// FP8 conversion, with a hmt_scale_bound(D) margin on the original scale.
-// The caller must multiply the corresponding attention dequant scale by that
-// margin (apply_hmt_dequant_scales does this for a Partition).
+// main-head amax passed by value.
 template <typename T>
 inline void launch_quant_main(sycl::queue& q, const T* in, uint8_t* out,
                               const int* d_s2h, float amax, const Layout& lay,
-                              int h_main, const float* d_inv_per_slot = nullptr,
-                              bool hmt = false) {
+                              int h_main, const float* d_inv_per_slot = nullptr) {
   const size_t n = size_t(lay.B) * h_main * num_chunks(lay.S);
-  if (hmt && (lay.D == 64 || lay.D == 128 || lay.D == 256)) {
-    deepklox::nd_launch<QuantMainHmtTag>(
-        q, sycl::nd_range<1>(sycl::range<1>(n * kWgSize), sycl::range<1>(kWgSize)),
-        QuantMain<T, true>(in, out, d_s2h, amax, lay, h_main, d_inv_per_slot));
-    return;
-  }
   deepklox::nd_launch<QuantMainTag>(
       q, sycl::nd_range<1>(sycl::range<1>(n * kWgSize), sycl::range<1>(kWgSize)),
       QuantMain<T>(in, out, d_s2h, amax, lay, h_main, d_inv_per_slot));
@@ -691,7 +786,7 @@ inline void run_quantizer(sycl::queue& q, const T* q_in, const T* k_in,
                           const T* v_in, uint8_t* q_out, uint8_t* k_out,
                           uint8_t* v_out, const Layout& lay, int K,
                           Partition& p, float* d_part_ext = nullptr,
-                          int* d_s2h_ext = nullptr, bool hmt = false) {
+                          int* d_s2h_ext = nullptr) {
   p = run_partition<T>(q, k_in, lay, K, d_part_ext);
   const int h_main = p.heads_main;
   if (h_main <= 0) return;  // degenerate: every head is an outlier
@@ -700,10 +795,9 @@ inline void run_quantizer(sycl::queue& q, const T* q_in, const T* k_in,
   q.memcpy(d_s2h, p.slot_to_head.data(), size_t(h_main) * sizeof(int)).wait();
 
   // ---- Steps 2 and 3: quantize the main heads of K, then Q and V ----
-  launch_quant_main<T>(q, k_in, k_out, d_s2h, p.amax_k, lay, h_main, nullptr, hmt);
-  launch_quant_main<T>(q, q_in, q_out, d_s2h, p.amax_q, lay, h_main, nullptr, hmt);
+  launch_quant_main<T>(q, k_in, k_out, d_s2h, p.amax_k, lay, h_main);
+  launch_quant_main<T>(q, q_in, q_out, d_s2h, p.amax_q, lay, h_main);
   launch_quant_main<T>(q, v_in, v_out, d_s2h, p.amax_v, lay, h_main);
-  if (hmt) apply_hmt_dequant_scales(p, lay.D);
   q.wait();
   if (!d_s2h_ext) {
     sycl::free(d_s2h, q);

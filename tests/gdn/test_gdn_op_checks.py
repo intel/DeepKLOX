@@ -209,6 +209,8 @@ _CPU_CALLS = {
     "gated_delta_rule_decode": [
         CPU, CPU, CPU, None, None, CPU, None, CPU, None, None, None, None, 1.0,
         False, False, None, None, 1e-6, "silu"],
+    "gated_delta_rule_decode_with_conv": [
+        CPU, CPU, None, "silu", *[CPU] * 7, None, *[1] * 4, 1.0, None],
     "gated_delta_rule_mtp": [
         CPU, CPU, CPU, CPU, CPU, None, CPU, None, CPU, *[None] * 5, 1.0, False,
         False, False, None, None, 1e-6, "silu"],
@@ -235,6 +237,10 @@ def test_cpu_tensors_rejected_by_device_check(op):
         pytest.skip(f"{op} needs a deepklox build with the gdn kernel group")
     args = [torch.zeros(4) if a is CPU else a for a in _CPU_CALLS[op]]
     with pytest.raises(
-        RuntimeError, match=re.escape(f"{op}: requires an Xe3P (CRI) device")
+        RuntimeError,
+        match=(
+            f"{re.escape(f'{op}: requires an Xe3P (CRI) device')}"
+            f"|Could not run 'deepklox::{re.escape(op)}' with arguments from the 'CPU' backend"
+        ),
     ):
         getattr(_C, op)(*args)

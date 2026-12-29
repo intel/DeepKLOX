@@ -16,7 +16,6 @@ from typing import Optional
 
 import torch
 
-from . import _C
 
 __all__ = [
     "conv3d_cf",
@@ -39,7 +38,7 @@ def _device_ok(x: torch.Tensor, weight: torch.Tensor) -> bool:
     if weight.dtype != torch.bfloat16 or weight.device != x.device:
         return False
     index = x.device.index if x.device.index is not None else torch.xpu.current_device()
-    return bool(_C.is_xe3p(index))
+    return bool(torch.ops.deepklox.is_xe3p(index))
 
 
 def conv3d_cl_prepare_weight(weight: torch.Tensor) -> torch.Tensor:
@@ -79,7 +78,7 @@ def conv3d_cl_supported(
     """Whether :func:`conv3d_cl` takes ``x`` (``[N, Cin, D, H, W]``, or ``[N, Cin, H, W]`` for a 2-D conv) with
     ``nn.Conv3d`` / ``nn.Conv2d`` weights ``weight``, spatial padding ``padding`` and the given ``x_prev`` /
     ``zero_frames``."""
-    if not hasattr(_C, "conv3d_cl_fwd") or not _device_ok(x, weight):
+    if not hasattr(torch.ops.deepklox, "conv3d_cl_fwd") or not _device_ok(x, weight):
         return False
     if padding not in (0, 1) or zero_frames < 0:
         return False
@@ -249,7 +248,7 @@ def conv3d_cl(
                 )
             res5 = as5(residual)
         out5 = as5(out)
-    _C.conv3d_cl_fwd(
+    torch.ops.deepklox.conv3d_cl_fwd(
         x5, weight_packed, bias, out5, kd, padding, x_prev, zero_frames, res5
     )
     return out
@@ -282,7 +281,7 @@ def conv3d_cf_supported(
     """Whether :func:`conv3d_cf` takes ``x`` (contiguous ``[1, Cin, T, Hin, Win]``, or ``[N, Cin, Hin, Win]`` with 2-D
     weights) with ``nn.Conv3d`` / ``nn.Conv2d`` weights ``weight``, spatial padding ``padding`` and the given
     ``x_prev`` / ``zero_frames``."""
-    if not hasattr(_C, "conv3d_cf_fwd") or not _device_ok(x, weight):
+    if not hasattr(torch.ops.deepklox, "conv3d_cf_fwd") or not _device_ok(x, weight):
         return False
     if padding not in (0, 1) or zero_frames < 0 or weight.dim() != x.dim():
         return False
@@ -403,5 +402,5 @@ def conv3d_cf(
     out5 = _cf_view(out) if tuple(out.shape) == shape else None
     if out5 is None:
         raise ValueError(f"conv3d_cf: out must be a contiguous {list(shape)} tensor")
-    _C.conv3d_cf_fwd(x5, weight_packed, bias, out5, kd, padding, x_prev, zero_frames)
+    torch.ops.deepklox.conv3d_cf_fwd(x5, weight_packed, bias, out5, kd, padding, x_prev, zero_frames)
     return out

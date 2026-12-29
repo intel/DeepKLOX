@@ -12,6 +12,7 @@ prefill with a bf16 carried state, decode, and MTP) and holds every row that ran
 
 from __future__ import annotations
 
+import importlib.util
 from pathlib import Path
 
 import pytest
@@ -64,6 +65,50 @@ FULL_SCOPE_PARAMS = {
         "--decode-batch-sizes",
         "10,256",
     ],
+    "stream": [
+        "--shape-set",
+        "qwen38",
+        "--scenario",
+        "decode",
+        "--ops",
+        "stream",
+        "--decode-batch-sizes",
+        "16",
+    ],
+    "stream_mtp": [
+        "--shape-set",
+        "qwen38-mtp",
+        "--scenario",
+        "decode",
+        "--ops",
+        "stream",
+        "--decode-batch-sizes",
+        "32",
+    ],
+    "stream_prefill": [
+        "--shape-set",
+        "qwen38",
+        "--scenario",
+        "prefill",
+        "--ops",
+        "stream",
+        "--prefill-seq-lens",
+        "8192",
+    ],
+    "stream_all": [
+        "--shape-set",
+        "qwen38",
+        "--scenario",
+        "all",
+        "--ops",
+        "layer,stream",
+        "--layers",
+        "2",
+        "--prefill-seq-lens",
+        "1024",
+        "--decode-batch-sizes",
+        "4",
+    ],
 }
 CI_SCOPE_PARAMS = {
     "prefill": [
@@ -114,12 +159,82 @@ CI_SCOPE_PARAMS = {
         "1,64",
     ],
     "mtp": ["--shape-set", "tp2", "--scenario", "decode", "--layers", "2"],
+    "stream": [
+        "--shape-set",
+        "qwen38",
+        "--scenario",
+        "decode",
+        "--ops",
+        "stream",
+        "--layers",
+        "2",
+        "--decode-batch-sizes",
+        "4",
+    ],
+    "stream_mtp": [
+        "--shape-set",
+        "qwen38-mtp",
+        "--scenario",
+        "decode",
+        "--ops",
+        "stream",
+        "--layers",
+        "2",
+        "--decode-batch-sizes",
+        "4",
+    ],
+    "stream_prefill": [
+        "--shape-set",
+        "qwen38",
+        "--scenario",
+        "prefill",
+        "--ops",
+        "stream",
+        "--layers",
+        "2",
+        "--prefill-seq-lens",
+        "1024",
+    ],
+    "stream_all": [
+        "--shape-set",
+        "qwen38",
+        "--scenario",
+        "all",
+        "--ops",
+        "layer,stream",
+        "--layers",
+        "2",
+        "--prefill-seq-lens",
+        "1024",
+        "--decode-batch-sizes",
+        "4",
+    ],
 }
-_SCENARIOS = ("prefill", "prefill_split", "prefill_carried", "decode", "mtp")
+_SCENARIOS = (
+    "prefill",
+    "prefill_split",
+    "prefill_carried",
+    "decode",
+    "mtp",
+    "stream",
+    "stream_mtp",
+    "stream_prefill",
+    "stream_all",
+)
 _ARGV = {
     name: get_scope_params(FULL_SCOPE_PARAMS, CI_SCOPE_PARAMS, name)
     for name in _SCENARIOS
 }
+
+
+# The stream rows that call the causal_conv1d kernel group's varlen conv
+# (stream_mtp's conv is in the gdn group).
+_CONV_GROUP_SCENARIOS = ("stream", "stream_prefill", "stream_all")
+_CONV_GROUP_OPS = (
+    "causal_conv1d_prepare_weight",
+    "causal_conv1d_varlen_fwd",
+    "causal_conv1d_varlen_update",
+)
 
 
 def _run_bench(tmp_path, scenario):
@@ -132,6 +247,10 @@ def _run_bench(tmp_path, scenario):
 def test_estimate_covers_and_tracks_the_peak(tmp_path, scenario):
     if _prefill_backend() != "xe3p":
         pytest.skip("the benchmark's fused prefill op and conv kernels run on Xe3p")
+    if scenario in _CONV_GROUP_SCENARIOS and not all(
+        hasattr(_C, op) for op in _CONV_GROUP_OPS
+    ):
+        pytest.skip("the stream's varlen conv needs the causal_conv1d kernel group")
     rows = _run_bench(tmp_path, scenario)
 
     def name(r):
@@ -152,3 +271,36 @@ def test_estimate_covers_and_tracks_the_peak(tmp_path, scenario):
         pytest.skip(f"every {scenario} case is SKIP_MEM on this card")
     assert ran, f"no {scenario} case ran: {[r['status'] for r in rows]}"
     check_estimates(ran, name)
+    # A stream row's kernel columns split the GDN kernel from the conv kernel.
+    for r in ran:
+        if r["op"] == "stream":
+            assert float(r["gdn_kernel_us"]) > 0, name(r)
+            assert float(r["conv_kernel_us"]) > 0, name(r)
+
+
+def test_stream_kernel_columns_split_conv_from_gdn():
+    """gdn_kernel_us and conv_kernel_us sum disjoint kernels: the conv kernels,
+    in the gdn namespace or not, never count as GDN."""
+    spec = importlib.util.spec_from_file_location("benchmark_model_gdn", _BENCH)
+    bench = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(bench)
+    conv = (
+        "void deepklox::gdn::mtp_detail::Kernel<cute::bfloat16_t, 4>",
+        "deepklox::gdn::detail::ChunkConvQKVTiledKernel<cute::bfloat16_t>",
+        "deepklox::causal_conv1d::detail::CausalConv1dUpdateKernel<bf16, bf16, 4, 1>",
+        "deepklox::causal_conv1d::detail::CausalConv1dFwdKernel",
+        "deepklox::(anonymous namespace)::CausalConvUpdateKernel<bf16, true>",
+    )
+    gdn = (
+        "deepklox::gdn::detail::recurrent::RecurrentGdnKernel<cute::bfloat16_t>",
+        "deepklox::gdn::detail::ChunkComputeAO2InvKernel<cute::bfloat16_t>",
+        "deepklox::gdn::detail::ChunkFwdOKernel<cute::bfloat16_t>",
+        "deepklox::gdn::verify::GdnVerifyKernelRowMajor<cute::bfloat16_t>",
+    )
+    other = ("layer_norm_fwd_kernel", "gemm_kernel<bf16>")
+    for name in conv:
+        assert bench._is_conv_kernel(name) and not bench._is_gdn_kernel(name), name
+    for name in gdn:
+        assert bench._is_gdn_kernel(name) and not bench._is_conv_kernel(name), name
+    for name in other:
+        assert not bench._is_gdn_kernel(name) and not bench._is_conv_kernel(name), name

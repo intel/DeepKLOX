@@ -5,7 +5,7 @@
 import contextlib
 import math
 import re
-from typing import Optional
+from typing import Callable, Optional
 
 import pytest
 import torch
@@ -20,6 +20,48 @@ D256_VARLEN_GQA_CASE = ((64, 4), ([129, 257] + [17] * 6, [161, 321] + [31] * 6))
 # ceil(q / 256) * batch * hq >= 4 * (number of XeCores); both shapes leave room for large Xe-core counts.
 MIXED_CAUSAL_LARGE_Q_SHAPE = (2, 1024, 4096, 32, 4)  # (batch, q, kv, hq, hk)
 MIXED_CAUSAL_LARGE_Q_VARLEN_CASE = ((32, 4), ([1024] * 4, [4096] * 4))
+
+
+def _gqa8_heads(min_heads):
+    """Query heads (a multiple of 8, GQA 8) of at least min_heads."""
+    return 8 * max(1, math.ceil(min_heads / 8))
+
+
+def d256_bf16_mono_case(causal, tile_rows):
+    """(query_len, kv_len, hq, hk) of one sequence for which xe35_bf16_d256_mono_tile_rows picks
+    tile_rows; heads scale with the XeCore count. Causal tile_rows 0 is the short shape that
+    falls back to the low-wave Q64xK64xSG8 CuTe tile instead."""
+    cores = torch.xpu.get_device_properties().gpu_subslice_count
+    if causal:
+        q, kv, hq = {
+            0: (1024, 1024, 8),
+            64: (1024, 2048, 8),
+            128: (1024, 2048, _gqa8_heads(cores / 2)),
+            256: (4096, 4096, _gqa8_heads(cores / 4)),
+        }[tile_rows]
+    else:
+        q, kv, hq = {
+            64: (512, 512, 8),
+            128: (512, 512, _gqa8_heads(cores / 2)),
+            256: (512, 2048, _gqa8_heads(cores)),
+            512: (512, 4096, _gqa8_heads(2 * cores)),
+        }[tile_rows]
+    return q, kv, hq, hq // 8
+
+
+def h128_mono_varlen_case(causal):
+    """(query_len, kv_len, hq, hk) of one varlen sequence that the hdim128 FP8 E4M3 (and, on CRI
+    SKU1, BF16) monolithic kernels take; heads scale with the XeCore count."""
+    cores = torch.xpu.get_device_properties().gpu_subslice_count
+    if causal:
+        q = kv = 2048
+        hq = _gqa8_heads(3 * cores / 4)
+    else:
+        # Non-causal varlen takes the mono kernels above 2048 query rows only.
+        q = kv = 2560
+        hq = _gqa8_heads(2 * cores / 5)
+    return q, kv, hq, hq // 8
+
 
 MHA_PREFILL_FULL_SCOPE_PARAMS = {
     "default": {
@@ -178,6 +220,39 @@ class QuantizedMha:
     @property
     def rtol(self) -> float:
         return 2e-2 if self.kind == "bf16q_fp8kv" else self.tolerance
+
+
+def check_decode_replay(
+    run: Callable[[], torch.Tensor], v_cache: torch.Tensor, expected: torch.Tensor,
+    *, atol: float, rtol: float,
+) -> None:
+    side = torch.xpu.Stream()
+    side.wait_stream(torch.xpu.current_stream())
+    with torch.xpu.stream(side):
+        run()
+    torch.xpu.current_stream().wait_stream(side)
+    graph = torch.xpu.XPUGraph()
+    with torch.xpu.graph(graph, stream=side):
+        static_out = run()
+    # Negating V preserves the attention weights and negates the reference.
+    if v_cache.dtype == FP8_DTYPE:
+        v_cache.view(torch.uint8).bitwise_xor_(0x80)
+    else:
+        v_cache.neg_()
+    static_out.fill_(float("nan"))
+    graph.replay()
+    torch.xpu.synchronize()
+    torch.testing.assert_close(static_out.float().cpu(), -expected.float(), atol=atol, rtol=rtol)
+
+
+def fp16q_fp8kv_bf16_tolerance(max_v_scale: float, min_kv: int) -> dict[str, float]:
+    # BF16 output rounding plus FP16 P rounding. Near cancellation, budget
+    # two FP16 epsilons at the RMS of a mean of unit-variance V samples.
+    eps = torch.finfo(torch.float16).eps
+    return {
+        "atol": 2 * eps * max_v_scale / math.sqrt(min_kv),
+        "rtol": torch.finfo(torch.bfloat16).eps / 2 + eps,
+    }
 
 
 def mha_varlen_ref(q, k, v, cu_q, cu_k, causal, intermediate_dtype=None):
@@ -385,6 +460,18 @@ def skip_if_head_dim_unsupported(kind: str, head_size: int, varlen: bool = False
         pytest.skip("hdim512 has no varlen kernels")
     if kind == "fp4_e2m1" and head_size in (96, 512):
         pytest.skip(f"hdim{head_size} has no E2M1 kernels")
+
+
+@contextlib.contextmanager
+def skip_if_head_dim_not_built(head_size):
+    """Skip when the head dim was left out of the build (DEEPKLOX_MHA_HEAD_DIMS; CI builds 128,256)."""
+    try:
+        yield
+    except RuntimeError as e:
+        message = str(e)
+        if f"MHA head_dim {head_size} was not built" in message:
+            pytest.skip(message.splitlines()[0])
+        raise
 
 
 @contextlib.contextmanager

@@ -6,12 +6,10 @@ from typing import List, Optional, Union
 
 import torch
 
-from . import _C
-
 
 def _kernel(name):
     try:
-        return getattr(_C, name)
+        return getattr(torch.ops.deepklox, name)
     except AttributeError as exc:
         raise RuntimeError(
             f"{name} was not built; install with DEEPKLOX_ENABLED_KERNELS=norm"
@@ -91,8 +89,17 @@ def fused_norm_rope_quant(
     if qk_rotation is False:
         qk_rotation = None
     return _kernel("fused_norm_rope_quant")(
-        qkv, q_weight, k_weight, cos_sin, epsilon, positions, ring_precision,
-        smooth_v, qk_rotation, rotation_seed, valid_kv_len,
+        qkv,
+        q_weight,
+        k_weight,
+        cos_sin,
+        epsilon,
+        positions,
+        ring_precision,
+        smooth_v,
+        qk_rotation,
+        rotation_seed,
+        valid_kv_len,
     )
 
 
@@ -124,11 +131,20 @@ def fused_add_layer_norm_quant(
         LayerNorm output is converted to BF16 before quantization, including
         for FP32 and FP16 inputs. All input pointers must be 16-byte aligned.
     """
-    return _kernel("fused_add_layer_norm_quant")(x, y, gate, weight, bias, eps)
+    return list(_kernel("fused_add_layer_norm_quant")(x, y, gate, weight, bias, eps))
 
 
-def head_rms_norm_forward(*args, **kwargs):
-    return _kernel("head_rms_norm_forward")(*args, **kwargs)
+def head_rms_norm_forward(x, gamma, norm_head_start, norm_head_num, eps):
+    """Normalize selected heads in place and return the input tensor."""
+    if _head_rms_norm is None:
+        raise RuntimeError(
+            "head_rms_norm_forward was not built; install with DEEPKLOX_ENABLED_KERNELS=norm"
+        )
+    _head_rms_norm(x, gamma, norm_head_start, norm_head_num, eps)
+    return x
+
+
+_head_rms_norm = getattr(torch.ops.deepklox, "head_rms_norm_forward", None)
 
 
 def add_rms_norm_mxfp4_quant(
@@ -137,7 +153,7 @@ def add_rms_norm_mxfp4_quant(
     weight: torch.Tensor,
     eps: float,
     return_normed: bool = False,
-) -> List[torch.Tensor]:
+) -> List[Optional[torch.Tensor]]:
     """Fuse residual add, RMSNorm and MXFP4 (group-32) quantization.
 
     Args:
@@ -152,15 +168,14 @@ def add_rms_norm_mxfp4_quant(
 
     Returns:
         [q, scale, normed]: q is uint8 [M, K / 2] packed E2M1 (low nibble is
-        the even element), scale is float8_e8m0fnu [M, K / 32], and normed is
-        [M, K] (an undefined tensor unless return_normed). Matches
+        the even element) and scale is float8_e8m0fnu [M, K / 32].
+        The third element is the normalized [M, K] tensor when
+        ``return_normed=True`` and ``None`` otherwise. Matches
         fused_add_rms_norm followed by per-token-group MXFP4 quantization of
         the rounded normed values. x, residual and weight must be 16-byte
         aligned.
     """
-    return _kernel("add_rms_norm_mxfp4_quant")(
-        x, residual, weight, eps, return_normed
-    )
+    return _kernel("add_rms_norm_mxfp4_quant")(x, residual, weight, eps, return_normed)
 
 
 def head_rms_norm_dynamic_quant_forward(*args, **kwargs):
@@ -177,4 +192,4 @@ def grouped_gemma_rmsnorm(
     epsilon: float,
     num_groups: int,
 ) -> torch.Tensor:
-    return _C.grouped_gemma_rmsnorm(inputs, weight, epsilon, num_groups)
+    return _kernel("grouped_gemma_rmsnorm")(inputs, weight, epsilon, num_groups)

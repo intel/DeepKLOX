@@ -11,7 +11,6 @@
 #include <ATen/Dispatch.h>
 #include <c10/xpu/XPUStream.h>
 #include <sycl/sycl.hpp>
-#include <torch/extension.h>
 
 namespace {
 
@@ -106,9 +105,9 @@ namespace {
                 Kernel{rows, epsilon, x, gamma, selection});
     }
 
-    torch::Tensor head_rms_norm_forward(
-            torch::Tensor X,
-            const torch::Tensor& gamma,
+    at::Tensor head_rms_norm_forward(
+            at::Tensor X,
+            const at::Tensor& gamma,
             int64_t norm_head_start,
             int64_t norm_head_num,
             double eps) {
@@ -126,7 +125,7 @@ namespace {
                 X.scalar_type() == at::ScalarType::BFloat16,
                 "X must be float16 or bfloat16");
 
-        const torch::Tensor gamma_cast =
+        const at::Tensor gamma_cast =
             (gamma.scalar_type() == X.scalar_type())
             ? gamma
             : gamma.to(X.scalar_type());
@@ -192,8 +191,8 @@ namespace {
 } // namespace
 
 namespace FLASH_NAMESPACE {
-torch::Tensor head_rms_norm_forward(
-        torch::Tensor X, const torch::Tensor& gamma,
+at::Tensor head_rms_norm_forward(
+        at::Tensor X, const at::Tensor& gamma,
         int64_t norm_head_start, int64_t norm_head_num, double eps) {
     return ::head_rms_norm_forward(X, gamma, norm_head_start, norm_head_num, eps);
 }

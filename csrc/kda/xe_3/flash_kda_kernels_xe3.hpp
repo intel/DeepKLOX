@@ -252,6 +252,8 @@ template <typename T>
 struct FlashKdaConv {
   // First: at the end its padding measurably slows the conv kernels.
   int beta_bf16;         // FlashKdaParams::raw_beta holds bf16 logits
+  int beta_stride;       // raw_beta row stride (>= H; beta_rows_readable
+                         // bounds it to int32, K1 indexes in int64)
   const T* w;            // [kConvW, w_stride] tap-major
   int64_t w_stride;
   int64_t wq_off;        // q channel 0 in w / state
@@ -972,8 +974,10 @@ CUTE_DEVICE void k1_tile(
   // beta for row `lane`. Row r's value is broadcast from lane r below.
   float beta_lane = 0.0f;
   if (lane < valid) {
+    // The conv path reads row-strided beta (a slice of the projection).
     const int64_t bi =
-        static_cast<int64_t>(t0 + sycl::min(lane, valid - 1)) * num_heads +
+        static_cast<int64_t>(t0 + sycl::min(lane, valid - 1)) *
+            (FusedConv ? conv->beta_stride : num_heads) +
         head_id;
     // Only the fused conv path takes bf16 logits.
     const float raw = FusedConv && conv->beta_bf16
@@ -2869,14 +2873,11 @@ void launch_fused_persistent(
         FlashKdaFusedPersistentKernel<T, StateT, FusedConv, Ckpt>>(
         queue, sycl::nd_range<3>{global * local, local}, kernel);
   };
-  // The host never sets both conv and checkpoints (flash_kda_xe3 checks).
-  if constexpr (!Ckpt) {
-    if (conv != nullptr) {
-      go(std::true_type{});
-      return;
-    }
+  if (conv != nullptr) {
+    go(std::true_type{});
+  } else {
+    go(std::false_type{});
   }
-  go(std::false_type{});
 }
 
 // Work-groups per head for the R8x K2': see kK2R8QuarterMaxHeads.

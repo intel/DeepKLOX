@@ -293,11 +293,13 @@ SPARSE_PREFILL_V4_VARIANTS = [
     ("fp8_v32", "launch_fp8_v32", "KvFmt::kFp8V32_576", 64),
     ("bf16_576", "launch_bf16_576", "KvFmt::kBf16_576", 64),
     ("v41_h32", "launch_v41_h32", "KvFmt::kV41Mxfp8", 32),
+    ("v41_mxfp4_h32", "launch_v41_mxfp4_h32", "KvFmt::kV41Mxfp8Mxfp4", 32),
     ("raw512_h32", "launch_raw512_h32", "KvFmt::kRaw512", 32),
     ("bf16_h32", "launch_bf16_h32", "KvFmt::kBf16_512", 32),
     ("fp8_v32_h32", "launch_fp8_v32_h32", "KvFmt::kFp8V32_576", 32),
     ("bf16_576_h32", "launch_bf16_576_h32", "KvFmt::kBf16_576", 32),
     ("v41_h16", "launch_v41_h16", "KvFmt::kV41Mxfp8", 16),
+    ("v41_mxfp4_h16", "launch_v41_mxfp4_h16", "KvFmt::kV41Mxfp8Mxfp4", 16),
     ("raw512_h16", "launch_raw512_h16", "KvFmt::kRaw512", 16),
     ("bf16_h16", "launch_bf16_h16", "KvFmt::kBf16_512", 16),
     ("fp8_v32_h16", "launch_fp8_v32_h16", "KvFmt::kFp8V32_576", 16),
@@ -310,8 +312,8 @@ SPARSE_PREFILL_V4_TEMPLATE = """\
 namespace FLASH_NAMESPACE::sparse_mla_v4 {{
 
 void {func}(sycl::queue &q, const Params &P, bool teams, bool wide,
-            bool split_k) {{
-  launch_fmt_impl<{fmt}, {heads}>(q, P, teams, wide, split_k);
+            bool split_k, bool variant1_opt) {{
+  launch_fmt_impl<{fmt}, {heads}>(q, P, teams, wide, split_k, variant1_opt);
 }}
 
 }} // namespace FLASH_NAMESPACE::sparse_mla_v4

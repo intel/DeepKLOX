@@ -100,7 +100,10 @@ from deepklox import kda_prefill_with_conv
 # kda_prefill_with_conv(qkv, g, beta, cu_seqlens, A_log, dt_bias,
 #                       conv_weight_tap_major, conv_state, has_initial_state,
 #                       initial_state, state_indices, *, lower_bound,
-#                       v_conv_weight_tap_major=None, out=None) -> out
+#                       v_conv_weight_tap_major=None, out=None,
+#                       checkpoint_state=None, checkpoint_cu_starts=None,
+#                       checkpoint_indices=None, checkpoint_every_n_tokens=0)
+#     -> out
 ```
 
 Equivalent to `causal_conv1d_varlen` (q/k/v, SiLU, no bias) followed by
@@ -109,6 +112,8 @@ K1. `qkv` is the BF16 `[T, 3 * H * D]` projection (rows may be strided, with
 `stride(0)` a multiple of 8, `stride(1) == 1` and a 64-byte aligned base, as
 `causal_conv1d_varlen` requires on both routes; FlashKDA also needs a row
 pitch of at most 16 MiB);
+`beta` (BF16 or FP32 `[T, H]`) may be a column slice of the projection: the
+fused route reads row-strided beta in place, other layouts are copied;
 `conv_weight_tap_major` comes from `causal_conv1d_prepare_weight` (it and a
 separate `v_conv_weight_tap_major` need a 64-byte aligned base on both routes);
 `conv_state` is BF16 `[slots, 3, >= 3 * H * D]` (a tap stride of at least
@@ -149,6 +154,22 @@ any state is written.
   build without the FlashKDA kernels) run unfused; with a `flashkda*` backend
   they raise before any state is written. The route never depends on which
   Xe3P device runs the call.
+- The `checkpoint_*` arguments store prefix-cache checkpoints in the same
+  FlashInfer / SGLang layout as `kda_prefill`, on both routes: the fused
+  route writes them inside FlashKDA, the unfused route passes them to
+  `kda_prefill`. They need the same FlashKDA configuration as
+  `kda_prefill`: with the backend unset, a call the fused route declines
+  runs unfused, and one plain FlashKDA declines raises before any state is
+  written. As in `kda_prefill`, `checkpoint_state` may be the
+  `initial_state` pool itself (destination rows distinct and not a slot of
+  the batch); it must not overlap `conv_state` (row by row, so the pools
+  may interleave in one cache page), `out` or any input, and the grid
+  tensors must not overlap either pool or `out`. Checkpoints hold the
+  recurrent state only: the conv window to resume from a checkpoint is the
+  last `W - 1` raw `qkv` rows before it, which the op does not modify. Near
+  a chunk's start the older rows come from `conv_state`, which the op
+  updates in place, so the caller must save them before the call (vLLM's
+  `MambaPrefillCheckpointExporter` runs before it).
 
 ## Prefill backends
 

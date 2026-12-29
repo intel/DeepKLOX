@@ -18,6 +18,16 @@ configure_ci_proxy() {
     fi
 }
 
+docker_build_user() {
+    local security_options
+    security_options=$(docker info --format '{{range .SecurityOptions}}{{println .}}{{end}}') || return 1
+    if grep -Fxq 'name=rootless' <<< "${security_options}"; then
+        echo '0:0'
+    else
+        echo "$(id -u):$(id -g)"
+    fi
+}
+
 docker_build_with_proxy() {
     local proxy_name
     local -a proxy_args=()

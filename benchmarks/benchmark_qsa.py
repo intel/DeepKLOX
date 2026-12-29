@@ -1,18 +1,24 @@
 # Copyright (C) 2026 Intel Corporation, All rights reserved.
 # SPDX-License-Identifier: BSD-3-Clause
-"""QSA benchmarks: deepklox SYCL vs Triton.
+"""QSA benchmarks: stage 3 indexer scoring and stage 4 sparse paged attention.
 
-Covers stage 3 (``qsa_mqa_paged``, the indexer scoring pass) and stage 4
-(``qsa_sparse_paged_attention``).  The Triton baseline is imported from an
-external checkout, e.g.
+Covers:
+  - ``--stage mqa``    : ``qsa_mqa_paged`` (indexer scoring, optional Triton ref)
+  - ``--stage attn``   : ``qsa_sparse_paged_attention`` (decode sweep, optional Triton ref)
+  - ``--stage all``    : ``mqa`` + ``attn``
+  - ``--stage sparse`` : causal top-k block-selected prefill / decode
+                         (``bf16`` / ``fp8`` / ``fp8_kv``, token-id or ``--blocks``)
 
-    python benchmarks/benchmark_qsa.py \
-        --triton-path ~/qwen3-next/qwen4exp-kernel-bench
+Examples:
+    python benchmarks/benchmark_qsa.py --stage all --tp 2 --batches 1 32 --ctx 4096
+    python benchmarks/benchmark_qsa.py --stage sparse --ctx 32768 102400 --heads 12 --page-size 1664 --dtype bf16 fp8 fp8_kv
+    python benchmarks/benchmark_qsa.py --stage sparse --ctx 32768 102400 --num-reqs 10 --query-len 4 --heads 12 --page-size 1664 --dtype bf16 fp8_kv --timer graph
 """
 
 import argparse
 import importlib.util
 import math
+import statistics
 import sys
 
 import torch
@@ -25,7 +31,7 @@ try:
         add_bench_args,
         bench_gpu_time,
         bench_kwargs,
-        bench_mode_line
+        bench_mode_line,
     )
 except ModuleNotFoundError:
     from regression import reporter
@@ -33,9 +39,12 @@ except ModuleNotFoundError:
 
 HEAD_DIM = 256
 PAGE_SIZE = 64
-INDEXER_BUDGET = 2048
+BLOCK_TOPK = 512
 COMPRESS_RATIO = 4
+INDEXER_BUDGET = BLOCK_TOPK * COMPRESS_RATIO  # 2048
 QSA_OUTPUT_WIDTH = INDEXER_BUDGET + COMPRESS_RATIO - 1  # 2051
+INDEX_CHUNK_ROWS = 2048
+FP8_MAX = 448.0
 
 # The indexer projection is replicated, so these do not shard with TP.
 INDEXER_N_HEADS = 4
@@ -130,10 +139,10 @@ def make_mqa_inputs(num_reqs, ctx_len, device, seed=0):
     }
 
 
-def benchmark_op(fn, args):
-    """Mean microseconds per call (bench_gpu_time, cold L2 before each)."""
-    ms = bench_gpu_time(fn, **bench_kwargs(args))
-    return sum(ms) / len(ms) * 1e3
+def benchmark_op(fn, args, input_args=()):
+    """Median microseconds per call (bench_gpu_time, cold L2 before each)."""
+    ms = bench_gpu_time(fn, input_args=input_args, **bench_kwargs(args))
+    return statistics.median(ms) * 1e3
 
 
 
@@ -150,13 +159,13 @@ def run_case(data, triton_fn, num_heads, bench_args):
     )
 
     xpu_us = benchmark_op(
-        lambda: deepklox.qsa_sparse_paged_attention(*args, out), bench_args
+        deepklox.qsa_sparse_paged_attention, bench_args, input_args=(*args, out)
     )
 
     triton_us = None
     if triton_fn is not None:
         ref_out = torch.empty_like(data["q"])
-        triton_us = benchmark_op(lambda: triton_fn(*args, ref_out), bench_args)
+        triton_us = benchmark_op(triton_fn, bench_args, input_args=(*args, ref_out))
         deepklox.qsa_sparse_paged_attention(*args, out)
         triton_fn(*args, ref_out)
         torch.xpu.synchronize()
@@ -199,12 +208,12 @@ def run_mqa_case(data, triton_fn, bench_args):
         COMPRESS_RATIO,
     )
 
-    xpu_us = benchmark_op(lambda: deepklox.qsa_mqa_paged(*args), bench_args)
+    xpu_us = benchmark_op(deepklox.qsa_mqa_paged, bench_args, input_args=args)
 
     triton_us = None
     max_diff = float("nan")
     if triton_fn is not None:
-        triton_us = benchmark_op(lambda: triton_fn(*triton_args), bench_args)
+        triton_us = benchmark_op(triton_fn, bench_args, input_args=triton_args)
         logits = deepklox.qsa_mqa_paged(*args)
         ref_logits, _ = triton_fn(*triton_args)
         torch.xpu.synchronize()
@@ -248,6 +257,278 @@ def print_table(rows):
         )
 
 
+def _select_blocks_chunk(ctx, rows, row0, gen, mode, device, imp=None):
+    """[rows, BLOCK_TOPK] int32 top-k block ids in score order for positions row0.."""
+    groups = ctx // COMPRESS_RATIO
+    pos = torch.arange(row0, row0 + rows, device=device)
+    col = torch.arange(max(groups, 1), device=device)
+    if mode == "random":
+        scores = torch.rand(rows, groups, generator=gen, device=device)
+    else:
+        if imp is None:
+            imp = torch.randn(groups, generator=gen, device=device)
+        noise = torch.randn(rows, groups, generator=gen, device=device)
+        dist = (pos[:, None] // COMPRESS_RATIO - col[None, :]).clamp(min=0).float()
+        scores = 1.0 * imp[None, :] + 0.5 * noise + 2.0 * torch.exp(-dist / 64.0)
+    visible = (pos + 1) // COMPRESS_RATIO
+    scores = scores.masked_fill(col[None, :] >= visible[:, None], -float("inf"))
+    k = min(BLOCK_TOPK, groups)
+    sel = torch.topk(scores, k, dim=-1, sorted=True).indices.to(torch.int32)
+    if k < BLOCK_TOPK:
+        sel = torch.cat(
+            [sel, torch.zeros(rows, BLOCK_TOPK - k, dtype=torch.int32, device=device)],
+            dim=1,
+        )
+    return sel, pos
+
+
+def _expand_blocks(sel, pos, ctx, device):
+    """[rows, QSA_OUTPUT_WIDTH] int32 logical token ids for blocks sel at positions pos."""
+    visible = (pos + 1) // COMPRESS_RATIO
+    complete = visible.clamp(max=BLOCK_TOPK)
+    cols = torch.arange(QSA_OUTPUT_WIDTH, device=device)
+    expanded = complete[:, None] * COMPRESS_RATIO
+    is_exp = cols[None, :] < expanded
+    rank = (cols // COMPRESS_RATIO).clamp(max=BLOCK_TOPK - 1)
+    tok_exp = sel[:, rank].long() * COMPRESS_RATIO + (cols % COMPRESS_RATIO)[None, :]
+    tail_start = visible * COMPRESS_RATIO
+    tail_count = pos + 1 - tail_start
+    toff = cols[None, :] - expanded
+    is_tail = (~is_exp) & (toff < tail_count[:, None]) & (toff < COMPRESS_RATIO - 1)
+    tok = torch.where(is_exp, tok_exp, tail_start[:, None] + toff)
+    valid = (is_exp | is_tail) & (tok >= 0) & (tok < ctx)
+    return torch.where(valid, tok, -1).to(torch.int32)
+
+
+def _quantize_fp8(tensor):
+    amax = tensor.detach().float().abs().amax().item()
+    scale = amax / FP8_MAX if amax > 0 else 1.0
+    quantized = (
+        (tensor.float() / scale).clamp(-FP8_MAX, FP8_MAX).to(torch.float8_e4m3fn)
+    )
+    return quantized.contiguous(), scale
+
+
+def _reference_sparse_rows(
+    q, k_cache, v_cache, idx, block_table, t2r, rows, scales
+):
+    page = k_cache.shape[1]
+    num_kv = k_cache.shape[2]
+    head_dim = k_cache.shape[3]
+    group = q.shape[1] // num_kv
+    flat_k = k_cache.reshape(-1, num_kv, head_dim)
+    flat_v = v_cache.reshape(-1, num_kv, head_dim)
+    q_scale = scales.get("q_scale", 1.0)
+    k_scale = scales.get("k_scale", 1.0)
+    v_scale = scales.get("v_scale", 1.0)
+    sm_scale = head_dim**-0.5
+    out = torch.zeros(len(rows), q.shape[1], head_dim, device=q.device)
+    for i, r in enumerate(rows.tolist()):
+        tok = idx[r][idx[r] >= 0].long()
+        if tok.numel() == 0:
+            continue
+        req = int(t2r[r])
+        phys = block_table[req, tok // page].long() * page + tok % page
+        keys = flat_k[phys].float() * k_scale
+        vals = flat_v[phys].float() * v_scale
+        qq = (q[r].float() * q_scale).view(num_kv, group, head_dim)
+        logits = torch.einsum("kgd,tkd->kgt", qq, keys) * sm_scale
+        out[i] = torch.einsum(
+            "kgt,tkd->kgd", torch.softmax(logits, -1), vals
+        ).reshape(-1, head_dim)
+    return out
+
+
+def _make_sparse_inputs(ctx, dtype_name, args, device):
+    gen = torch.Generator(device=device).manual_seed(args.seed)
+    page = args.page_size
+    num_reqs = args.num_reqs
+    rows_per_req = args.query_len or ctx
+    if rows_per_req > ctx:
+        raise ValueError(f"query_len ({rows_per_req}) must not exceed ctx ({ctx})")
+    pages_per_req = math.ceil(ctx / page)
+    total_pages = num_reqs * pages_per_req
+
+    def rand(*shape):
+        return torch.randn(*shape, generator=gen, device=device).to(torch.bfloat16)
+
+    rows = num_reqs * rows_per_req
+    q = rand(rows, args.heads, HEAD_DIM)
+    k_cache = rand(total_pages, page, args.kv_heads, HEAD_DIM)
+    v_cache = rand(total_pages, page, args.kv_heads, HEAD_DIM)
+    block_table = (
+        torch.randperm(total_pages, generator=gen, device=device)
+        .to(torch.int32)
+        .view(num_reqs, pages_per_req)
+        .contiguous()
+    )
+
+    groups = ctx // COMPRESS_RATIO
+    sel_chunks, pos_chunks, idx_chunks = [], [], []
+    row0_req = ctx - rows_per_req
+    for _ in range(num_reqs):
+        imp = (
+            torch.randn(groups, generator=gen, device=device)
+            if args.mode == "corr"
+            else None
+        )
+        for offset in range(0, rows_per_req, INDEX_CHUNK_ROWS):
+            chunk_rows = min(INDEX_CHUNK_ROWS, rows_per_req - offset)
+            sel, pos = _select_blocks_chunk(
+                ctx, chunk_rows, row0_req + offset, gen, args.mode, device, imp=imp
+            )
+            sel_chunks.append(sel)
+            pos_chunks.append(pos)
+            idx_chunks.append(_expand_blocks(sel, pos, ctx, device))
+
+    idx = torch.cat(idx_chunks)
+    blocks = (
+        torch.cat(sel_chunks),
+        torch.cat(pos_chunks),
+        torch.full((num_reqs,), ctx, dtype=torch.int32, device=device),
+        torch.arange(rows, dtype=torch.int64, device=device),
+    )
+    t2r = (
+        torch.arange(num_reqs, dtype=torch.int32, device=device)
+        .repeat_interleave(rows_per_req)
+        .contiguous()
+    )
+
+    scales = {}
+    if dtype_name in ("fp8", "fp8_kv"):
+        k_cache, scales["k_scale"] = _quantize_fp8(k_cache)
+        v_cache, scales["v_scale"] = _quantize_fp8(v_cache)
+    if dtype_name == "fp8":
+        q, scales["q_scale"] = _quantize_fp8(q)
+
+    return q, k_cache, v_cache, idx, block_table, t2r, blocks, scales
+
+
+def _sparse_case_id(ctx, dtype_name, args):
+    q_len = args.query_len or ctx
+    prefix = "decode" if (q_len < ctx and args.num_reqs > 1) else "prefill"
+    case = (
+        f"{prefix}/C{ctx}_Q{q_len}_R{args.num_reqs}"
+        f"_H{args.heads}-{args.kv_heads}_P{args.page_size}_{args.mode}"
+    )
+    if args.blocks:
+        case += "_blocks"
+    if dtype_name != "bf16" or len(args.dtype) > 1:
+        case += f"_{dtype_name}"
+    return case
+
+
+@torch.inference_mode()
+def run_sparse_stage(args, device):
+    # Sparse decode allocates a large KV cache whose total size can exceed 5x L2
+    # while touching only a small selected subset, which would disable input
+    # rotation in pure graph mode. Use profiler+graph with an L2 sweep before
+    # each replay when timing cold-L2 graphs.
+    use_profiler_graph = args.timer == "graph" and not args.hot_l2
+    metric = "device" if (args.timer == "profiler" or use_profiler_graph) else "e2e"
+    print(bench_mode_line(args))
+    for ctx in args.ctx:
+        for dtype_name in args.dtype:
+            case = _sparse_case_id(ctx, dtype_name, args)
+            try:
+                q, k, v, idx, bt, t2r, blocks, scales = _make_sparse_inputs(
+                    ctx, dtype_name, args, device
+                )
+                out = torch.empty(q.shape, device=device, dtype=torch.bfloat16)
+                if args.blocks:
+                    fn = deepklox.qsa_sparse_paged_attention_blocks
+                    input_args = (
+                        q, k, v, *blocks[:3], blocks[3], COMPRESS_RATIO, bt, t2r, out
+                    )
+                else:
+                    fn = deepklox.qsa_sparse_paged_attention
+                    input_args = (q, k, v, idx, bt, t2r, out)
+
+                fn(*input_args, **scales)
+                torch.xpu.synchronize()
+
+                rows = q.shape[0]
+                check_ok = True
+                max_abs = 0.0
+                cosine = 1.0
+                if args.check_rows > 0:
+                    g = torch.Generator().manual_seed(1)
+                    picked = torch.randperm(rows, generator=g)[: args.check_rows]
+                    edges = torch.tensor(
+                        [0, 1, 2, 3, rows // 2, rows - 1], dtype=torch.long
+                    ).clamp(max=rows - 1)
+                    sel = torch.cat([picked, edges]).unique().to(device)
+                    ref = _reference_sparse_rows(q, k, v, idx, bt, t2r, sel, scales)
+                    actual = out[sel].float()
+                    max_abs = (actual - ref).abs().amax().item()
+                    cosine = torch.nn.functional.cosine_similarity(
+                        actual.flatten(), ref.flatten(), dim=0
+                    ).item()
+                    check_ok = (
+                        math.isfinite(max_abs)
+                        and torch.allclose(
+                            actual, ref, rtol=args.rtol, atol=args.atol
+                        )
+                    )
+
+                bkwargs = (
+                    bench_kwargs(args, enable_profiler=True, use_xpu_graph=True)
+                    if use_profiler_graph
+                    else bench_kwargs(args)
+                )
+                times_ms = bench_gpu_time(
+                    fn,
+                    input_args=input_args,
+                    input_kwargs=scales,
+                    **bkwargs,
+                )
+                median_us = statistics.median(times_ms) * 1e3
+
+                pairs = int((idx >= 0).sum().item())
+                kv_elem = 1 if dtype_name in ("fp8", "fp8_kv") else 2
+                kv_bytes = pairs * args.kv_heads * HEAD_DIM * 2 * kv_elem
+                flops = pairs * args.heads * HEAD_DIM * 4
+                tflops = flops / (median_us * 1e6)
+                bw_gbs = kv_bytes / (median_us * 1e3)
+                status = "OK" if check_ok else "CHECK_FAIL"
+                print(
+                    f"{case:<54} {median_us:10.2f} us  "
+                    f"{tflops:7.2f} TFLOPS  {bw_gbs:7.1f} GB/s  "
+                    f"abs={max_abs:.3e} cos={cosine:.6f} [{status}]"
+                )
+                reporter.record(
+                    case,
+                    median_us,
+                    metric=metric,
+                    status=status,
+                    tflops=tflops,
+                    bw_gbs=bw_gbs,
+                )
+
+                if args.profile:
+                    from torch.profiler import ProfilerActivity, profile
+
+                    with profile(
+                        activities=[ProfilerActivity.CPU, ProfilerActivity.XPU]
+                    ) as prof:
+                        fn(*input_args, **scales)
+                        torch.xpu.synchronize()
+                    print(
+                        prof.key_averages().table(
+                            sort_by="self_xpu_time_total", row_limit=8
+                        )
+                    )
+            except RuntimeError as exc:
+                status = reporter.status_for(exc)
+                if status is None:
+                    raise
+                print(f"[{status}] {case}: {exc}")
+                reporter.record(
+                    case, None, metric=metric, status=status, note=str(exc)
+                )
+            torch.xpu.empty_cache()
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--triton-path", default=None)
@@ -255,16 +536,51 @@ def main():
     parser.add_argument("--tp", type=int, nargs="+", default=[4])
     parser.add_argument("--batches", type=int, nargs="+", default=list(DECODE_BATCHES))
     parser.add_argument(
-        "--stage", choices=["mqa", "attn", "all"], default="all",
-        help="mqa = indexer scoring, attn = sparse paged attention.",
+        "--stage",
+        choices=["mqa", "attn", "all", "sparse"],
+        default="all",
+        help="mqa = indexer scoring, attn = decode sweep, all = mqa+attn, "
+        "sparse = causal top-k prefill/decode (bf16/fp8/fp8_kv, optional --blocks).",
     )
     parser.add_argument(
         "--ctx", type=int, nargs="+", default=[1500],
         help="KV cache allocation is 2*bs*ctx*kvh*256*2 B; 32768x128 is ~8.6 GB.",
     )
+    parser.add_argument("--query-len", type=int, default=0, help="0 = whole prefill (ctx)")
+    parser.add_argument("--num-reqs", type=int, default=1)
+    parser.add_argument("--heads", type=int, default=6)
+    parser.add_argument("--kv-heads", type=int, default=1)
+    parser.add_argument("--page-size", type=int, default=832)
+    parser.add_argument("--mode", choices=("random", "corr"), default="random")
+    parser.add_argument(
+        "--dtype",
+        choices=("bf16", "fp8", "fp8_kv"),
+        nargs="+",
+        default=["bf16"],
+    )
+    parser.add_argument(
+        "--blocks", action="store_true", help="use qsa_sparse_paged_attention_blocks"
+    )
+    parser.add_argument("--check-rows", type=int, default=16)
+    parser.add_argument("--rtol", type=float, default=0.02)
+    parser.add_argument("--atol", type=float, default=0.03)
+    parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--profile", action="store_true")
     args = parser.parse_args()
 
+    if args.stage == "sparse" and args.blocks and "fp8" in args.dtype:
+        parser.error(
+            "--blocks does not support full fp8 "
+            "(qsa_sparse_paged_attention_blocks has no q_scale); "
+            "use --dtype bf16 or fp8_kv"
+        )
+
     device = torch.device("xpu")
+    if args.stage == "sparse":
+        run_sparse_stage(args, device)
+        return
+
+    metric = "device" if args.timer == "profiler" else "e2e"
     triton_ops = load_triton_ops(args.triton_path)
 
     if args.stage in ("mqa", "all"):
@@ -283,11 +599,11 @@ def main():
                     r = run_mqa_case(data, triton_ops.get("mqa"),
                                      args)
                     rows.append((shape, r))
-                    reporter.record(case, r["xpu_us"], metric="e2e",
+                    reporter.record(case, r["xpu_us"], metric=metric,
                                     tflops=r["tflops"], bw_gbs=r["gbps"])
                 except RuntimeError as exc:
                     print(f"[skip] {shape}: {exc}")
-                    reporter.record(case, None, metric="e2e",
+                    reporter.record(case, None, metric=metric,
                                     status=reporter.status_for(exc) or "SKIP", note=str(exc))
                 del data
                 torch.xpu.empty_cache()
@@ -316,11 +632,11 @@ def main():
                         r = run_case(data, triton_ops.get("attn"),
                                      num_heads, args)
                         rows.append((shape, r))
-                        reporter.record(case, r["xpu_us"], metric="e2e",
+                        reporter.record(case, r["xpu_us"], metric=metric,
                                         tflops=r["tflops"], bw_gbs=r["gbps"])
                     except RuntimeError as exc:
                         print(f"[skip] {shape}: {exc}")
-                        reporter.record(case, None, metric="e2e",
+                        reporter.record(case, None, metric=metric,
                                         status=reporter.status_for(exc) or "SKIP", note=str(exc))
                     del data
                     torch.xpu.empty_cache()

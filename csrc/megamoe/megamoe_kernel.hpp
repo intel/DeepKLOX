@@ -42,12 +42,18 @@ fused_kernel(const Args &a, Slm<T> &slm, const sycl::nd_item<1> &it) {
   if (wg >= a.M && n_router + n_sh13 > 0) {
     for (int t; (t = claim(slm, it, q.router_claim)) < n_router + n_sh13;) {
       const bool r = t < n_router;
-      if (r)
+      if constexpr (T::kUnifyDense) {
+        dense_task<T, T::kDenseBlk>(a, slm, it, r ? a.router_w : a.sh13,
+                                    r ? T::kExperts : 2 * a.Is,
+                                    r ? router_partials<T>(a) : shared_gu<T>(a),
+                                    r ? t : t - n_router, !r);
+      } else if (r) {
         dense_task<T, T::kRouterBlk>(a, slm, it, a.router_w, T::kExperts,
                                      router_partials<T>(a), t, false);
-      else
+      } else {
         dense_task<T, T::kDenseBlk>(a, slm, it, a.sh13, 2 * a.Is,
                                     shared_gu<T>(a), t - n_router, true);
+      }
       if (it.get_local_linear_id() == 0)
         dev_atomic(r ? *q.router_done : *q.sh13_done).fetch_add(1);
     }

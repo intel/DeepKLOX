@@ -16,6 +16,7 @@
 
 #include "gdn_decode_xe3.h"
 #include "utils.h"
+#include "gdn/gdn_host_checks.h"
 #include "gdn/kernels/gdn_decode/xe35_recurrent_gated_delta_rule_kernels.hpp"
 
 namespace FLASH_NAMESPACE::gdn_xe3 {
@@ -64,12 +65,12 @@ void launch_gdn_decode(
   using T = cutlass::bfloat16_t;
 
   deepklox::gdn::GDNDecodeArguments args{};
-  args.batch_size = static_cast<int>(q.size(0));
+  args.batch_size = gdn_dim_i32(q.size(0), "q.size(0)");
   args.total_seqlen = args.batch_size;
-  args.num_k_heads = static_cast<int>(q.size(1));
-  args.num_v_heads = static_cast<int>(v.size(1));
-  args.head_k_dim = static_cast<int>(q.size(2));
-  args.head_v_dim = static_cast<int>(v.size(2));
+  args.num_k_heads = gdn_dim_i32(q.size(1), "q.size(1)");
+  args.num_v_heads = gdn_dim_i32(v.size(1), "v.size(1)");
+  args.head_k_dim = gdn_dim_i32(q.size(2), "q.size(2)");
+  args.head_v_dim = gdn_dim_i32(v.size(2), "v.size(2)");
   args.ssm_state_stride_0 = state.stride(0);
 
   args.q = q.const_data_ptr();
@@ -131,11 +132,11 @@ void launch_gdn_decode_mtp(
   // q's trailing dims are identical for rectangular [B, T, H, K] and packed
   // varlen [1, total, H, K]; q.size(0) * q.size(1) is the packed token count
   // in both layouts (dim 0 is 1 in varlen mode).
-  args.total_seqlen = static_cast<int>(q.size(0) * q.size(1));
-  args.num_k_heads = static_cast<int>(q.size(-2));
-  args.num_v_heads = static_cast<int>(v.size(-2));
-  args.head_k_dim = static_cast<int>(q.size(-1));
-  args.head_v_dim = static_cast<int>(v.size(-1));
+  args.total_seqlen = gdn_dim_i32_product(q.size(0), q.size(1), "q.size(0) * q.size(1)");
+  args.num_k_heads = gdn_dim_i32(q.size(-2), "q.size(-2)");
+  args.num_v_heads = gdn_dim_i32(v.size(-2), "v.size(-2)");
+  args.head_k_dim = gdn_dim_i32(q.size(-1), "q.size(-1)");
+  args.head_v_dim = gdn_dim_i32(v.size(-1), "v.size(-1)");
   args.ssm_state_stride_0 = state.stride(0);
   args.intermediate_state_stride_0 = intermediate_stride_0;
 
@@ -315,11 +316,11 @@ void prefill_recurrent_mtp(
   deepklox::gdn::GDNDecodeMtpArguments args{};
   args.batch_size = batch_size;
   args.num_spec_tokens = num_spec_tokens;
-  args.total_seqlen = static_cast<int>(q.size(0));
-  args.num_k_heads = static_cast<int>(q.size(1));
-  args.num_v_heads = static_cast<int>(v.size(1));
-  args.head_k_dim = static_cast<int>(q.size(2));
-  args.head_v_dim = static_cast<int>(v.size(2));
+  args.total_seqlen = gdn_dim_i32(q.size(0), "q.size(0)");
+  args.num_k_heads = gdn_dim_i32(q.size(1), "q.size(1)");
+  args.num_v_heads = gdn_dim_i32(v.size(1), "v.size(1)");
+  args.head_k_dim = gdn_dim_i32(q.size(2), "q.size(2)");
+  args.head_v_dim = gdn_dim_i32(v.size(2), "v.size(2)");
   args.ssm_state_stride_0 = final_state.stride(0);
 
   args.q = q.const_data_ptr();

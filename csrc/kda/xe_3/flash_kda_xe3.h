@@ -6,11 +6,22 @@
 #include <ATen/ATen.h>
 
 #include <cstdint>
+#include <limits>
 #include <sycl/sycl.hpp>
 
 #include "namespace_config.h"
 
 namespace FLASH_NAMESPACE {
+
+// raw_beta [T, H] read in place by the fused conv path: heads unit-stride,
+// rows at least H and at most INT32_MAX elements apart (size-1 dims may have
+// any stride).
+inline bool beta_rows_readable(const at::Tensor& beta) {
+  return beta.dim() == 2 && (beta.size(1) <= 1 || beta.stride(1) == 1) &&
+         (beta.size(0) <= 1 ||
+          (beta.stride(0) >= beta.size(1) &&
+           beta.stride(0) <= std::numeric_limits<int32_t>::max()));
+}
 
 enum class FlashKdaMode { kAuto, kFused, kDecomp };
 
@@ -83,6 +94,25 @@ bool flash_kda_xe3(
     const FlashKdaCheckpoints* checkpoints = nullptr,
     const FlashKdaConvParams* conv_params = nullptr,
     std::string* decline_reason_out = nullptr);
+
+// Raises unless `checkpoints` is a valid grid for these arguments (shapes,
+// dtypes, layout, alignment, overlap); flash_kda_xe3 runs the same checks.
+void flash_kda_check_checkpoints(
+    const FlashKdaCheckpoints& checkpoints,
+    const at::Tensor& output,
+    const at::Tensor& q,
+    const at::Tensor& k,
+    const at::Tensor& v,
+    const at::Tensor& raw_gate,
+    const at::Tensor& raw_beta,
+    const at::Tensor& a_log,
+    const at::Tensor& dt_bias,
+    const at::Tensor& cu_seqlens,
+    const at::Tensor& state_indices,
+    const at::Tensor& recurrent_state,
+    int64_t batch_size,
+    int64_t num_heads,
+    int64_t head_dim);
 
 // Checks these arguments against FlashKDA without launching a kernel or
 // writing any tensor, and returns the decline reason (empty when eligible).

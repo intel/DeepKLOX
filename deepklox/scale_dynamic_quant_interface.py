@@ -2,7 +2,6 @@
 # SPDX-License-Identifier: BSD-3-Clause
 import torch
 
-from . import _C
 
 
 def scale_dynamic_quant_forward(
@@ -11,7 +10,7 @@ def scale_dynamic_quant_forward(
     out: torch.Tensor,
     per_token_scale: torch.Tensor,
 ) -> None:
-    _C.scale_dynamic_quant_forward(
+    torch.ops.deepklox.scale_dynamic_quant_forward(
         input,
         smooth_scale,
         out,

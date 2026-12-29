@@ -10,7 +10,7 @@
  * mean_{i,j} cos(x_i, x_j) == |sum_i x_i / |x_i||^2 / n^2, so one pass over
  * the block suffices and no n x n Gram matrix is formed.
  **************************************************************************************************/
-#include <torch/extension.h>
+#include <torch/torch.h>
 #include <c10/xpu/XPUStream.h>
 #include <sycl/sycl.hpp>
 

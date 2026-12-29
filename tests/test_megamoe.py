@@ -122,6 +122,11 @@ def rel(a, b):
     return ((a.float() - b.float()).norm() / b.float().norm()).item()
 
 
+def max_rel_abs(a, b):
+    af, bf = a.float(), b.float()
+    return (af - bf).abs().max().item() / max(bf.abs().max().item(), 1e-12)
+
+
 # An MXFP4 code can flip at a rounding boundary.
 TOL = 1e-2
 
@@ -1375,13 +1380,13 @@ def test_megamoe_workers_must_run_at_the_same_time(dt, monkeypatch):
     ws = deepklox.megamoe_workspace(DEV, h)
     p13, p2 = prepack_kn(w13), prepack_kn(w2)
     ref = reference_w16(x, ids, wts, w13, w2).to(dt)
-    real = _C.megamoe_decode
+    real = torch.ops.deepklox.megamoe_decode
     workers = 12
 
     def with_workers(*args):
         return real(*args[:12], workers, *args[13:])
 
-    monkeypatch.setattr(_C, "megamoe_decode", with_workers)
+    monkeypatch.setattr(torch.ops.deepklox, "megamoe_decode", with_workers)
     out = deepklox.megamoe_decode(
         x, p13, None, p2, None, ws, topk_ids=ids, topk_weights=wts
     )
@@ -3251,4 +3256,449 @@ def test_megamoe_is_padding_xpugraph_and_rejects():
     with pytest.raises(RuntimeError):
         deepklox.megamoe_decode(
             x, p13, s13, p2, s2, ws, is_padding=is_pad.view(1, m), **kw
+        )
+
+
+def test_softmax256_router():
+    """256-expert top-8 softmax router across few-token, 8-token, and 16-token paths."""
+    if not (hasattr(deepklox._C, "is_xe3p") and deepklox._C.is_xe3p()):
+        pytest.skip("MegaMOE requires Xe3P")
+    assert deepklox.megamoe_supported(256, 8, 2048, 512, router=True) == (True, "")
+    assert deepklox.megamoe_supported(
+        256, 8, 2048, 512, router=True, shared="mxfp8", shared_intermediate=512
+    ) == (True, "")
+    # BF16 routed experts query contract (w16 up to W16_MAX_TOKENS=4, caller router).
+    assert deepklox.megamoe_supported(
+        256,
+        8,
+        2048,
+        512,
+        num_tokens=4,
+        router=False,
+        routed="bf16",
+        shared="bf16_gated",
+        shared_intermediate=512,
+    ) == (True, "")
+    assert not deepklox.megamoe_supported(
+        256,
+        8,
+        2048,
+        512,
+        num_tokens=5,
+        router=False,
+        routed="bf16",
+        shared="bf16_gated",
+        shared_intermediate=512,
+    )[0]
+    assert not deepklox.megamoe_supported(
+        256, 8, 2048, 512, router=True, routed="bf16"
+    )[0]
+    # The existing 512-expert BF16 softmax router (test_megamoe_w16_block).
+    assert deepklox.megamoe_supported(
+        512,
+        10,
+        2560,
+        320,
+        num_tokens=4,
+        router=True,
+        routed="bf16",
+        shared="bf16_gated",
+        shared_intermediate=320,
+    ) == (True, "")
+    # megamoe_supported rejects the same invalid BF16 inputs as megamoe_decode.
+    assert not deepklox.megamoe_supported(256, 8, 0, 512, routed="bf16")[0]
+    assert not deepklox.megamoe_supported(0, 8, 2048, 512, routed="bf16")[0]
+    assert not deepklox.megamoe_supported(
+        256, 8, 2048, 512, router=False, router_scoring="invalid", routed="bf16"
+    )[0]
+    assert not deepklox.megamoe_supported(
+        256, 8, 2048, 512, router=False, router_scoring="sigmoid", routed="bf16"
+    )[0]
+
+    e, k, h, inter, isz = 256, 8, 2048, 512, 512
+    g = torch.Generator(device=DEV).manual_seed(91)
+    w13, s13, w2, s2 = weights(e, h, inter, g)
+    p13 = deepklox.prepack_moe_weights_xe3(w13)
+    p2 = deepklox.prepack_moe_weights_xe3(w2)
+    rw = (torch.randn(e, h, device=DEV, generator=g) * 0.04).to(torch.bfloat16)
+    gu = (torch.randn(2 * isz, h, device=DEV, generator=g) * 0.02).to(torch.bfloat16)
+    dn = (torch.randn(h, isz, device=DEV, generator=g) * 0.04).to(torch.bfloat16)
+    gate = (torch.randn(h, device=DEV, generator=g) * 0.02).to(torch.bfloat16)
+    gu_q, gu_s, gu_w = mxfp8_weight(2 * isz, h, g)
+    dn_q, dn_s, dn_w = mxfp8_weight(h, isz, g)
+    ws = deepklox.megamoe_workspace(DEV, h, isz)
+
+    def ref_softmax256(
+        x,
+        logits_bf16,
+        *,
+        shared=None,
+        limit=None,
+        scale=1.0,
+        w13=w13,
+        s13=s13,
+        w2=w2,
+        s2=s2,
+        gu=gu,
+        dn=dn,
+        gate=gate,
+        gu_w=gu_w,
+        dn_w=dn_w,
+        isz=isz,
+    ):
+        lf = logits_bf16.float()
+        ids = torch.sort(lf, dim=-1, descending=True, stable=True).indices[:, :k]
+        wts = torch.softmax(lf.gather(-1, ids), dim=-1) * scale
+        sh_arg = (gu, dn, gate) if shared == "bf16_gated" else None
+        out = reference(x, ids.int(), wts, w13, s13, w2, s2, sh_arg, limit=limit)
+        if shared == "mxfp8":
+            s_gu = mxfp8_qdq(x).double().cpu() @ gu_w.double().cpu().t()
+            s_act = silu_mul(s_gu[:, :isz], s_gu[:, isz:], limit).to(torch.bfloat16)
+            s_dn = mxfp8_qdq(s_act).double() @ dn_w.double().cpu().t()
+            out = out + s_dn.float().to(DEV)
+        return out.to(torch.bfloat16)
+
+    # M=1..4 (megamoe_small), M=8 (OneUnitTasks and TailSplit), M=15..16 (16-token persistent barrier).
+    softmax256_ms = get_scope_params(
+        {"default": (1, 2, 3, 4, 5, 8, 15, 16)},
+        {"default": (1, 4, 8, 16)},
+    )
+    for m in softmax256_ms:
+        x = (torch.randn(m, h, device=DEV, generator=g) * 0.5).to(torch.bfloat16)
+        logits_out = torch.empty(m, e, dtype=torch.bfloat16, device=DEV)
+
+        # Routed only + caller logits buffer + caller-provided logits without router_weight.
+        out = deepklox.megamoe_decode(
+            x, p13, s13, p2, s2, ws, router_weight=rw, logits=logits_out
+        )
+        ref_logits = x.double().cpu() @ rw.double().cpu().t()
+        ref_logits_bf16 = ref_logits.float().to(DEV).to(torch.bfloat16)
+        ref = ref_softmax256(x, logits_out)
+        assert sync_clean(ws)
+        # The FP32 router GEMM can differ from the float64 reference by one
+        # bf16 ulp (relative ulp <= 2^-7 ~= 7.8e-3); measured max 3.81e-5.
+        assert max_rel_abs(logits_out, ref_logits_bf16) < 1e-2
+        logits_sorted = torch.sort(ref_logits_bf16.float(), dim=-1, descending=True)
+        # bf16 rounding can tie the 8th/9th logits; compare the indices only
+        # when they are separated.
+        if (logits_sorted.values[:, k - 1] - logits_sorted.values[:, k]).min() > 1e-3:
+            ids_kernel = torch.topk(logits_out.float(), k, dim=-1).indices
+            assert torch.equal(ids_kernel, logits_sorted.indices[:, :k])
+        assert rel(out, ref) < TOL
+        assert max_rel_abs(out, ref) < 1.5e-2
+
+        out_from_logits = deepklox.megamoe_decode(
+            x, p13, s13, p2, s2, ws, logits=logits_out
+        )
+        assert sync_clean(ws)
+        assert rel(out_from_logits, ref) < TOL
+        assert max_rel_abs(out_from_logits, ref) < 1.5e-2
+
+        # BF16 gated shared expert + SwiGLU clamp + routed_scaling_factor.
+        logits_sh = torch.empty(m, e, dtype=torch.bfloat16, device=DEV)
+        out_sh = deepklox.megamoe_decode(
+            x,
+            p13,
+            s13,
+            p2,
+            s2,
+            ws,
+            router_weight=rw,
+            logits=logits_sh,
+            shared_gate_up=gu,
+            shared_down=dn,
+            shared_gate=gate,
+            swiglu_limit=7.0,
+            clamp_shared=True,
+            routed_scaling_factor=1.25,
+        )
+        assert sync_clean(ws)
+        lf = logits_sh.float()
+        ids = torch.sort(lf, dim=-1, descending=True, stable=True).indices[:, :k].int()
+        wts = torch.softmax(lf.gather(-1, ids.long()), dim=-1)
+        out_sh_given = deepklox.megamoe_decode(
+            x,
+            p13,
+            s13,
+            p2,
+            s2,
+            ws,
+            topk_ids=ids,
+            topk_weights=wts,
+            shared_gate_up=gu,
+            shared_down=dn,
+            shared_gate=gate,
+            swiglu_limit=7.0,
+            clamp_shared=True,
+            routed_scaling_factor=1.25,
+        )
+        assert sync_clean(ws)
+        assert rel(out_sh, out_sh_given) < 1e-3
+        assert max_rel_abs(out_sh, out_sh_given) < 2e-2
+        ref_sh = ref_softmax256(
+            x, logits_sh, shared="bf16_gated", limit=7.0, scale=1.25
+        )
+        assert rel(out_sh, ref_sh) < 1.5e-2
+        assert max_rel_abs(out_sh, ref_sh) < 2e-2
+
+        # MXFP8 shared expert on both 8-token and 16-token persistent paths.
+        out_mx8 = deepklox.megamoe_decode(
+            x,
+            p13,
+            s13,
+            p2,
+            s2,
+            ws,
+            router_weight=rw,
+            shared_gate_up=gu_q.view(torch.float8_e4m3fn),
+            shared_down=dn_q.view(torch.float8_e4m3fn),
+            shared_gate_up_scale=gu_s.view(torch.float8_e8m0fnu),
+            shared_down_scale=dn_s.view(torch.float8_e8m0fnu),
+        )
+        ref_mx8 = ref_softmax256(x, logits_out, shared="mxfp8")
+        assert sync_clean(ws)
+        assert rel(out_mx8, ref_mx8) < TOL
+        assert max_rel_abs(out_mx8, ref_mx8) < 1.5e-2
+
+        # The same with the routed and shared SwiGLU clamp (mx8_clamp_8/16).
+        out_mx8_clamp = deepklox.megamoe_decode(
+            x,
+            p13,
+            s13,
+            p2,
+            s2,
+            ws,
+            router_weight=rw,
+            shared_gate_up=gu_q.view(torch.float8_e4m3fn),
+            shared_down=dn_q.view(torch.float8_e4m3fn),
+            shared_gate_up_scale=gu_s.view(torch.float8_e8m0fnu),
+            shared_down_scale=dn_s.view(torch.float8_e8m0fnu),
+            swiglu_limit=7.0,
+        )
+        ref_mx8_clamp = ref_softmax256(x, logits_out, shared="mxfp8", limit=7.0)
+        assert sync_clean(ws)
+        # Clamp + MXFP8 activation quantize: measured rel 1.13e-2 (bf16
+        # shared clamp uses the same 1.5e-2 / 2e-2 bounds).
+        assert rel(out_mx8_clamp, ref_mx8_clamp) < 1.5e-2
+        assert max_rel_abs(out_mx8_clamp, ref_mx8_clamp) < 2e-2
+
+        # Caller-supplied logits are rejected with the 256-expert softmax
+        # router and an MXFP8 shared expert (the shared scale aliases the
+        # logits output in Args).
+        with pytest.raises(ValueError):
+            deepklox.megamoe_decode(
+                x,
+                p13,
+                s13,
+                p2,
+                s2,
+                ws,
+                router_weight=rw,
+                logits=torch.empty(m, e, dtype=torch.bfloat16, device=DEV),
+                shared_gate_up=gu_q.view(torch.float8_e4m3fn),
+                shared_down=dn_q.view(torch.float8_e4m3fn),
+                shared_gate_up_scale=gu_s.view(torch.float8_e8m0fnu),
+                shared_down_scale=dn_s.view(torch.float8_e8m0fnu),
+            )
+
+    # I=128 keeps the routed task count low: M=1 with is_padding reaches
+    # OneUnitTasks<SoftmaxRouter256<...>> (one_8) with its in-kernel router
+    # GEMM; M=1 with swiglu_limit takes the clamp TailSplit path (there is
+    # no OneUnitTasks<SwigluClamp<...>> instance).
+    h_s, i_s = 2048, 128
+    w13_s, s13_s, w2_s, s2_s = weights(e, h_s, i_s, g)
+    p13_s = deepklox.prepack_moe_weights_xe3(w13_s)
+    p2_s = deepklox.prepack_moe_weights_xe3(w2_s)
+    rw_s = (torch.randn(e, h_s, device=DEV, generator=g) * 0.04).to(torch.bfloat16)
+    ws_s = deepklox.megamoe_workspace(DEV, h_s, 0)
+    x1 = (torch.randn(1, h_s, device=DEV, generator=g) * 0.5).to(torch.bfloat16)
+    lg1 = (x1.double().cpu() @ rw_s.double().cpu().t()).float().to(torch.bfloat16)
+    ids1 = torch.sort(lg1, dim=-1, descending=True, stable=True).indices[:, :k]
+    wts1 = torch.softmax(lg1.gather(-1, ids1), dim=-1)
+    ref1 = reference(x1, ids1.int(), wts1, w13_s, s13_s, w2_s, s2_s, limit=7.0)
+    out_c = deepklox.megamoe_decode(
+        x1, p13_s, s13_s, p2_s, s2_s, ws_s, router_weight=rw_s, swiglu_limit=7.0
+    )
+    assert sync_clean(ws_s)
+    assert rel(out_c, ref1) < TOL
+    assert max_rel_abs(out_c, ref1) < 1.5e-2
+    ref1_nc = reference(x1, ids1.int(), wts1, w13_s, s13_s, w2_s, s2_s)
+    out_p = deepklox.megamoe_decode(
+        x1,
+        p13_s,
+        s13_s,
+        p2_s,
+        s2_s,
+        ws_s,
+        router_weight=rw_s,
+        is_padding=torch.zeros(1, dtype=torch.bool, device=DEV),
+    )
+    assert sync_clean(ws_s)
+    assert rel(out_p, ref1_nc) < TOL
+    assert max_rel_abs(out_p, ref1_nc) < 1.5e-2
+
+    # H=2560 / 3072, I=192, M=5 (partial batch): routed-only TailSplit with
+    # non-power-of-two tail shapes.
+    for h_np, i_np in ((2560, 192), (3072, 192)):
+        w13_np, s13_np, w2_np, s2_np = weights(e, h_np, i_np, g)
+        p13_np = deepklox.prepack_moe_weights_xe3(w13_np)
+        p2_np = deepklox.prepack_moe_weights_xe3(w2_np)
+        rw_np = (torch.randn(e, h_np, device=DEV, generator=g) * 0.04).to(
+            torch.bfloat16
+        )
+        ws_np = deepklox.megamoe_workspace(DEV, h_np, 0)
+        x5 = (torch.randn(5, h_np, device=DEV, generator=g) * 0.5).to(torch.bfloat16)
+        lg5 = (x5.double().cpu() @ rw_np.double().cpu().t()).float().to(torch.bfloat16)
+        ids5 = torch.sort(lg5, dim=-1, descending=True, stable=True).indices[:, :k]
+        wts5 = torch.softmax(lg5.gather(-1, ids5), dim=-1)
+        ref5 = reference(x5, ids5.int(), wts5, w13_np, s13_np, w2_np, s2_np)
+        out5 = deepklox.megamoe_decode(
+            x5,
+            p13_np,
+            s13_np,
+            p2_np,
+            s2_np,
+            ws_np,
+            router_weight=rw_np,
+            is_padding=torch.zeros(5, dtype=torch.bool, device=DEV),
+        )
+        assert sync_clean(ws_np)
+        assert rel(out5, ref5) < TOL
+        assert max_rel_abs(out5, ref5) < 1.5e-2
+
+    # H=2560 / I=192 / Is=320, M=5: MXFP8 shared expert (K-major scales),
+    # SwiGLU clamp and is_padding together.
+    h_mx, i_mx, is_mx = 2560, 192, 320
+    w13_mx, s13_mx, w2_mx, s2_mx = weights(e, h_mx, i_mx, g)
+    p13_mx = deepklox.prepack_moe_weights_xe3(w13_mx)
+    p2_mx = deepklox.prepack_moe_weights_xe3(w2_mx)
+    rw_mx = (torch.randn(e, h_mx, device=DEV, generator=g) * 0.04).to(torch.bfloat16)
+    gu_q_mx, gu_s_mx, gu_w_mx = mxfp8_weight(2 * is_mx, h_mx, g)
+    dn_q_mx, dn_s_mx, dn_w_mx = mxfp8_weight(h_mx, is_mx, g)
+    ws_mx = deepklox.megamoe_workspace(DEV, h_mx, is_mx)
+    x5m = (torch.randn(5, h_mx, device=DEV, generator=g) * 0.5).to(torch.bfloat16)
+    lg5m = (x5m.double().cpu() @ rw_mx.double().cpu().t()).float().to(torch.bfloat16)
+    ref5m = ref_softmax256(
+        x5m,
+        lg5m,
+        shared="mxfp8",
+        limit=7.0,
+        w13=w13_mx,
+        s13=s13_mx,
+        w2=w2_mx,
+        s2=s2_mx,
+        gu_w=gu_w_mx,
+        dn_w=dn_w_mx,
+        isz=is_mx,
+    )
+    out5m = deepklox.megamoe_decode(
+        x5m,
+        p13_mx,
+        s13_mx,
+        p2_mx,
+        s2_mx,
+        ws_mx,
+        router_weight=rw_mx,
+        shared_gate_up=gu_q_mx.view(torch.float8_e4m3fn),
+        shared_down=dn_q_mx.view(torch.float8_e4m3fn),
+        shared_gate_up_scale=gu_s_mx.t().contiguous().t().view(torch.float8_e8m0fnu),
+        shared_down_scale=dn_s_mx.t().contiguous().t().view(torch.float8_e8m0fnu),
+        swiglu_limit=7.0,
+        is_padding=torch.zeros(5, dtype=torch.bool, device=DEV),
+    )
+    assert sync_clean(ws_mx)
+    assert rel(out5m, ref5m) < 1.5e-2
+    assert max_rel_abs(out5m, ref5m) < 2e-2
+
+    # Persistent work-group stress under XPUGraph at M=16 (exercises unified dense_task barrier).
+    x16 = (torch.randn(16, h, device=DEV, generator=g) * 0.5).to(torch.bfloat16)
+    logits16 = torch.empty(16, e, dtype=torch.bfloat16, device=DEV)
+    out16 = torch.empty_like(x16)
+    s = torch.xpu.Stream()
+    s.wait_stream(torch.xpu.current_stream())
+    with torch.xpu.stream(s):
+        deepklox.megamoe_decode(
+            x16, p13, s13, p2, s2, ws, router_weight=rw, logits=logits16, out=out16
+        )
+        torch.xpu.synchronize()
+        gr = torch.xpu.XPUGraph()
+        with torch.xpu.graph(gr):
+            deepklox.megamoe_decode(
+                x16, p13, s13, p2, s2, ws, router_weight=rw, logits=logits16, out=out16
+            )
+    torch.xpu.current_stream().wait_stream(s)
+    for _ in range(64):
+        gr.replay()
+    torch.xpu.synchronize()
+    assert sync_clean(ws)
+    ref16 = ref_softmax256(x16, logits16)
+    assert rel(out16, ref16) < TOL
+    assert max_rel_abs(out16, ref16) < 1.5e-2
+
+    # Rejections: mismatched logits width, expert_start != 0, MXFP8 shared without router_weight.
+    with pytest.raises(RuntimeError):
+        deepklox.megamoe_decode(
+            x16,
+            p13,
+            s13,
+            p2,
+            s2,
+            ws,
+            router_weight=rw,
+            logits=torch.empty(16, 512, dtype=torch.bfloat16, device=DEV),
+        )
+    with pytest.raises(RuntimeError):
+        deepklox.megamoe_decode(
+            x16, p13, s13, p2, s2, ws, router_weight=rw, expert_start=16
+        )
+    with pytest.raises(RuntimeError):
+        deepklox.megamoe_decode(
+            x16,
+            p13,
+            s13,
+            p2,
+            s2,
+            ws,
+            logits=torch.empty(16, 256, dtype=torch.bfloat16, device=DEV),
+            shared_gate_up=gu_q.view(torch.float8_e4m3fn),
+            shared_down=dn_q.view(torch.float8_e4m3fn),
+            shared_gate_up_scale=gu_s.view(torch.float8_e8m0fnu),
+            shared_down_scale=dn_s.view(torch.float8_e8m0fnu),
+        )
+    with pytest.raises((RuntimeError, ValueError)):
+        deepklox.megamoe_decode(
+            x16,
+            p13,
+            s13,
+            p2,
+            s2,
+            ws,
+            router_weight=rw,
+            router_bias=torch.zeros(e, device=DEV),
+            router_scoring="softmax",
+        )
+    # router_w must be 2-D; 0-D / 3-D tensors are rejected before the row
+    # stride can be misread.
+    with pytest.raises(ValueError):
+        deepklox.megamoe_decode(x16, p13, s13, p2, s2, ws, router_weight=rw[0, 0])
+    with pytest.raises(ValueError):
+        deepklox.megamoe_decode(
+            x16, p13, s13, p2, s2, ws, router_weight=rw.unsqueeze(-1)
+        )
+    # A 1-byte view of the MXFP8 shared gate_up is still MXFP8; caller logits
+    # are rejected by the Python check and by the C++ op.
+    with pytest.raises(ValueError):
+        deepklox.megamoe_decode(
+            x16,
+            p13,
+            s13,
+            p2,
+            s2,
+            ws,
+            router_weight=rw,
+            logits=torch.empty(16, e, dtype=torch.bfloat16, device=DEV),
+            shared_gate_up=gu_q.view(torch.uint8),
+            shared_down=dn_q.view(torch.uint8),
+            shared_gate_up_scale=gu_s.view(torch.float8_e8m0fnu),
+            shared_down_scale=dn_s.view(torch.float8_e8m0fnu),
         )

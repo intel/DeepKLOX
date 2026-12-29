@@ -29,7 +29,10 @@ torch::Tensor moe_gemm(
     int64_t memory_config,  // deepklox.moe_probe.MemoryConfig: AUTO=0, SMALL=1, LARGE=2
     int64_t activation,  // 0 = none, 1 = silu(gate) * up (gate/up GEMM)
     int64_t num_tokens,  // tokens routed into A (speed only), or -1
-    int64_t decode);  // decode hint (speed only): -1 none, 0 prefill, 1 decode
+    int64_t decode,  // decode hint (speed only): -1 none, 0 prefill, 1 decode
+    const c10::optional<at::Tensor>& out_scale,        // gate/up MX: quantized output's scales
+    const c10::optional<at::Tensor>& out_scale_desc,  // and their layout (moe_a_scale_desc)
+    int64_t out_scale_rule);  // MXFP4 scale exponent: 0 ceil, 1 OCP floor
 
 
 torch::Tensor moe_prepack_b(torch::Tensor b, bool e4m3_activations, bool int8_activations,

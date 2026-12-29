@@ -4,7 +4,6 @@ from typing import Optional, Tuple, Union
 
 import torch
 
-from . import _C
 
 
 def flash_mla_with_kvcache(
@@ -181,7 +180,7 @@ def flash_mla_with_kvcache(
             if not lse.is_contiguous():
                 raise ValueError("lse must be contiguous")
             flat_lse = lse.view(num_tokens, h_q)
-        prefill_out, _, prefill_lse = _C.sparse_prefill_fwd(
+        prefill_out, _, prefill_lse = torch.ops.deepklox.sparse_prefill_fwd(
             q.reshape(num_tokens, h_q, d_qk),
             k_cache,
             indices_in_kvcache.reshape(num_tokens, 1, topk),
@@ -260,7 +259,7 @@ def flash_mla_with_kvcache(
             if lse.device != q.device:
                 raise ValueError("lse must be on the same device as q")
 
-        out, lse_out = _C.sparse_decode_fwd(
+        out, lse_out = torch.ops.deepklox.sparse_decode_fwd(
             q,
             k_cache,
             indices_in_kvcache,
@@ -343,7 +342,7 @@ def flash_mla_sparse_fwd(
             raise ValueError("lse must be on the same device as q")
         if not lse.is_contiguous():
             raise ValueError("lse must be contiguous")
-    results = _C.sparse_prefill_fwd(
+    results = torch.ops.deepklox.sparse_prefill_fwd(
         q, kv, indices, sm_scale, d_v, attn_sink, topk_length, out,
         return_softmax_lse or (lse is not None),
         None, None, None, lse
@@ -393,7 +392,7 @@ def flash_mla_window_prefill(
     Returns:
         (output [s_q, h_q, 512] bfloat16, lse [s_q, h_q] float32)
     """
-    out, lse = _C.mla_window_prefill_fwd(
+    out, lse = torch.ops.deepklox.mla_window_prefill_fwd(
         q,
         kv_cache,
         block_table,

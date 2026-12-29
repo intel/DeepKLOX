@@ -9,7 +9,7 @@
 
 #include <cstdint>
 
-// SLM layout and named-barrier partition for the H-split BF16 prefill kernel:
+// SLM layout and named-barrier partition for H-split with 512-D BF16 KV:
 //   - 16-SG WholeTok    : 4-slot ring in 185.1 KiB SLM with 14 named barriers.
 //   - 32-SG IntraCore32 : 3-slot ring per half in 277.6 KiB SLM with 23 named
 //     barriers. On the final split token, Half 1 overlays the 128 KiB O merge
@@ -68,8 +68,10 @@ struct HSplitLayout {
   static constexpr uint32_t kPKhStride = kPCopyBytes / 2u;
   static constexpr uint32_t kPMetaOff = V32 ? (4u * kPCopyBytes - 4096u) : 0u;
 
+  // Three V32 WholeTok slots fit in 192 KiB per WG. IntraCore32 needs
+  // two per half so the merge metadata does not overlap the P-slot stats.
   static constexpr uint32_t kSlots =
-      (Heads < 64u || V32 || (SplitK && Chunks > kChunks))
+      (Heads < 64u || (V32 && IntraCore32) || (SplitK && Chunks > kChunks))
           ? 2u
           : ((IntraCore32 || SplitK || Chunks > kChunks) ? 3u : 4u);
   static constexpr uint32_t kPBytesH = kPMetaOff + kSOff + kQkSgs * 2048u;

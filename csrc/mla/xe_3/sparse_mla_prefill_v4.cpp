@@ -63,7 +63,8 @@ inline bool v4_splitk_enabled() {
 
 struct DeviceCaps {
   size_t local_mem_size;
-  bool is_sku1;
+  uint64_t l2_bytes;
+  bool is_variant1;
 };
 
 inline DeviceCaps query_device_caps(const sycl::queue &q) {
@@ -75,7 +76,9 @@ inline DeviceCaps query_device_caps(const sycl::queue &q) {
     cached_dev = dev;
     cached_caps.local_mem_size =
         dev.get_info<sycl::info::device::local_mem_size>();
-    cached_caps.is_sku1 = is_cri_sku1(q);
+    cached_caps.l2_bytes = static_cast<uint64_t>(
+        dev.get_info<sycl::info::device::global_mem_cache_size>());
+    cached_caps.is_variant1 = is_cri_variant1(q);
     init = true;
   }
   return cached_caps;
@@ -121,9 +124,7 @@ bool sparse_mla_prefill_v4_supports(const XPUSparseAttnFwdParams &p) {
   if (reinterpret_cast<uintptr_t>(p.kv) % 16 != 0)
     return false;
   const KvFmt fmt = detect_kv_fmt(p);
-  if (hpu < 64 &&
-      (fmt == KvFmt::kV41Mxfp8Mxfp4 ||
-       (hpu == 16 && fmt == KvFmt::kBf16_576)))
+  if (hpu == 16 && fmt == KvFmt::kBf16_576)
     return false;
   if (fmt == KvFmt::kV41Mxfp8 || fmt == KvFmt::kV41Mxfp8Mxfp4) {
     if (pow2_shift(p.page_block_size) < 0 || p.stride_kv_block <= 0 ||
@@ -149,6 +150,7 @@ bool sparse_mla_prefill_v4_supports(const XPUSparseAttnFwdParams &p) {
   if (p.extra_topk > 0) {
     if ((fmt != KvFmt::kV41Mxfp8 && fmt != KvFmt::kV41Mxfp8Mxfp4) ||
         !p.extra_kv || !p.extra_indices ||
+        reinterpret_cast<uintptr_t>(p.extra_kv) % 16 != 0 ||
         pow2_shift(p.extra_page_block_size) < 0 || p.extra_s_kv <= 0 ||
         p.stride_extra_kv_block <= 0 || p.stride_extra_kv_block % 16 != 0)
       return false;
@@ -190,13 +192,12 @@ int sparse_mla_prefill_v4_num_splits(const XPUSparseAttnFwdParams &p) {
   const int cores = p.num_sm > 0 ? p.num_sm : 32;
   const int slots = slots_per_core_for(hpu) * cores;
   const int units = p.s_q * (p.h_q / hpu);
-  const bool sku1 = query_device_caps(p.queue).is_sku1;
-  // Each job pays Q load + pipeline fill/drain + pv_finish (~3 tile-equivs by
-  // default; ~2 on the lower-overhead device variant where splits are cheaper).
-  // Split-K additionally pays the reducer launch plus o_accum traffic
-  // (~2 tile-equivs per `slots` partial rows = 4 MiB).
-  const int kJobOverheadTiles = sku1 ? 2 : 3;
-  const int kReduceLaunchTiles = sku1 ? 2 : 3;
+  const bool variant1 = query_device_caps(p.queue).is_variant1;
+  // Tile-equivalent overhead model for Split-K cost estimation: each job pays
+  // Q load + pipeline fill/drain + pv_finish, and Split-K additionally pays
+  // the reducer launch plus o_accum traffic.
+  const int kJobOverheadTiles = variant1 ? 2 : 3;
+  const int kReduceLaunchTiles = variant1 ? 2 : 3;
   const int max_jobs_no_split = ceil_div(units, slots);
   int best_cost = max_jobs_no_split * (tiles + kJobOverheadTiles);
   if (hpu == 64) {
@@ -277,9 +278,30 @@ void sparse_mla_prefill_v4_launch(const XPUSparseAttnFwdParams &p) {
     P.extra_page_shift = uint32_t(pow2_shift(p.extra_page_block_size));
     P.extra_page_mask = uint32_t(p.extra_page_block_size - 1);
   }
+  const DeviceCaps caps = query_device_caps(p.queue);
+  const uint64_t main_kv_bytes = uint64_t(p.s_kv) * uint64_t(kv_row_bytes(fmt));
+  const uint64_t extra_row_b =
+      (fmt == KvFmt::kV41Mxfp8Mxfp4) ? 272ull : uint64_t(kv_row_bytes(fmt));
+  const uint64_t extra_kv_bytes =
+      p.extra_topk > 0 ? uint64_t(p.extra_s_kv) * extra_row_b : 0ull;
+  const uint64_t kv_bytes = main_kv_bytes + extra_kv_bytes;
+  const uint64_t max_kv_bytes = std::max(main_kv_bytes, extra_kv_bytes);
+  const uint64_t out_bytes =
+      uint64_t(p.s_q) * uint64_t(p.h_q) * uint64_t(p.d_v) * 2ull;
+  const bool is_bf16_fmt =
+      (fmt == KvFmt::kBf16_512 || fmt == KvFmt::kBf16_576);
+  P.out_uc = (caps.is_variant1 && !split_k && !is_bf16_fmt &&
+              caps.l2_bytes > 0 && kv_bytes + out_bytes > caps.l2_bytes)
+                 ? 1u
+                 : 0u;
   const uint32_t cores = uint32_t(p.num_sm > 0 ? p.num_sm : 32);
   const uint32_t slots = uint32_t(slots_per_core_for(hpu)) * cores;
   const uint32_t units = P.s_q * P.head_groups;
+  P.kv_prefetch = (!split_k && caps.l2_bytes > 0 &&
+                   max_kv_bytes * 2ull > 3ull * caps.l2_bytes &&
+                   units >= 4u * slots)
+                      ? 1u
+                      : 0u;
   if (split_k) {
     P.groups = std::min(units * P.num_splits, slots);
     launch(p.queue, P, fmt, uint32_t(hpu), /*teams=*/false);
@@ -304,10 +326,11 @@ void sparse_mla_prefill_v4_launch(const XPUSparseAttnFwdParams &p) {
       uint32_t(ceil_div(p.topk, kTile) + ceil_div(p.extra_topk, kTile));
   const Plan pl = plan(units, tiles, cores);
   // The two-team work-group needs more SLM than the one-team one.
-  const bool teams = pl.teams && allow_teams &&
-                     query_device_caps(p.queue).local_mem_size >= teams_scratch;
+  const bool teams =
+      pl.teams && allow_teams && caps.local_mem_size >= teams_scratch;
   P.groups = teams ? pl.groups : std::min(units, slots);
-  launch(p.queue, P, fmt, 64u, teams);
+  launch(p.queue, P, fmt, 64u, teams, /*force_wide=*/-1,
+         /*variant1_opt=*/caps.is_variant1);
 }
 
 } // namespace FLASH_NAMESPACE

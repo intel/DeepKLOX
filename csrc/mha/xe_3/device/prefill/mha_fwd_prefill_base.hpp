@@ -38,6 +38,7 @@
 
 #include "device/mha_fwd_entry.hpp"
 #include "utils/mha_port.hpp"
+#include "device/prefill/mha_fwd_prefill_xe35_mono.hpp"
 
 namespace MHA_NAMESPACE::device {
 
@@ -106,9 +107,9 @@ struct XeFmhaFwdPrefillBase<72> {
     constexpr int PipelineStages = 2;
 
     // XeFmhaFwdConfig's default strides, copies and store policy, then AlignedHeadWindow.
-    using StrideQKO = Stride<int, _1, int, int>;
-    using StrideV = Stride<_1, int, int, int>;
-    using StrideScale = Stride<_1, int, int, int>;
+    using StrideQKO = FmhaStrideQKO;
+    using StrideV = FmhaStrideV;
+    using StrideScale = FmhaStrideV;
     using FMHACausal = XeFmhaFwdConfig<true, false, ShapeQK, ShapePV, ShapeOut, SubgroupLayoutQK, void,
         PipelineStages, ElementQ, ElementK, ElementV, float, /*kGqaFusion=*/false, cutlass::bfloat16_t,
         /*MMAOperation=*/void, StrideQKO, StrideQKO, StrideV, StrideQKO, StrideScale, StrideScale, StrideScale,
@@ -236,6 +237,11 @@ struct XeFmhaFwdPrefillBase<128> {
     using FMHACausal8    = XeFmhaFwdConfig<true, false, ShapeQK8, ShapePV8, ShapeOut8, SubgroupLayoutQK8, void, 1, ElementQ, ElementK, ElementV>;
     using FMHANonCausal8 = XeFmhaFwdConfig<false, false, ShapeQK8, ShapePV8, ShapeOut8, SubgroupLayoutQK8, void, 1, ElementQ, ElementK, ElementV>;
 
+    using FMHABf16Mono512  = XeFmhaFwdBf16MonoConfig<16>;
+    using FMHABf16Mono1024 = XeFmhaFwdBf16MonoConfig<32>;
+    using FMHAFp8Mono512   = XeFmhaFwdFp8MonoConfig<16>;
+    using FMHAFp8Mono1024  = XeFmhaFwdFp8MonoConfig<32>;
+
     using ShapeQK128 = Shape<_128, _64, QKTileK>;
     using ShapePV128 = Shape<_128, _64, _64>;
     using ShapeOut128 = Shape<_128, _128>;
@@ -280,10 +286,42 @@ struct XeFmhaFwdPrefillBase<128> {
       if (use_small) {
         return visit(FMHACausal8{});
       }
+      if constexpr (dtype::is_bf16<D>) {
+        if (xe35_bf16_mono_tile_rows(args, num_xe_cores) == 512) {
+          return visit(FMHABf16Mono512{});
+        }
+      }
+      if constexpr (is_same_v<D, dtype::Fp8E4M3>) {
+        int const mono_rows = xe35_fp8_mono_tile_rows(args, num_xe_cores);
+        if (mono_rows == 1024) {
+          return visit(FMHAFp8Mono1024{});
+        }
+        if (mono_rows == 512) {
+          return visit(FMHAFp8Mono512{});
+        }
+      }
       return visit(FMHACausal{});
     } else {
       if (use_small) {
         return visit(FMHANonCausal8{});
+      }
+      if constexpr (dtype::is_bf16<D>) {
+        int const mono_rows = xe35_bf16_mono_tile_rows(args, num_xe_cores);
+        if (mono_rows == 1024) {
+          return visit(FMHABf16Mono1024{});
+        }
+        if (mono_rows == 512) {
+          return visit(FMHABf16Mono512{});
+        }
+      }
+      if constexpr (is_same_v<D, dtype::Fp8E4M3>) {
+        int const mono_rows = xe35_fp8_mono_tile_rows(args, num_xe_cores);
+        if (mono_rows == 1024) {
+          return visit(FMHAFp8Mono1024{});
+        }
+        if (mono_rows == 512) {
+          return visit(FMHAFp8Mono512{});
+        }
       }
       return visit(FMHANonCausal{});
     }
@@ -348,20 +386,39 @@ struct XeFmhaFwdPrefillBase<256> {
     using ShapeOut_Causal = std::conditional_t<kv_storage_16bit, Shape<_128, _256>, ShapeOut>;
     using SubgroupLayoutQK_Causal = std::conditional_t<kv_storage_16bit, Layout<Shape<_8, _1, _1>>, SubgroupLayoutQK>;
 
-    using ShapeQKLowWave = Shape<_256, _64, _64>;
-    using ShapePVLowWave = Shape<_256, _64, _64>;
-    using ShapeOutLowWave = Shape<_256, _256>;
-    using SubgroupLayoutQKLowWave = Layout<Shape<_32, _1, _1>>;
+    using ShapeQKLowWave = std::conditional_t<kv_storage_16bit, Shape<_64, _64, _64>, Shape<_256, _64, _64>>;
+    using ShapePVLowWave = std::conditional_t<kv_storage_16bit, Shape<_64, _64, _64>, Shape<_256, _64, _64>>;
+    using ShapeOutLowWave = std::conditional_t<kv_storage_16bit, Shape<_64, _256>, Shape<_256, _256>>;
+    using SubgroupLayoutQKLowWave = std::conditional_t<kv_storage_16bit, Layout<Shape<_8, _1, _1>>, Layout<Shape<_32, _1, _1>>>;
 
     constexpr int PipelineStages = 2;
 
     using FMHACausal    = XeFmhaFwdConfig<true, false, ShapeQK_Causal, ShapePV_Causal, ShapeOut_Causal, SubgroupLayoutQK_Causal, void, PipelineStages, ElementQ, ElementK, ElementV>;
     using FMHANonCausal = XeFmhaFwdConfig<false, false, ShapeQK, ShapePV, ShapeOut, SubgroupLayoutQK, void, PipelineStages, ElementQ, ElementK, ElementV>;
 
+    using FMHABf16D256Mono64  = XeFmhaFwdBf16D256MonoConfig<4>;
+    using FMHABf16D256Mono128 = XeFmhaFwdBf16D256MonoConfig<8>;
+    using FMHABf16D256Mono256 = XeFmhaFwdBf16D256MonoConfig<16>;
+    using FMHABf16D256Mono512 = XeFmhaFwdBf16D256MonoConfig<32>;
     using FMHACausalLowWave    = XeFmhaFwdConfig<true, false, ShapeQKLowWave, ShapePVLowWave, ShapeOutLowWave, SubgroupLayoutQKLowWave, void, PipelineStages, ElementQ, ElementK, ElementV>;
     using FMHANonCausalLowWave = XeFmhaFwdConfig<false, false, ShapeQKLowWave, ShapePVLowWave, ShapeOutLowWave, SubgroupLayoutQKLowWave, void, PipelineStages, ElementQ, ElementK, ElementV>;
 
     int const num_xe_cores = query_sm_count(*args.queue);
+    if constexpr (dtype::is_bf16<D>) {
+      int const mono_rows = xe35_bf16_d256_mono_tile_rows(args, num_xe_cores);
+      if (mono_rows == 512) {
+        return visit(FMHABf16D256Mono512{});
+      }
+      if (mono_rows == 256) {
+        return visit(FMHABf16D256Mono256{});
+      }
+      if (mono_rows == 128) {
+        return visit(FMHABf16D256Mono128{});
+      }
+      if (mono_rows == 64) {
+        return visit(FMHABf16D256Mono64{});
+      }
+    }
     int64_t const original_wgs = ((int64_t(args.seq_len_qo) + 511) / 512) *
         args.num_heads_q * args.batch;
     if (original_wgs <= num_xe_cores) {

@@ -5,7 +5,7 @@
 #include "deepklox_sparse_mla_dispatch_config.h"
 
 #include <ATen/xpu/XPUContext.h>
-#include <torch/extension.h>
+#include <torch/types.h>
 
 #include "flash.h"
 #include "flash_common_xpu.hpp"
@@ -41,6 +41,43 @@ inline int query_sm_count(const sycl::queue& queue) {
       dev.get_info<sycl::ext::intel::info::device::gpu_subslices_per_slice>());
   return cached_sm;
 }
+
+#if defined(DEEPKLOX_ENABLED_KERNELS_SPARSE_MLA_PREFILL)
+inline uint64_t query_l2_bytes(const sycl::queue& queue) {
+  const sycl::device dev = queue.get_device();
+  static thread_local std::optional<sycl::device> cached_dev;
+  static thread_local uint64_t cached_l2 = 0;
+  if (cached_l2 > 0 && cached_dev.has_value() && *cached_dev == dev)
+    return cached_l2;
+  cached_dev = dev;
+  cached_l2 = static_cast<uint64_t>(
+      dev.get_info<sycl::info::device::global_mem_cache_size>());
+  return cached_l2;
+}
+
+// Route long-context V4.1 MXFP8 multi-wave prefill (largest KV cache > 1.5*L2,
+// >= 4 waves) on variant1 to sparse_mla_prefill_v4, whose extra L2 prefetch
+// stage hides irregular DRAM gather latency.
+inline bool prefer_v4_long_context(const XPUSparseAttnFwdParams& p) {
+  if (!p.kv_v41 || p.extra_kv_mxfp4 || p.d_qk != 512 || p.h_q < 64 ||
+      (p.h_q % 64) != 0 || !is_cri_variant1(p.queue))
+    return false;
+  const uint64_t l2_bytes = query_l2_bytes(p.queue);
+  if (l2_bytes == 0)
+    return false;
+  const uint64_t row_b =
+      uint64_t(KVCacheFormat<ModelType::V41>::kHeadBytes);
+  const uint64_t main_kv_bytes = uint64_t(p.s_kv) * row_b;
+  const uint64_t extra_kv_bytes =
+      p.extra_topk > 0 ? uint64_t(p.extra_s_kv) * row_b : 0ull;
+  if (std::max(main_kv_bytes, extra_kv_bytes) * 2ull <= 3ull * l2_bytes)
+    return false;
+  const int cores = p.num_sm > 0 ? p.num_sm : 32;
+  const int64_t slots = int64_t(2) * cores;
+  const int64_t units = int64_t(p.s_q) * (p.h_q / 64);
+  return units >= 4 * slots && sparse_mla_prefill_v4_supports(p);
+}
+#endif
 
 inline int sparse_mla_decode_select_b_h(
     int h_q, int d_qk, bool has_attn_sink) {
@@ -109,10 +146,10 @@ inline int sparse_mla_num_splits_heuristic(
   const int base_wgs = batch_size * seq_len_q * head_tiles;
   int split_cap = default_split_cap;
   // H8 decode with a short logical grid is workgroup-starved at 32 splits.
-  // The Reduce64 adjacent-load pipeline keeps the larger merge near 8 us, so
-  // exposing up to 64 independent attention workgroups wins for long top-k
+  // The Reduce64 adjacent-load pipeline keeps the larger merge low-overhead,
+  // so exposing up to 64 independent attention workgroups wins for long top-k
   // rows. Keep the old cap for wider heads and already-parallel grids until
-  // those regimes are profiled independently.
+  // those regimes are tuned independently.
   constexpr int h8_low_parallelism_split_cap = 64;
   if (split_b_h == 8 && base_wgs <= 8 &&
       topk_tiles > default_split_cap) {
@@ -167,11 +204,9 @@ inline int sparse_mla_num_splits_heuristic(
 // The gather kernel writes gathered_k and the dense kernel immediately reads it
 // back, so gathered_k is a producer->consumer handoff. Sizing the per-chunk
 // workspace to FIT IN L3 keeps that handoff on chip: the gather write and the
-// dense read both stay L3-resident and never round-trip to DRAM. Empirically
-// (XE3P, s_q=8192) a 16 MiB cap cut total prefill from ~31 ms (1024 MiB cap =>
-// whole s_q => gathered_k spills to DRAM) to ~9 ms. Do NOT raise this to
-// "increase concurrency": a larger cap pushes gathered_k out of L3 into DRAM
-// and is dramatically slower. Tunable at runtime via
+// dense read both stay L3-resident and avoid round-tripping to DRAM. Do NOT
+// raise this to "increase concurrency": a larger cap pushes gathered_k out of
+// L3 into DRAM and degrades performance. Tunable at runtime via
 // DEEPKLOX_SPARSE_PREFILL_CHUNK_MB (in MiB); default 16 MiB.
 //
 // The fused path uses the identical grid mapping to the non-fused dense kernel
@@ -613,9 +648,8 @@ std::vector<at::Tensor> flash_mla_sparse_attn_prefill_interface(
   static const int persistent_waves = [] {
     const char *env =
         std::getenv("DEEPKLOX_SPARSE_PREFILL_PERSISTENT_WAVES");
-    // Measured best on XE3P: 4 waves preserves the direct kernel's ~49.4%
-    // occupancy while minimizing the persistent loop/cache footprint.
-    // Keep 6/8 available for explicit shape/device sweeps.
+    // 4 waves preserves occupancy while minimizing the persistent loop/cache
+    // footprint. Keep 6/8 available for explicit shape/device sweeps.
     return env != nullptr ? std::atoi(env) : 4;
   }();
   // Only the single-launch fused kernels index the lengths by row group.
@@ -787,7 +821,10 @@ std::vector<at::Tensor> flash_mla_sparse_attn_prefill_interface(
   // persistent Split-K + lean reduce for small s_q).
   // DEEPKLOX_SPARSE_PREFILL_V4=0 keeps the generic kernels.
   if (sparse_mla_prefill_v4_enabled()) {
-    if (mla_v4e::sparse_mla_v4e_supports(params, /*is_prefill=*/true,
+    const bool route_v4_long_ctx =
+        !disable_fused_prefill && prefer_v4_long_context(params);
+    if (!route_v4_long_ctx &&
+        mla_v4e::sparse_mla_v4e_supports(params, /*is_prefill=*/true,
                                          !disable_fused_prefill)) {
       mla_v4e::sparse_mla_v4e_launch(params, opts, /*is_prefill=*/true);
       return std::vector<at::Tensor>{out, max_logits, lse};
@@ -1152,6 +1189,12 @@ flash_mla_sparse_attn_decode_interface(
     return env == nullptr || env[0] != '0';
   }();
   const int64_t total_q_rows = static_cast<int64_t>(b) * s_q;
+  const int64_t total_kv_rows =
+      static_cast<int64_t>(num_blocks) * page_block_size;
+  const int64_t total_extra_kv_rows =
+      extra_kv.has_value()
+          ? static_cast<int64_t>(extra_num_blocks) * extra_page_block_size
+          : 0;
   const bool decode_v4_hq_ok =
       h_q == 16 || h_q == 32 || (h_q >= 64 && h_q % 64 == 0);
   const int expected_extra_head_bytes =
@@ -1161,7 +1204,10 @@ flash_mla_sparse_attn_decode_interface(
       (is_v41_layout || is_raw_layout || is_v32_layout) && decode_v4_hq_ok &&
       (d_qk == 512 || d_qk == 576) && d_v == 512 &&
       page_block_shift_or_negative(page_block_size) >= 0 && total_q_rows > 0 &&
-      total_q_rows <= std::numeric_limits<int>::max() && q.is_contiguous() &&
+      total_q_rows <= std::numeric_limits<int>::max() &&
+      total_kv_rows <= std::numeric_limits<int>::max() &&
+      total_extra_kv_rows <= std::numeric_limits<int>::max() &&
+      q.is_contiguous() &&
       out_tensor.is_contiguous() && kv.stride(1) == expected_head_bytes &&
       kv.stride(3) == 1 && indices.stride(2) == 1 &&
       (s_q == 1 || b == 1 || indices.stride(0) == s_q * indices.stride(1)) &&
@@ -1183,7 +1229,7 @@ flash_mla_sparse_attn_decode_interface(
     XPUSparseAttnFwdParams v4p{
         SparseAttnFwdParams{
             s_q_flat,
-            static_cast<int>(static_cast<int64_t>(num_blocks) * page_block_size),
+            static_cast<int>(total_kv_rows),
             h_q,
             h_kv,
             d_qk,
@@ -1228,8 +1274,7 @@ flash_mla_sparse_attn_decode_interface(
       v4p.extra_indices = static_cast<const int *>(extra_indices->data_ptr());
       v4p.extra_topk_length = get_optional_tensor_ptr<int>(extra_topk_length);
       v4p.extra_topk = extra_topk;
-      v4p.extra_s_kv = static_cast<int>(
-          static_cast<int64_t>(extra_num_blocks) * extra_page_block_size);
+      v4p.extra_s_kv = static_cast<int>(total_extra_kv_rows);
       v4p.extra_page_block_size = extra_page_block_size;
       v4p.extra_page_block_shift =
           page_block_shift_or_negative(extra_page_block_size);
@@ -1245,7 +1290,10 @@ flash_mla_sparse_attn_decode_interface(
       return {out_tensor, std::nullopt};
     }
 #if defined(DEEPKLOX_ENABLED_KERNELS_SPARSE_MLA_PREFILL)
-    const int64_t decode_v4_min_rows = h_q == 16 ? 128 : (h_q < 64 ? 32 : 4);
+    const int64_t decode_v4_min_rows =
+        h_q == 16
+            ? ((is_cri_variant1(queue) || extra_kv_mxfp4) ? 16 : 128)
+            : (h_q < 64 ? 32 : 4);
     if (gathered_topk >= 32 && total_q_rows >= decode_v4_min_rows &&
         (!extra_kv.has_value() || is_v41_layout) &&
         sparse_mla_prefill_v4_supports(v4p)) {

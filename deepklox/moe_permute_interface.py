@@ -27,7 +27,6 @@ from typing import Optional
 
 import torch
 
-from . import _C
 from .moe_scales import XE3_TENSOR_SCALE_K, scale_a_max_elems
 
 _INT32_MAX = 2**31 - 1
@@ -44,7 +43,7 @@ def _scale_elems(routes, num_local_experts, scale_k, dtype, pad, tensor):
 
 
 def _require_kernels():
-    if not hasattr(_C, "moe_permute"):
+    if not hasattr(torch.ops.deepklox, "moe_permute"):
         raise RuntimeError(
             "moe_permute is not built; it needs DEEPKLOX_ENABLED_KERNELS "
             "including moe")
@@ -73,7 +72,7 @@ class MoEPermuteWorkspace:
         routes = self.max_tokens * self.topk
         dev = torch.device(self.device)
         self.scratch = torch.empty(
-            _C.moe_permute_workspace_size(routes, self.num_local_experts),
+            torch.ops.deepklox.moe_permute_workspace_size(routes, self.num_local_experts),
             dtype=torch.int32, device=dev)
         self.permuted_hidden_states = torch.empty(
             routes, self.hidden_size, dtype=self.dtype, device=dev)
@@ -303,7 +302,7 @@ def moe_permute(
         inv = torch.empty(t, topk, dtype=torch.int32, device=dev)
         perm = torch.empty(routes, dtype=torch.int32, device=dev)
         scratch = torch.empty(
-            _C.moe_permute_workspace_size(routes, num_local_experts),
+            torch.ops.deepklox.moe_permute_workspace_size(routes, num_local_experts),
             dtype=torch.int32, device=dev)
 
     if a_scale is not None and a_scale.dim() == 0:
@@ -324,7 +323,7 @@ def moe_permute(
                 "a_scale (0-dim) must not overlap `out` or the workspace's "
                 "write buffers")
 
-    _C.moe_permute(
+    torch.ops.deepklox.moe_permute(
         hidden_states, topk_ids, expert_map, scale_in,
         num_experts, num_local_experts,
         out, scale_out if scale_in is not None else None,
@@ -365,7 +364,7 @@ def moe_a_scale_desc(
         raise ValueError(f"dtype must be one of {_SCALE_DTYPES}, got {dtype}")
     if out is None:
         out = torch.empty(2, m_counts.numel() + 1, dtype=torch.int32, device=m_counts.device)
-    _C.moe_a_scale_desc(m_counts, total_rows, scale_k, dtype.itemsize, out)
+    torch.ops.deepklox.moe_a_scale_desc(m_counts, total_rows, scale_k, dtype.itemsize, out)
     return out
 
 
@@ -412,7 +411,7 @@ def moe_pack_a_scales(
     if expert_scale_desc is None:
         expert_scale_desc = torch.empty(
             2, m_counts.numel() + 1, dtype=torch.int32, device=a_scale.device)
-    _C.moe_pack_a_scales(a_scale, m_counts, out, expert_scale_desc)
+    torch.ops.deepklox.moe_pack_a_scales(a_scale, m_counts, out, expert_scale_desc)
     packed = out.view(-1)[:n]
     return (packed if tensor else packed.view(1, n)), expert_scale_desc
 
@@ -463,6 +462,6 @@ def moe_unpermute(
                           device=permuted_hidden_states.device)
     if not topk_weights.is_contiguous():
         topk_weights = topk_weights.contiguous()
-    _C.moe_unpermute(permuted_hidden_states, topk_weights, inv_permuted_idx,
+    torch.ops.deepklox.moe_unpermute(permuted_hidden_states, topk_weights, inv_permuted_idx,
                      out, accumulate)
     return (out,)

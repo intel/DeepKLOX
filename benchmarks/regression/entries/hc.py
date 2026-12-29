@@ -9,6 +9,7 @@ _UP = "benchmarks.benchmark_hc_up_gate_mix"
 _PLE = "benchmarks.benchmark_hc_ple_mqa"
 _MHC = "benchmarks.benchmark_mhc"
 _IHC = "benchmarks.benchmark_ihc"
+_HC_DOWN = "benchmarks.benchmark_hc_combine_down"
 
 def _s(xs):
     return [str(x) for x in xs]
@@ -71,6 +72,26 @@ ENTRIES = [
             "smoke": [["--tokens", "1", "4096", "32768"]],
             "full": [["--tokens", *_s([1, 16, 128, 512, 1000, 2048, 4096, 8192,
                                        16384, 32768, 65536])]],
+        },
+    ),
+    # Prefill HC combine + rstd + per-stream down GEMM at Qwen4 and Qwen3.8 shapes.
+    Entry(
+        name="hc.combine_down",
+        group="hc",
+        module=_HC_DOWN,
+        tiers={
+            "smoke": [
+                ["--tokens", "4096"],
+                ["--tokens", "4096", "--hidden", "2560", "--cols", "336"],
+            ],
+            "full": [
+                ["--tokens", *_s([128, 1024, 4096, 8192, 16384])],
+                ["--tokens", *_s([1024, 8192]), "--block-output2"],
+                ["--tokens", *_s([128, 1024, 4096, 8192, 16384]),
+                 "--hidden", "2560", "--cols", "336"],
+                ["--tokens", *_s([1024, 8192, 16384]),
+                 "--hidden", "2560", "--cols", "336", "--block-output2"],
+            ],
         },
     ),
     Entry(

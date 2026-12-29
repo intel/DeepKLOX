@@ -1,10 +1,13 @@
+# Copyright (c) 2023, Tri Dao.
 # Copyright (C) 2026 Intel Corporation, All rights reserved.
 # SPDX-License-Identifier: BSD-3-Clause
+# Adapted from flash-attention hopper/flash_attn_interface.py
+# (https://github.com/Dao-AILab/flash-attention); modified by Intel to run on XPU.
+# See third-party-programs.txt.
 from typing import Optional, Tuple, Union
 
 import torch
 
-from . import _C
 
 # FA3 style interface
 def flash_attn_varlen_func(
@@ -50,17 +53,14 @@ def flash_attn_varlen_func(
     The KV lengths (each request's own query tokens included) come from seqused_k, or from
     cu_seqlens_k when seqused_k is None.
 
+    Full-FP8 prefill (E4M3 or E5M2) requires all three per-tensor descales.
+    Each must contain one FP32 value on the query device.
+    Per-token Q descales are not supported for prefill.
+
     Args:
-        q_descale: Optional FP8 Q descale tensor.
-            - Scalar (0-d or 1-element): per-tensor descale applied uniformly.
-            - Prefill (dim==3): shape (batch, num_heads_q, padded_seq) where
-              padded_seq = ceil(max_seqlen_q / 128) * 128. Contiguous float32.
-              Each element [b, h, t] is the descale for batch b, head h,
-              local token position t within the sequence.
-            - Decode (dim==2): shape (total_tokens, num_heads_q). Contiguous
-              float32. No padding needed since each sequence has length 1.
-        k_descale: Optional FP8 K descale (scalar, applied per-tensor).
-        v_descale: Optional FP8 V descale (scalar, applied per-tensor).
+        q_descale: FP8 query descale.
+        k_descale: FP8 key descale.
+        v_descale: FP8 value descale.
     """
     out, softmax_lse, _, _ = _flash_attn_forward(
         q,
@@ -161,7 +161,7 @@ def _flash_attn_forward(
     rotary_cos, rotary_sin = [maybe_contiguous(x) for x in (rotary_cos, rotary_sin)]
     seqlens_rotary = maybe_contiguous(seqlens_rotary)
     sinks = maybe_contiguous(sinks)
-    out, softmax_lse, out_accum, softmax_lse_accum = _C.fwd(
+    out, softmax_lse, out_accum, softmax_lse_accum = torch.ops.deepklox.fwd(
         q,
         k,
         v,

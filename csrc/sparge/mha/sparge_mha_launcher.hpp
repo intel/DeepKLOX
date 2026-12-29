@@ -14,7 +14,7 @@
  **************************************************************************************************/
 #pragma once
 
-#include <torch/extension.h>
+#include <torch/torch.h>
 
 #include "cutlass/cutlass.h"
 #include "cutlass/kernel_hardware_info.hpp"

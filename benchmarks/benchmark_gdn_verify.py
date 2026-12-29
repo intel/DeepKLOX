@@ -2,20 +2,24 @@
 # SPDX-License-Identifier: BSD-3-Clause
 """Benchmark gated_delta_rule_verify against gated_delta_rule_mtp on XPU.
 
-Both arms run one speculative-decode verify step with the same result: every
-accepted prefix of the step can be resumed from.
+The mtp and verify arms run one speculative-decode verify step with the same
+result: every accepted prefix of the step can be resumed from. The decode arm
+(gated_delta_rule_decode, one token of each sequence) is the plain T=1 step for
+reference; it is timed only, once per (V, B) in the case of the first
+``--widths`` entry, and not part of the check (its rows have width 1).
 
   arm     call
   mtp     gated_delta_rule_mtp: reads the sequence's state and writes a
           checkpoint after every token (``ssm_state_indices [B, width]``).
+  decode  gated_delta_rule_decode: advances each sequence by one token.
   verify  gated_delta_rule_verify: replays ``width - 1`` entries of the
           previous step's log (every draft accepted, the most log reading it
           does), writes the state after token 0 and logs tokens 1 onward.
 
 Shapes: B sequences x width tokens, H q/k heads, HV v heads, K = 128 and
-V in {64, 128, 256}; bfloat16 activations, float32 state, q/k L2 norm in the
-kernel, raw a/b with A_log = dt_bias = 0 (gate_inputs of
-benchmark_op_gdn.py, a scaled by 0.1 as in its MTP case).
+V in {64, 128, 256}; bfloat16 activations, float32 or bfloat16 state
+(--state-dtype), q/k L2 norm in the kernel, raw a/b with A_log = dt_bias = 0
+(gate_inputs of benchmark_op_gdn.py, a scaled by 0.1 as in its MTP case).
 
 Timing, as in the other GDN benchmarks: ``benchmarks.utils.bench_gpu_time``
 (``--timer profiler`` by default: the device span of the call's kernels),
@@ -32,9 +36,9 @@ The two sweeps bracket the cache state of a real decode step, where the
 preceding kernels leave part of L2 dirty. MTP writes a state checkpoint per
 token and verify writes the state once, so the ratio can move with the sweep.
 
-``--passes`` repeats the sweep. Each case times the two arms back to back; odd
+``--passes`` repeats the sweep. Each case times its arms back to back; odd
 passes reverse both the arm order and the case order, so clock drift and other
-work on the device reach both arms alike. A row has the median and p20/p80 over
+work on the device reach the arms alike. A row has the median and p20/p80 over
 every timed call of every pass, and the lowest and highest per-pass median
 (pass_lo / pass_hi).
 
@@ -56,6 +60,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import math
 import statistics
 import sys
 from functools import partial
@@ -91,13 +96,14 @@ except ModuleNotFoundError:
         writeback_median,
     )
 from deepklox.gdn_interface import (
+    gated_delta_rule_decode,
     gated_delta_rule_mtp,
     gated_delta_rule_verify,
 )
 
 K = 128
 QUANTILES = [0.5, 0.2, 0.8]
-ARMS = ("mtp", "verify")
+ARMS = ("mtp", "verify", "decode")
 CSV_FIELDS = [
     "timer",
     "l2_flush",
@@ -145,11 +151,12 @@ class Case:
         self.b = torch.rand(B, width, HV, device=dev).to(bf)
         self.A_log = torch.zeros(HV, device=dev)
         self.dt_bias = torch.zeros(HV, device=dev)
-        h0 = torch.randn(B, HV, V, K, device=dev) * 0.01
+        sdt = torch.bfloat16 if args.state_dtype == "bf16" else torch.float32
+        h0 = (torch.randn(B, HV, V, K, device=dev) * 0.01).to(sdt)
         i32 = partial(torch.arange, dtype=torch.int32, device=dev)
         # MTP: per sequence a read slot and `width` checkpoint slots.
         stride = width + 1
-        self.mtp_pool = torch.empty(B * stride, HV, V, K, device=dev)
+        self.mtp_pool = torch.empty(B * stride, HV, V, K, dtype=sdt, device=dev)
         self.read = i32(B) * stride
         self.ckpt = (self.read[:, None] + 1 + i32(width)).contiguous()
         self.mtp_pool[self.read.long()] = h0
@@ -161,7 +168,23 @@ class Case:
         )
         self.ver_out = torch.empty_like(self.v)
         gates = dict(A_log=self.A_log, a=self.a, dt_bias=self.dt_bias, b=self.b)
+        # decode: one token of the sequence (T=1), state updated in place.
+        self.dec_out = torch.empty(B, 1, HV, V, dtype=bf, device=dev)
+        self.dec_state = h0.clone()
         self.calls = {
+            "decode": partial(
+                gated_delta_rule_decode,
+                self.q[:, :1].contiguous(),
+                self.k[:, :1].contiguous(),
+                self.v[:, :1].contiguous(),
+                self.dec_state,
+                self.A_log,
+                self.a[:, :1].contiguous(),
+                self.dt_bias,
+                self.b[:, :1].contiguous(),
+                output=self.dec_out,
+                use_qk_l2norm=True,
+            ),
             "mtp": partial(
                 gated_delta_rule_mtp,
                 self.q,
@@ -199,9 +222,10 @@ class Case:
             self.calls["verify"]()
             self.replay.fill_(self.width - 1)
 
-    def check(self, tol):
-        """Two steps of each arm from one state; True if verify matches MTP."""
-        ok = True
+    def check(self):
+        """Two steps of each arm from one state; the worst err_ratio of verify
+        against MTP (inf if verify is not finite)."""
+        worst = 0.0
         for step in range(2):
             if step == 1:
                 # Every draft accepted: verify replays all width - 1 entries, MTP
@@ -219,8 +243,11 @@ class Case:
                     (self.mtp_pool[committed[s]], self.ver_pool[s]),
                 )
                 for ref, got in pairs:
-                    ok &= bool(torch.isfinite(got).all()) and err_ratio(ref, got) <= tol
-        return ok
+                    err = err_ratio(ref, got)
+                    if math.isnan(err) or not torch.isfinite(got).all():
+                        err = float("inf")
+                    worst = max(worst, err)
+        return worst
 
 
 def quantiles(xs):
@@ -244,11 +271,14 @@ def time_calls(args, fn):
 def run_pass(args, key, results, pass_index):
     V, width, B = key
     case = Case(args, V, width, B)
-    rec = results.setdefault(key, {"check": "-", "arms": {}})
+    rec = results.setdefault(key, {"check": "-", "err": None, "arms": {}})
     if args.check and rec["check"] == "-":
-        rec["check"] = "PASS" if case.check(args.tol) else "FAIL"
+        rec["err"] = case.check()
+        rec["check"] = "PASS" if rec["err"] <= args.tol else "FAIL"
     case.steady()
-    for name in ARMS if pass_index % 2 == 0 else ARMS[::-1]:
+    # Decode does not depend on width: time it in the first width's case only.
+    arms = ARMS if width == args.widths[0] else ("mtp", "verify")
+    for name in arms if pass_index % 2 == 0 else arms[::-1]:
         times_us, writeback_us = time_calls(args, case.calls[name])
         arm = rec["arms"].setdefault(
             name, {"times": [], "writeback": [], "pass_medians": []}
@@ -262,9 +292,9 @@ def run_pass(args, key, results, pass_index):
 def summarize(args, results):
     rows = []
     for (V, width, B), rec in sorted(results.items()):
-        for name in ARMS:
-            arm = rec["arms"][name]
+        for name, arm in rec["arms"].items():
             med, p20, p80 = quantiles(arm["times"])
+            decode = name == "decode"
             rows.append(
                 dict(
                     timer=args.timer,
@@ -273,10 +303,10 @@ def summarize(args, results):
                     HV=args.HV,
                     K=K,
                     V=V,
-                    width=width,
+                    width=1 if decode else width,
                     batch_size=B,
                     arm=name,
-                    check=rec["check"],
+                    check="-" if decode else rec["check"],
                     median_us=med,
                     p20_us=p20,
                     p80_us=p80,
@@ -292,7 +322,7 @@ def summarize(args, results):
 def print_tables(args, rows):
     by = {(r["V"], r["width"], r["batch_size"], r["arm"]): r for r in rows}
     Vs = sorted({r["V"] for r in rows})
-    widths = sorted({r["width"] for r in rows})
+    widths = sorted({r["width"] for r in rows if r["arm"] != "decode"})
     Bs = sorted({r["batch_size"] for r in rows})
     for V in Vs:
         print(
@@ -311,6 +341,9 @@ def print_tables(args, rows):
                 mm, vm = m["median_us"], v["median_us"]
                 cells.append(f"{mm:.1f} -> {vm:.1f} ({mm / vm:.2f}x)")
             print(f"| {w} | " + " | ".join(cells) + " |")
+        cells = [by.get((V, 1, B, "decode")) for B in Bs]
+        cells = [f"{d['median_us']:.1f}" if d else "-" for d in cells]
+        print("| decode | " + " | ".join(cells) + " |")
     print("\n## every row: median [p20-p80] (pass_lo-pass_hi) us, write-back us\n")
     print(f"| V | width | B | check | arm | {args.timer} | write-back us | calls |")
     print("|---:|---:|---:|---|---|---|---:|---:|")
@@ -341,6 +374,7 @@ def main():
     )
     p.add_argument("--batch-sizes", type=_int_list, default=[1, 4, 8, 16, 20])
     p.add_argument("--passes", type=int, default=3)
+    p.add_argument("--state-dtype", choices=["fp32", "bf16"], default="fp32")
     p.add_argument("--no-check", dest="check", action="store_false")
     p.add_argument(
         "--tol", type=float, default=5e-3, help="err_ratio bound of the check"
@@ -360,14 +394,19 @@ def main():
             run_pass(args, key, results, n)
     rows = summarize(args, results)
     print_tables(args, rows)
-    failed = [r for r in rows if r["check"] == "FAIL"]
+    if args.check and results:
+        worst = max(results.items(), key=lambda kv: kv[1]["err"])
+        print(
+            f"\ncheck: worst err_ratio {worst[1]['err']:.3e} at (V, width, B) {worst[0]}"
+        )
+    failed = [k for k, rec in results.items() if rec["check"] == "FAIL"]
     if args.csv:
         with open(args.csv, "w", newline="") as f:
             w = csv.DictWriter(f, fieldnames=CSV_FIELDS)
             w.writeheader()
             w.writerows(rows)
     if failed:
-        raise SystemExit(f"{len(failed) // 2} case(s) failed the check")
+        raise SystemExit(f"{len(failed)} case(s) failed the check")
 
 
 if __name__ == "__main__":

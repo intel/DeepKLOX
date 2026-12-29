@@ -271,6 +271,7 @@ struct Bf16GreedyConfig {
   using MidMediumBucketTile = TMidMedium;
   using MidSmallBucketTile  = TMidSmall;
   using SGLayout = TSG;
+  using MidSGLayout = TSG;   // the mid buckets' (GateUpQuantConfig overrides it)
   using TinyExpertHugeBucketTile = TTinyExpertLarge;   // no huge band by default
   using TinyExpertHugeSGLayout   = TTinySG;   // one SG layout per tiny bucket
   using TinyExpertLargeSGLayout  = TTinySG;
@@ -289,6 +290,8 @@ struct Bf16GreedyConfig {
   static constexpr bool small_k = false;                    // SmallKConfig: the small-K flavor
   static constexpr bool half_width = false;                 // HalfWidthConfig: two workgroups a core
   static constexpr bool whole_n = false;                    // WholeNConfig: one 384-wide N tile
+  static constexpr bool uniform_only = false;               // UniformMConfig: hinted uniform M only
+  static constexpr bool dynamic_only = false;               // DynamicMConfig: dynamic M only
 };
 
 template <class TElement, class TScale, int GroupK, int GroupN,
@@ -313,6 +316,7 @@ struct LowpGreedyConfig {
   using MidMediumBucketTile = TMidMedium;
   using MidSmallBucketTile  = TMidSmall;
   using SGLayout = TSG;
+  using MidSGLayout = TSG;   // the mid buckets' (GateUpQuantConfig overrides it)
   using TinyExpertHugeBucketTile = TTinyExpertLarge;   // no huge band by default
   using TinyExpertHugeSGLayout   = TTinySG;   // one SG layout per tiny bucket
   using TinyExpertLargeSGLayout  = TTinySG;
@@ -331,6 +335,8 @@ struct LowpGreedyConfig {
   static constexpr bool small_k = false;                    // SmallKConfig: the small-K flavor
   static constexpr bool half_width = false;                 // HalfWidthConfig: two workgroups a core
   static constexpr bool whole_n = false;                    // WholeNConfig: one 384-wide N tile
+  static constexpr bool uniform_only = false;               // UniformMConfig: hinted uniform M only
+  static constexpr bool dynamic_only = false;               // DynamicMConfig: dynamic M only
   using DeferStore = LowpDeferStore<Kind, TScale>;
 };
 
@@ -433,6 +439,18 @@ struct TinyBucketSG : Base {
   using TinyExpertTinySGLayout   = TinySG;
 };
 
+// Runs only hinted uniform M; family_flavor picks it over the family for a uniform M.
+template <class Base>
+struct UniformMConfig : Base {
+  static constexpr bool uniform_only = true;
+};
+
+// Runs only dynamic M: the family of a dtype that has a UniformMConfig flavor.
+template <class Base>
+struct DynamicMConfig : Base {
+  static constexpr bool dynamic_only = true;
+};
+
 // ONE greedy config per dtype (uniform-M vs dynamic-M is a runtime kernel arg). mxfp4
 // keeps two configs differing by tiny-expert TILE (base + BigK), not by M-mode. Tile args
 // in order: large_bucket, medium_bucket, small_bucket, SG, the four tiny_expert buckets
@@ -493,29 +511,90 @@ using Fp8TensorGreedy384T = LowpGreedyConfig<cutlass::float_e4m3_t, TScale, 0, 0
 // always tile at the family width; only the mid-expert BLK_N differs. fp8_block has no
 // Mid384 sibling and registers Fp8BlockGreedy directly, so there is no _N512 alias.
 // The gate/up kernels keep the 4x8 tiny tiles: gate/up needs SG_N % 32 == 0 in every bucket.
-using Bf16GreedyGateUp_N512 = Bf16GreedyConfig<MoeTile_256_512_32, MoeTile_192_512_32, MoeTile_192_512_32, SG_4x8, MoeTile_128_256_32, MoeTile_64_256_32, MoeTile_32_256_32, MoeTile_8_256_32, SG_4x8, MoeTile_320_256_32, MoeTile_256_256_32, MoeTile_192_256_32>;
-using MxFp8GreedyGateUp_N512 = GreedyWithSmallMemoryLadder<LowpGreedyConfig<cutlass::float_e4m3_t, cutlass::float_ue8m0_t, 32, 1, ScaleKind::Block, MoeTile_256_512_64, MoeTile_192_512_64, MoeTile_192_512_64, SG_4x8, MoeTile_128_256_64, MoeTile_64_256_64, MoeTile_32_256_64, MoeTile_8_256_64, SG_4x8, MoeTile_320_256_64, MoeTile_256_256_64, MoeTile_192_256_64>, MxFp8SmallMemoryLadder>;
-using MxFp4GreedyGateUp_N512 = GreedyWithSmallMemoryLadder<MxFp4GreedyConfig<cutlass::float_e2m1_t, cutlass::float_ue8m0_t, 32, 1, ScaleKind::Block, MoeTile_256_512_128, MoeTile_192_512_128, MoeTile_192_512_128, SG_4x8, MoeTile_128_256_128, MoeTile_64_256_128, MoeTile_32_256_128, MoeTile_8_256_128, SG_4x8, MoeTile_320_256_128, MoeTile_256_256_128, MoeTile_192_256_128>, MxFp4SmallMemoryLadder>;
+// Uniform-M tile lists; NormalN is the BLK_N of the three normal-expert tiles.
+template <int NormalN>
+using Bf16GreedyUniformT = Bf16GreedyConfig<MoeTile_256_512_32, MoeTile_192_512_32, MoeTile_192_512_32, SG_4x8, MoeTile_128_256_32, MoeTile_64_256_32, MoeTile_32_256_32, MoeTile_8_256_32, SG_4x8, Shape<cute::Int<320>, cute::Int<NormalN>, _32>, Shape<cute::Int<256>, cute::Int<NormalN>, _32>, Shape<cute::Int<192>, cute::Int<NormalN>, _32>>;
+template <int NormalN>
+using MxFp8GreedyUniformT = GreedyWithSmallMemoryLadder<LowpGreedyConfig<cutlass::float_e4m3_t, cutlass::float_ue8m0_t, 32, 1, ScaleKind::Block, MoeTile_256_512_64, MoeTile_192_512_64, MoeTile_192_512_64, SG_4x8, MoeTile_128_256_64, MoeTile_64_256_64, MoeTile_32_256_64, MoeTile_8_256_64, SG_4x8, Shape<cute::Int<320>, cute::Int<NormalN>, _64>, Shape<cute::Int<256>, cute::Int<NormalN>, _64>, Shape<cute::Int<192>, cute::Int<NormalN>, _64>>, MxFp8SmallMemoryLadder>;
+template <int NormalN>
+using MxFp4GreedyUniformT = GreedyWithSmallMemoryLadder<MxFp4GreedyConfig<cutlass::float_e2m1_t, cutlass::float_ue8m0_t, 32, 1, ScaleKind::Block, MoeTile_256_512_128, MoeTile_192_512_128, MoeTile_192_512_128, SG_4x8, MoeTile_128_256_128, MoeTile_64_256_128, MoeTile_32_256_128, MoeTile_8_256_128, SG_4x8, Shape<cute::Int<320>, cute::Int<NormalN>, _128>, Shape<cute::Int<256>, cute::Int<NormalN>, _128>, Shape<cute::Int<192>, cute::Int<NormalN>, _128>>, MxFp4SmallMemoryLadder>;
+using Bf16GreedyGateUp_N512 = Bf16GreedyUniformT<256>;
+using MxFp8GreedyGateUp_N512 = MxFp8GreedyUniformT<256>;
+using MxFp4GreedyGateUp_N512 = MxFp4GreedyUniformT<256>;
 using Fp8TensorGreedyGateUp_N512 = LowpGreedyConfig<cutlass::float_e4m3_t, cutlass::float_ue8m0_t, 0, 0, ScaleKind::Tensor, MoeTile_256_512_64, MoeTile_192_512_64, MoeTile_192_512_64, SG_4x8, MoeTile_128_256_64, MoeTile_64_256_64, MoeTile_32_256_64, MoeTile_8_256_64, SG_4x8, MoeTile_320_256_64, MoeTile_256_256_64, MoeTile_192_256_64>;
-using Bf16Greedy_N512       = Bf16Greedy;
-using MxFp8Greedy_N512      = MxFp8Greedy;
-using MxFp4Greedy_N512      = MxFp4Greedy;
+using Bf16Greedy_UniformM      = UniformMConfig<Bf16GreedyGateUp_N512>;
+using MxFp8Greedy_UniformM     = UniformMConfig<MxFp8GreedyGateUp_N512>;
+using MxFp4Greedy_UniformM     = UniformMConfig<MxFp4GreedyGateUp_N512>;
+using Fp8TensorGreedy_UniformM = UniformMConfig<Fp8TensorGreedyGateUp_N512>;
+using Bf16Greedy_UniformMid384      = UniformMConfig<Bf16GreedyUniformT<384>>;
+using MxFp8Greedy_UniformMid384     = UniformMConfig<MxFp8GreedyUniformT<384>>;
+using MxFp4Greedy_UniformMid384     = UniformMConfig<MxFp4GreedyUniformT<384>>;
+using Fp8TensorGreedy_UniformMid384 = UniformMConfig<Fp8TensorGreedy384T<>>;
+using Bf16Greedy_N512       = DynamicMConfig<Bf16Greedy>;
+using MxFp8Greedy_N512      = DynamicMConfig<MxFp8Greedy>;
+using MxFp4Greedy_N512      = DynamicMConfig<MxFp4Greedy>;
 using MxFp4GreedyBigK_N512  = MxFp4GreedyBigK;
 using MxFp4MxFp8Greedy_N512 = MxFp4MxFp8Greedy;
 using Int4Int8Greedy_N512   = Int4Int8Greedy;
-using Fp8TensorGreedy_N512  = Fp8TensorGreedy;
+using Fp8TensorGreedy_N512  = DynamicMConfig<Fp8TensorGreedy>;
 using Fp8TensorFp32Greedy_N512 = Fp8TensorFp32Greedy;
-using Bf16Greedy_Mid384       = Bf16Greedy384;
-using MxFp8Greedy_Mid384      = MxFp8Greedy384;
-using MxFp4Greedy_Mid384      = MxFp4Greedy384;
+using Bf16Greedy_Mid384       = DynamicMConfig<Bf16Greedy384>;
+using MxFp8Greedy_Mid384      = DynamicMConfig<MxFp8Greedy384>;
+using MxFp4Greedy_Mid384      = DynamicMConfig<MxFp4Greedy384>;
 using MxFp4GreedyBigK_Mid384  = MxFp4GreedyBigK384;
-using Fp8TensorGreedy_Mid384  = Fp8TensorGreedy384;
+using Fp8TensorGreedy_Mid384  = DynamicMConfig<Fp8TensorGreedy384>;
 using Fp8TensorFp32Greedy_Mid384 = Fp8TensorGreedy384T<float>;
+
+// The gate/up_quant flavors (MoeSiluMxQuantActivation): a subgroup with SG_N >= 64 stores whole
+// 32-column MX groups of the output; a narrower one stages its tile in SLM. Mid tiles run on SG_8x4.
+
+// Base without its small-M ladder (GreedyWithSmallMemoryLadder).
+template <class Config>
+struct WithoutSmallMemoryLadder { using type = Config; };
+template <class Base, template <class> class Ladder>
+struct WithoutSmallMemoryLadder<GreedyWithSmallMemoryLadder<Base, Ladder>> { using type = Base; };
+
+template <class Base>
+struct GateUpQuantConfig : WithoutSmallMemoryLadder<Base>::type {
+  using MidSGLayout = SG_8x4;
+};
+template <class Base, class TTinyLarge, class TTinySmall>
+struct GateUpQuantTinyConfig : GateUpQuantConfig<Base> {
+  using TinyExpertLargeBucketTile  = TTinyLarge;
+  using TinyExpertMediumBucketTile = TTinySmall;
+  using TinyExpertSmallBucketTile  = TTinySmall;
+  using TinyExpertTinyBucketTile   = TTinySmall;
+  using TinyExpertHugeBucketTile   = TTinyLarge;
+  using TinyExpertHugeSGLayout     = SG_8x4;
+  using TinyExpertLargeSGLayout    = SG_8x4;
+  using TinyExpertMediumSGLayout   = SG_8x4;
+  using TinyExpertSmallSGLayout    = SG_8x4;
+  using TinyExpertTinySGLayout     = SG_8x4;
+  using SmallMBands = GreedySmallMBands<GreedyBand<64, GreedyTinySlot::kTiny>,
+                                        GreedyBand<128, GreedyTinySlot::kLarge>>;
+};
+using MxFp8GateUpQuant = GateUpQuantTinyConfig<MxFp8Greedy, MoeTile_128_256_64, MoeTile_64_256_64>;
+// MXFP4 tiny tiles 512 wide as MxFp4Greedy's: M <= 8 one 8x512 on SG_1x32 (the staged store),
+// <= 32 / 64 / 128 one 32x512 / 64x512 / 128x512 on SG_4x8.
+struct MxFp4GateUpQuant : GateUpQuantTinyConfig<MxFp4Greedy, MoeTile_128_512_128, MoeTile_64_512_128> {
+  using TinyExpertTinyBucketTile  = MoeTile_8_512_128;
+  using TinyExpertTinySGLayout    = SG_1x32;
+  using TinyExpertSmallBucketTile = MoeTile_32_512_128;
+  using TinyExpertHugeSGLayout    = SG_4x8;
+  using TinyExpertLargeSGLayout   = SG_4x8;
+  using TinyExpertMediumSGLayout  = SG_4x8;
+  using TinyExpertSmallSGLayout   = SG_4x8;
+  using SmallMBands = GreedySmallMBands<GreedyBand<8, GreedyTinySlot::kTiny>, GreedyBand<32, GreedyTinySlot::kSmall>,
+                                        GreedyBand<64, GreedyTinySlot::kMedium>,
+                                        GreedyBand<128, GreedyTinySlot::kLarge>>;
+};
+// W4A8's tiny tiles are 512 wide (SG_N 64 on SG_4x8) already.
+using MxFp4MxFp8GateUpQuant = GateUpQuantConfig<MxFp4MxFp8Greedy>;
 
 // NARROW-N flavors (pick_narrow_n in moe_kernel_flavor_select.hpp): one BLK_N for every
 // bucket (normal 256/192/32, tiny 128/64/32/8) and no Mid kind. A Config is one compiled
 // kernel, so the width is a Config property, not a runtime choice. The Mid slots take the
-// normal tile types so no extra Mid mainloop is instantiated; no_mid keeps the mid mask empty.
+// normal tile types so no extra Mid mainloop is instantiated; no_mid keeps the mid range empty.
 template <class Base, int NarrowN>
 struct NarrowNConfig : Base {
   static constexpr bool no_mid = true;
@@ -748,7 +827,7 @@ using WithKloopBarrier = TiledMma;
 
 // The MMAs of a Config's kernel, one per bucket in TileId order (deepklox::moe::kernel::GreedyTiles). The
 // tiny tiles and small-M bands are Config's own, or its small-M ladder's (TinyTiles). The
-// normal and mid buckets use Config's subgroup layout, the tiny buckets their own. Barrier
+// normal buckets use Config's subgroup layout, the mid and tiny buckets their own. Barrier
 // wraps each MMA: deepklox::moe::kernel::MoeNoKloopBarrier gives the mxfp4 kernel without the k-loop barrier.
 template <class Config, class TinyTiles = Config, template <class> class Barrier = WithKloopBarrier>
 using GreedyTilesFor = deepklox::moe::kernel::GreedyTiles<
@@ -760,14 +839,26 @@ using GreedyTilesFor = deepklox::moe::kernel::GreedyTiles<
     Barrier<GreedyMma<Config, typename TinyTiles::TinyExpertMediumBucketTile, typename TinyTiles::TinyExpertMediumSGLayout>>,
     Barrier<GreedyMma<Config, typename TinyTiles::TinyExpertSmallBucketTile, typename TinyTiles::TinyExpertSmallSGLayout>>,
     Barrier<GreedyMma<Config, typename TinyTiles::TinyExpertTinyBucketTile, typename TinyTiles::TinyExpertTinySGLayout>>,
-    Barrier<GreedyMma<Config, typename Config::MidLargeBucketTile, typename Config::SGLayout>>,
-    Barrier<GreedyMma<Config, typename Config::MidMediumBucketTile, typename Config::SGLayout>>,
-    Barrier<GreedyMma<Config, typename Config::MidSmallBucketTile, typename Config::SGLayout>>,
+    Barrier<GreedyMma<Config, typename Config::MidLargeBucketTile, typename Config::MidSGLayout>>,
+    Barrier<GreedyMma<Config, typename Config::MidMediumBucketTile, typename Config::MidSGLayout>>,
+    Barrier<GreedyMma<Config, typename Config::MidSmallBucketTile, typename Config::MidSGLayout>>,
     Barrier<GreedyMma<Config, typename TinyTiles::TinyExpertHugeBucketTile, typename TinyTiles::TinyExpertHugeSGLayout>>>;
+
+// The tallest Mid limit the host's mid rule (mid_max_m) sends for Config's dtype; 0 = the rule never
+// sends more than the grid's kMidMaxM.
+template <class Config>
+inline constexpr int32_t kGreedyTallMidMFor =
+    std::is_integral_v<typename Config::Element> ? 760   // int8 activations
+    : cute::is_same_v<typename Config::Element, cutlass::float_e4m3_t> &&
+            cute::is_same_v<WeightFor<Config>, cutlass::float_e2m1_t>
+        ? 1152  // mxfp4 weights with fp8 activations
+    : cute::is_same_v<typename Config::Element, cutlass::float_e4m3_t> && Config::scale_kind == ScaleKind::Block
+        ? 760   // mxfp8
+        : 0;
 
 // The kernel's tile grid (deepklox::moe::kernel::GreedyGrid) for Config's kernel of kind KKind with Tiles.
 template <deepklox::moe::kernel::GreedyKind KKind, class Tiles, class Config>
-using GreedyGridFor = deepklox::moe::kernel::GreedyGrid<KKind, Config::no_mid,
+using GreedyGridFor = deepklox::moe::kernel::GreedyGrid<KKind, Config::no_mid, kGreedyTallMidMFor<Config>,
                                       deepklox::moe::kernel::kGreedyEqualSplitFor<typename Config::Element, WeightFor<Config>>, Tiles>;
 
 } // namespace deepklox::moe
@@ -791,7 +882,8 @@ using GreedyGridFor = deepklox::moe::kernel::GreedyGrid<KKind, Config::no_mid,
           /*runs_normal_expert=*/&deepklox::moe::runs_normal_expert<CONFIG>,                    \
           /*is_small_k=*/CONFIG::small_k,                                                      \
           /*is_half=*/CONFIG::half_width,                                                      \
-          /*is_whole_n=*/CONFIG::whole_n},                                                     \
+          /*is_whole_n=*/CONFIG::whole_n,                                                      \
+          /*is_uniform=*/CONFIG::uniform_only},                                                \
       &PREPARE, &SELECT), true);
 
 #define CUTLASS_MOE_REGISTER_FLAVOR_WITH(DTYPE, NAME, CONFIG, IS_BIGK) \
@@ -804,4 +896,10 @@ using GreedyGridFor = deepklox::moe::kernel::GreedyGrid<KKind, Config::no_mid,
 #define CUTLASS_MOE_REGISTER_GATE_UP_FLAVOR(DTYPE, NAME, CONFIG)                              \
   CUTLASS_MOE_REGISTER_FLAVOR_PREPARE(DTYPE##_gate_up, #NAME "_gate_up", moe_registered_gate_up_##NAME, CONFIG, false, \
       (deepklox::moe::prepare_kernel<CONFIG, deepklox::moe::kernel::MoeSiluActivation>),                     \
+      (deepklox::moe::select_compiled_kernel<CONFIG, true>))
+// CONFIG's gate/up kernel with the MX quantized output (MoeSiluMxQuantActivation), registered
+// for DTYPE_gate_up_quant.
+#define CUTLASS_MOE_REGISTER_GATE_UP_QUANT_FLAVOR(DTYPE, NAME, CONFIG)                        \
+  CUTLASS_MOE_REGISTER_FLAVOR_PREPARE(DTYPE##_gate_up_quant, #NAME "_gate_up_quant", moe_registered_gate_up_quant_##NAME, \
+      CONFIG, false, (deepklox::moe::prepare_kernel<CONFIG, deepklox::moe::kernel::MoeSiluMxQuantActivation>), \
       (deepklox::moe::select_compiled_kernel<CONFIG, true>))

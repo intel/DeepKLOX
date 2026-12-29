@@ -110,7 +110,7 @@ struct MoeTileShape {
 #define MOE_PREPACKED_B_ATOM_GROUP_BF16 2
 #endif
 #ifndef MOE_PREPACKED_B_ATOM_GROUP_FP8
-#define MOE_PREPACKED_B_ATOM_GROUP_FP8 2
+#define MOE_PREPACKED_B_ATOM_GROUP_FP8 1
 #endif
 
 template <class ElementB>

@@ -114,7 +114,9 @@ struct Layout {
   static constexpr uint32_t scratch_bytes = slm_bytes + 64;
   static constexpr uint32_t k_ready = 1, k_done = 1 + slots,
                             p_ready = 1 + 2 * slots, p_shared = 1 + 3 * slots;
-  static constexpr uint32_t team_ids = 4 * slots, merge = 1 + 2 * team_ids;
+  static constexpr uint32_t qk_sync = 1 + 4 * slots;
+  static constexpr uint32_t team_ids = 4 * slots + 2,
+                            merge = 1 + 2 * team_ids;
 };
 enum : uint32_t { kProducer = 1, kConsumer = 2 };
 
@@ -178,6 +180,8 @@ struct Params {
   uint32_t length_rows;
   uint32_t groups;     // work-groups launched
   uint32_t num_splits; // 1 = unsplit; >1 = persistent Split-K (Teams == false)
+  uint32_t out_uc;     // 1 = bypass L2 on final O store when working set > L2
+  uint32_t kv_prefetch; // 1 = dispatch 2-tile ahead KV prefetch when KV > 2*L2
   float sm_scale_div_log2;
 };
 
@@ -302,54 +306,98 @@ V4P_INLINE Blk16 mxfp4_selectors() {
 // ---- LD role ---------------------------------------------------------------------------------------------------
 
 // Row of key I (lane I of `off`, a byte offset: 32-bit, or 64-bit in the wide kernel) as 512 B in 8 GRFs.
-template <int I> V4P_INLINE void ld_load_row(const uint8_t* kv, uint32_t off, Blk8& row) {
+template <int I, bool Streaming = true> V4P_INLINE void ld_load_row(const uint8_t* kv, uint32_t off, Blk8& row) {
 #if defined(__SYCL_DEVICE_ONLY__)
-    asm volatile("{\n"
-                 ".decl ROW_ADDR v_type=G type=uq num_elts=1 align=wordx32\n"
-                 ".decl ROW_OFF v_type=G type=ud num_elts=1 alias=<%2,%3>\n"
-                 "add (M1_NM, 1) ROW_ADDR(0,0)<1> %1(0,0)<0;1,0> ROW_OFF(0,0)<0;1,0>\n"
-                 "lsc_load.ugm (M1_NM, 1) %0:d64x64t flat[ROW_ADDR]:a64\n"
-                 "}\n"
-                 : "=rw"(row)
-                 : "rw.u"(reinterpret_cast<uint64_t>(kv)), "rw"(off), "P"(I * 4));
+    if constexpr (Streaming) {
+        asm volatile("{\n"
+                     ".decl ROW_ADDR v_type=G type=uq num_elts=1 align=wordx32\n"
+                     ".decl ROW_OFF v_type=G type=ud num_elts=1 alias=<%2,%3>\n"
+                     "add (M1_NM, 1) ROW_ADDR(0,0)<1> %1(0,0)<0;1,0> ROW_OFF(0,0)<0;1,0>\n"
+                     "lsc_load.ugm.st.ca.uc (M1_NM, 1) %0:d64x64t flat[ROW_ADDR]:a64\n"
+                     "}\n"
+                     : "=rw"(row)
+                     : "rw.u"(reinterpret_cast<uint64_t>(kv)), "rw"(off), "P"(I * 4));
+    } else {
+        asm volatile("{\n"
+                     ".decl ROW_ADDR v_type=G type=uq num_elts=1 align=wordx32\n"
+                     ".decl ROW_OFF v_type=G type=ud num_elts=1 alias=<%2,%3>\n"
+                     "add (M1_NM, 1) ROW_ADDR(0,0)<1> %1(0,0)<0;1,0> ROW_OFF(0,0)<0;1,0>\n"
+                     "lsc_load.ugm (M1_NM, 1) %0:d64x64t flat[ROW_ADDR]:a64\n"
+                     "}\n"
+                     : "=rw"(row)
+                     : "rw.u"(reinterpret_cast<uint64_t>(kv)), "rw"(off), "P"(I * 4));
+    }
 #endif
 }
-template <int I> V4P_INLINE void ld_load_row(const uint8_t* kv, uint64_t off, Blk8& row) {
+template <int I, bool Streaming = true> V4P_INLINE void ld_load_row(const uint8_t* kv, uint64_t off, Blk8& row) {
 #if defined(__SYCL_DEVICE_ONLY__)
-    asm volatile("{\n"
-                 ".decl ROW_ADDR v_type=G type=uq num_elts=1 align=wordx32\n"
-                 ".decl ROW_OFF v_type=G type=uq num_elts=1 alias=<%2,%3>\n"
-                 "add (M1_NM, 1) ROW_ADDR(0,0)<1> %1(0,0)<0;1,0> ROW_OFF(0,0)<0;1,0>\n"
-                 "lsc_load.ugm (M1_NM, 1) %0:d64x64t flat[ROW_ADDR]:a64\n"
-                 "}\n"
-                 : "=rw"(row)
-                 : "rw.u"(reinterpret_cast<uint64_t>(kv)), "rw"(off), "P"(I * 8));
+    if constexpr (Streaming) {
+        asm volatile("{\n"
+                     ".decl ROW_ADDR v_type=G type=uq num_elts=1 align=wordx32\n"
+                     ".decl ROW_OFF v_type=G type=uq num_elts=1 alias=<%2,%3>\n"
+                     "add (M1_NM, 1) ROW_ADDR(0,0)<1> %1(0,0)<0;1,0> ROW_OFF(0,0)<0;1,0>\n"
+                     "lsc_load.ugm.st.ca.uc (M1_NM, 1) %0:d64x64t flat[ROW_ADDR]:a64\n"
+                     "}\n"
+                     : "=rw"(row)
+                     : "rw.u"(reinterpret_cast<uint64_t>(kv)), "rw"(off), "P"(I * 8));
+    } else {
+        asm volatile("{\n"
+                     ".decl ROW_ADDR v_type=G type=uq num_elts=1 align=wordx32\n"
+                     ".decl ROW_OFF v_type=G type=uq num_elts=1 alias=<%2,%3>\n"
+                     "add (M1_NM, 1) ROW_ADDR(0,0)<1> %1(0,0)<0;1,0> ROW_OFF(0,0)<0;1,0>\n"
+                     "lsc_load.ugm (M1_NM, 1) %0:d64x64t flat[ROW_ADDR]:a64\n"
+                     "}\n"
+                     : "=rw"(row)
+                     : "rw.u"(reinterpret_cast<uint64_t>(kv)), "rw"(off), "P"(I * 8));
+    }
 #endif
 }
 
 // 128 B (64 bf16 RoPE) of key I (lane I of `off`) in 2 GRFs.
-template <int I> V4P_INLINE void ld_load_row_128(const uint8_t* kv, uint32_t off, Blk2& row) {
+template <int I, bool Streaming = true> V4P_INLINE void ld_load_row_128(const uint8_t* kv, uint32_t off, Blk2& row) {
 #if defined(__SYCL_DEVICE_ONLY__)
-    asm volatile("{\n"
-                 ".decl ROW_ADDR v_type=G type=uq num_elts=1 align=wordx32\n"
-                 ".decl ROW_OFF v_type=G type=ud num_elts=1 alias=<%2,%3>\n"
-                 "add (M1_NM, 1) ROW_ADDR(0,0)<1> %1(0,0)<0;1,0> ROW_OFF(0,0)<0;1,0>\n"
-                 "lsc_load.ugm (M1_NM, 1) %0:d64x16t flat[ROW_ADDR]:a64\n"
-                 "}\n"
-                 : "=rw"(row)
-                 : "rw.u"(reinterpret_cast<uint64_t>(kv)), "rw"(off), "P"(I * 4));
+    if constexpr (Streaming) {
+        asm volatile("{\n"
+                     ".decl ROW_ADDR v_type=G type=uq num_elts=1 align=wordx32\n"
+                     ".decl ROW_OFF v_type=G type=ud num_elts=1 alias=<%2,%3>\n"
+                     "add (M1_NM, 1) ROW_ADDR(0,0)<1> %1(0,0)<0;1,0> ROW_OFF(0,0)<0;1,0>\n"
+                     "lsc_load.ugm.st.ca.uc (M1_NM, 1) %0:d64x16t flat[ROW_ADDR]:a64\n"
+                     "}\n"
+                     : "=rw"(row)
+                     : "rw.u"(reinterpret_cast<uint64_t>(kv)), "rw"(off), "P"(I * 4));
+    } else {
+        asm volatile("{\n"
+                     ".decl ROW_ADDR v_type=G type=uq num_elts=1 align=wordx32\n"
+                     ".decl ROW_OFF v_type=G type=ud num_elts=1 alias=<%2,%3>\n"
+                     "add (M1_NM, 1) ROW_ADDR(0,0)<1> %1(0,0)<0;1,0> ROW_OFF(0,0)<0;1,0>\n"
+                     "lsc_load.ugm (M1_NM, 1) %0:d64x16t flat[ROW_ADDR]:a64\n"
+                     "}\n"
+                     : "=rw"(row)
+                     : "rw.u"(reinterpret_cast<uint64_t>(kv)), "rw"(off), "P"(I * 4));
+    }
 #endif
 }
-template <int I> V4P_INLINE void ld_load_row_128(const uint8_t* kv, uint64_t off, Blk2& row) {
+template <int I, bool Streaming = true> V4P_INLINE void ld_load_row_128(const uint8_t* kv, uint64_t off, Blk2& row) {
 #if defined(__SYCL_DEVICE_ONLY__)
-    asm volatile("{\n"
-                 ".decl ROW_ADDR v_type=G type=uq num_elts=1 align=wordx32\n"
-                 ".decl ROW_OFF v_type=G type=uq num_elts=1 alias=<%2,%3>\n"
-                 "add (M1_NM, 1) ROW_ADDR(0,0)<1> %1(0,0)<0;1,0> ROW_OFF(0,0)<0;1,0>\n"
-                 "lsc_load.ugm (M1_NM, 1) %0:d64x16t flat[ROW_ADDR]:a64\n"
-                 "}\n"
-                 : "=rw"(row)
-                 : "rw.u"(reinterpret_cast<uint64_t>(kv)), "rw"(off), "P"(I * 8));
+    if constexpr (Streaming) {
+        asm volatile("{\n"
+                     ".decl ROW_ADDR v_type=G type=uq num_elts=1 align=wordx32\n"
+                     ".decl ROW_OFF v_type=G type=uq num_elts=1 alias=<%2,%3>\n"
+                     "add (M1_NM, 1) ROW_ADDR(0,0)<1> %1(0,0)<0;1,0> ROW_OFF(0,0)<0;1,0>\n"
+                     "lsc_load.ugm.st.ca.uc (M1_NM, 1) %0:d64x16t flat[ROW_ADDR]:a64\n"
+                     "}\n"
+                     : "=rw"(row)
+                     : "rw.u"(reinterpret_cast<uint64_t>(kv)), "rw"(off), "P"(I * 8));
+    } else {
+        asm volatile("{\n"
+                     ".decl ROW_ADDR v_type=G type=uq num_elts=1 align=wordx32\n"
+                     ".decl ROW_OFF v_type=G type=uq num_elts=1 alias=<%2,%3>\n"
+                     "add (M1_NM, 1) ROW_ADDR(0,0)<1> %1(0,0)<0;1,0> ROW_OFF(0,0)<0;1,0>\n"
+                     "lsc_load.ugm (M1_NM, 1) %0:d64x16t flat[ROW_ADDR]:a64\n"
+                     "}\n"
+                     : "=rw"(row)
+                     : "rw.u"(reinterpret_cast<uint64_t>(kv)), "rw"(off), "P"(I * 8));
+    }
 #endif
 }
 
@@ -361,7 +409,7 @@ template <int I> V4P_INLINE void ld_load_row_256(const uint8_t* kv, uint32_t off
                  ".decl ROW_OFF v_type=G type=ud num_elts=1 alias=<%2,%3>\n"
                  ".decl DST v_type=G type=ud num_elts=64 alias=<%0,0>\n"
                  "add (M1_NM, 1) ROW_ADDR(0,0)<1> %1(0,0)<0;1,0> ROW_OFF(0,0)<0;1,0>\n"
-                 "lsc_load.ugm (M1_NM, 1) DST:d32x64t flat[ROW_ADDR]:a64\n"
+                 "lsc_load.ugm.st.ca.uc (M1_NM, 1) DST:d32x64t flat[ROW_ADDR]:a64\n"
                  "}\n"
                  : "=rw"(row)
                  : "rw.u"(reinterpret_cast<uint64_t>(kv)), "rw"(off), "P"(I * 4));
@@ -374,9 +422,59 @@ template <int I> V4P_INLINE void ld_load_row_256(const uint8_t* kv, uint64_t off
                  ".decl ROW_OFF v_type=G type=uq num_elts=1 alias=<%2,%3>\n"
                  ".decl DST v_type=G type=ud num_elts=64 alias=<%0,0>\n"
                  "add (M1_NM, 1) ROW_ADDR(0,0)<1> %1(0,0)<0;1,0> ROW_OFF(0,0)<0;1,0>\n"
-                 "lsc_load.ugm (M1_NM, 1) DST:d32x64t flat[ROW_ADDR]:a64\n"
+                 "lsc_load.ugm.st.ca.uc (M1_NM, 1) DST:d32x64t flat[ROW_ADDR]:a64\n"
                  "}\n"
                  : "=rw"(row)
+                 : "rw.u"(reinterpret_cast<uint64_t>(kv)), "rw"(off), "P"(I * 8));
+#endif
+}
+
+// Software prefetch of 512 B (or 256 B for MXFP4) of key I into L2 cache.
+template <int I> V4P_INLINE void ld_prefetch_row(const uint8_t* kv, uint32_t off) {
+#if defined(__SYCL_DEVICE_ONLY__)
+    asm volatile("{\n"
+                 ".decl ROW_ADDR v_type=G type=uq num_elts=1 align=wordx32\n"
+                 ".decl ROW_OFF v_type=G type=ud num_elts=1 alias=<%1,%2>\n"
+                 "add (M1_NM, 1) ROW_ADDR(0,0)<1> %0(0,0)<0;1,0> ROW_OFF(0,0)<0;1,0>\n"
+                 "lsc_load.ugm.st.ca.uc (M1_NM, 1) %%null:d64x64t flat[ROW_ADDR]:a64\n"
+                 "}\n"
+                 :
+                 : "rw.u"(reinterpret_cast<uint64_t>(kv)), "rw"(off), "P"(I * 4));
+#endif
+}
+template <int I> V4P_INLINE void ld_prefetch_row(const uint8_t* kv, uint64_t off) {
+#if defined(__SYCL_DEVICE_ONLY__)
+    asm volatile("{\n"
+                 ".decl ROW_ADDR v_type=G type=uq num_elts=1 align=wordx32\n"
+                 ".decl ROW_OFF v_type=G type=uq num_elts=1 alias=<%1,%2>\n"
+                 "add (M1_NM, 1) ROW_ADDR(0,0)<1> %0(0,0)<0;1,0> ROW_OFF(0,0)<0;1,0>\n"
+                 "lsc_load.ugm.st.ca.uc (M1_NM, 1) %%null:d64x64t flat[ROW_ADDR]:a64\n"
+                 "}\n"
+                 :
+                 : "rw.u"(reinterpret_cast<uint64_t>(kv)), "rw"(off), "P"(I * 8));
+#endif
+}
+template <int I> V4P_INLINE void ld_prefetch_row_256(const uint8_t* kv, uint32_t off) {
+#if defined(__SYCL_DEVICE_ONLY__)
+    asm volatile("{\n"
+                 ".decl ROW_ADDR v_type=G type=uq num_elts=1 align=wordx32\n"
+                 ".decl ROW_OFF v_type=G type=ud num_elts=1 alias=<%1,%2>\n"
+                 "add (M1_NM, 1) ROW_ADDR(0,0)<1> %0(0,0)<0;1,0> ROW_OFF(0,0)<0;1,0>\n"
+                 "lsc_load.ugm.st.ca.uc (M1_NM, 1) %%null:d32x64t flat[ROW_ADDR]:a64\n"
+                 "}\n"
+                 :
+                 : "rw.u"(reinterpret_cast<uint64_t>(kv)), "rw"(off), "P"(I * 4));
+#endif
+}
+template <int I> V4P_INLINE void ld_prefetch_row_256(const uint8_t* kv, uint64_t off) {
+#if defined(__SYCL_DEVICE_ONLY__)
+    asm volatile("{\n"
+                 ".decl ROW_ADDR v_type=G type=uq num_elts=1 align=wordx32\n"
+                 ".decl ROW_OFF v_type=G type=uq num_elts=1 alias=<%1,%2>\n"
+                 "add (M1_NM, 1) ROW_ADDR(0,0)<1> %0(0,0)<0;1,0> ROW_OFF(0,0)<0;1,0>\n"
+                 "lsc_load.ugm.st.ca.uc (M1_NM, 1) %%null:d32x64t flat[ROW_ADDR]:a64\n"
+                 "}\n"
+                 :
                  : "rw.u"(reinterpret_cast<uint64_t>(kv)), "rw"(off), "P"(I * 8));
 #endif
 }
@@ -430,10 +528,10 @@ V4P_INLINE void ld_convert_chunk(const Blk8& r0, const Blk8& r1, const Blk8& r2,
                  ".decl CVBB v_type=G type=bf num_elts=128 alias=<CVB,256>\n"
                  PACK(0, 0, 0) PACK(1, 0, 8) PACK(2, 1, 0) PACK(3, 1, 8)
                  PACK(4, 2, 0) PACK(5, 2, 8) PACK(6, 3, 0) PACK(7, 3, 8)
-                 PACK2(0, 0, 0) PACK2(1, 0, 8) PACK2(2, 1, 0) PACK2(3, 1, 8)
-                 PACK2(4, 2, 0) PACK2(5, 2, 8) PACK2(6, 3, 0) PACK2(7, 3, 8)
                  "bdpas.hf8.hf8.8.8 (M1_NM, 16) CVA.0 %%null.0 SELLO.0 PKA.0 ONE(0,0) KS(0,0)\n"
                  "bdpas.hf8.hf8.8.8 (M1_NM, 16) CVAB.0 %%null.0 SELHI.0 PKA.0 ONE(0,0) KS(0,0)\n"
+                 PACK2(0, 0, 0) PACK2(1, 0, 8) PACK2(2, 1, 0) PACK2(3, 1, 8)
+                 PACK2(4, 2, 0) PACK2(5, 2, 8) PACK2(6, 3, 0) PACK2(7, 3, 8)
                  "bdpas.hf8.hf8.8.8 (M1_NM, 16) CVB.0 %%null.0 SELLO.0 PKB.0 ONE(0,0) KS(0,8)\n"
                  "bdpas.hf8.hf8.8.8 (M1_NM, 16) CVBB.0 %%null.0 SELHI.0 PKB.0 ONE(0,0) KS(0,8)\n"
                  "lsc_store.slm (M1_NM, 1) flat[%10+%14]:a32 CVA:d64x64t\n"
@@ -595,26 +693,26 @@ struct LdTileV32 {
     float bias;     // lane's key: 0 or -inf
 };
 
-template <class Off> V4P_INLINE void ld_load_rows_512(const uint8_t* kv, Off off, Blk8 (&r)[8]) {
-    ld_load_row<0>(kv, off, r[0]);
-    ld_load_row<1>(kv, off, r[1]);
-    ld_load_row<2>(kv, off, r[2]);
-    ld_load_row<3>(kv, off, r[3]);
-    ld_load_row<4>(kv, off, r[4]);
-    ld_load_row<5>(kv, off, r[5]);
-    ld_load_row<6>(kv, off, r[6]);
-    ld_load_row<7>(kv, off, r[7]);
+template <bool Streaming = true, class Off> V4P_INLINE void ld_load_rows_512(const uint8_t* kv, Off off, Blk8 (&r)[8]) {
+    ld_load_row<0, Streaming>(kv, off, r[0]);
+    ld_load_row<1, Streaming>(kv, off, r[1]);
+    ld_load_row<2, Streaming>(kv, off, r[2]);
+    ld_load_row<3, Streaming>(kv, off, r[3]);
+    ld_load_row<4, Streaming>(kv, off, r[4]);
+    ld_load_row<5, Streaming>(kv, off, r[5]);
+    ld_load_row<6, Streaming>(kv, off, r[6]);
+    ld_load_row<7, Streaming>(kv, off, r[7]);
 }
 
-template <class Off> V4P_INLINE void ld_load_rows_128(const uint8_t* kv, Off off, Blk2 (&r)[8]) {
-    ld_load_row_128<0>(kv, off, r[0]);
-    ld_load_row_128<1>(kv, off, r[1]);
-    ld_load_row_128<2>(kv, off, r[2]);
-    ld_load_row_128<3>(kv, off, r[3]);
-    ld_load_row_128<4>(kv, off, r[4]);
-    ld_load_row_128<5>(kv, off, r[5]);
-    ld_load_row_128<6>(kv, off, r[6]);
-    ld_load_row_128<7>(kv, off, r[7]);
+template <bool Streaming = true, class Off> V4P_INLINE void ld_load_rows_128(const uint8_t* kv, Off off, Blk2 (&r)[8]) {
+    ld_load_row_128<0, Streaming>(kv, off, r[0]);
+    ld_load_row_128<1, Streaming>(kv, off, r[1]);
+    ld_load_row_128<2, Streaming>(kv, off, r[2]);
+    ld_load_row_128<3, Streaming>(kv, off, r[3]);
+    ld_load_row_128<4, Streaming>(kv, off, r[4]);
+    ld_load_row_128<5, Streaming>(kv, off, r[5]);
+    ld_load_row_128<6, Streaming>(kv, off, r[6]);
+    ld_load_row_128<7, Streaming>(kv, off, r[7]);
 }
 
 template <class Off> V4P_INLINE void ld_load_rows_256(const uint8_t* kv, Off off, Blk8 (&r)[8]) {
@@ -628,12 +726,37 @@ template <class Off> V4P_INLINE void ld_load_rows_256(const uint8_t* kv, Off off
     ld_load_row_256<7>(kv, off, r[7]);
 }
 
+template <class Off> V4P_INLINE void ld_prefetch_rows_512(const uint8_t* kv, Off off) {
+    ld_prefetch_row<0>(kv, off);
+    ld_prefetch_row<1>(kv, off);
+    ld_prefetch_row<2>(kv, off);
+    ld_prefetch_row<3>(kv, off);
+    ld_prefetch_row<4>(kv, off);
+    ld_prefetch_row<5>(kv, off);
+    ld_prefetch_row<6>(kv, off);
+    ld_prefetch_row<7>(kv, off);
+}
+
+template <class Off> V4P_INLINE void ld_prefetch_rows_256(const uint8_t* kv, Off off) {
+    ld_prefetch_row_256<0>(kv, off);
+    ld_prefetch_row_256<1>(kv, off);
+    ld_prefetch_row_256<2>(kv, off);
+    ld_prefetch_row_256<3>(kv, off);
+    ld_prefetch_row_256<4>(kv, off);
+    ld_prefetch_row_256<5>(kv, off);
+    ld_prefetch_row_256<6>(kv, off);
+    ld_prefetch_row_256<7>(kv, off);
+}
+
 // Rows and scales of the 8 keys whose byte offsets are in lanes 0..7 of `off` (invalid keys read row 0 of the cache;
 // the conversion zeroes their codes and scales).
 template <bool Scaled, class Off> V4P_INLINE void ld_load_tile(const uint8_t* kv, Off off, LdTile& t) {
     if constexpr (Scaled) {
-        const uint32_t* sp = reinterpret_cast<const uint32_t*>(kv + off + kD);
-        for (int e = 0; e < 4; ++e) t.sc[e] = sp[e];
+        const auto sc = *reinterpret_cast<const sycl::vec<uint32_t, 4>*>(kv + off + kD);
+        t.sc[0] = sc[0];
+        t.sc[1] = sc[1];
+        t.sc[2] = sc[2];
+        t.sc[3] = sc[3];
     }
     ld_load_rows_512(kv, off, t.r);
     t.is_mxfp4 = false;
@@ -641,15 +764,21 @@ template <bool Scaled, class Off> V4P_INLINE void ld_load_tile(const uint8_t* kv
 
 template <class Off>
 V4P_INLINE void ld_load_tile_mxfp4(const uint8_t* kv, Off data_off, Off scale_off, LdTile& t) {
-    const uint32_t* sp = reinterpret_cast<const uint32_t*>(kv + scale_off);
-    for (int e = 0; e < 4; ++e) t.sc[e] = sp[e];
+    const auto sc = *reinterpret_cast<const sycl::vec<uint32_t, 4>*>(kv + scale_off);
+    t.sc[0] = sc[0];
+    t.sc[1] = sc[1];
+    t.sc[2] = sc[2];
+    t.sc[3] = sc[3];
     ld_load_rows_256(kv, data_off, t.r);
     t.is_mxfp4 = true;
 }
 
 template <class Off> V4P_INLINE void ld_load_tile_v32(const uint8_t* kv, Off off, LdTileV32& t) {
-    const uint32_t* sp = reinterpret_cast<const uint32_t*>(kv + off + kD);
-    for (int e = 0; e < 4; ++e) t.sc[e] = sp[e];
+    const auto sc = *reinterpret_cast<const sycl::vec<uint32_t, 4>*>(kv + off + kD);
+    t.sc[0] = sc[0];
+    t.sc[1] = sc[1];
+    t.sc[2] = sc[2];
+    t.sc[3] = sc[3];
     ld_load_rows_512(kv, off, t.r);
     ld_load_rows_128(kv + 528, off, t.rope);
 }
@@ -693,9 +822,28 @@ template <int KB> V4P_INLINE void qk_bias(Acc8& s, const Blk4& bias) {
 #endif
 }
 
+V4P_INLINE void qk_add_acc(Acc8& dst, const Acc8& other) {
+#if defined(__SYCL_DEVICE_ONLY__)
+#define AADD(e) "add (M1_NM, 16) DA(" #e ",0)<1> DA(" #e ",0)<1;1,0> OA(" #e ",0)<1;1,0>\n"
+    asm("{\n"
+        ".decl DA v_type=G type=F num_elts=128 alias=<%0,0>\n"
+        ".decl OA v_type=G type=F num_elts=128 alias=<%1,0>\n"
+        AADD(0) AADD(1) AADD(2) AADD(3) AADD(4) AADD(5) AADD(6) AADD(7)
+        "}\n"
+        : "+rw"(dst)
+        : "rw"(other));
+#undef AADD
+#endif
+}
+
 template <int Chunks = 16> struct QkThread {
     Blk8 q[2 * Chunks]; // [d group of 16][8 d pairs][lane = head]
     Acc8 s[4];          // [key block][8 keys][lane = head]
+};
+
+template <int HalfChunks> struct QkSplitDThread {
+    Blk8 q[2][2 * HalfChunks]; // [0 = own 16h, 1 = partner 16h][d group of 16]
+    Acc8 s[2][4];              // [0 = own 16h, 1 = partner 16h][key block 0..3]
 };
 
 // One transposed 2D block load of 16 dwords x 16 rows (DQk*2 B rows at `base`, column x in dwords) into two Q
@@ -713,7 +861,7 @@ template <uint32_t DQk = 512> V4P_INLINE void q_block(Blk8& qa, Blk8& qb, uint64
                  "mov (M1_NM, 1) QP(0,5)<1> %2(0,0)<0;1,0>\n"
                  "mov (M1_NM, 1) QP(0,6)<1> 0x0:d\n"
                  "mov (M1_NM, 1) QP(0,7)<1> 0xF0F:d\n"
-                 "lsc_load_block2d.ugm (M1, 1) %0:d32.1x16x16tn flat[QP+(0,0)]\n"
+                 "lsc_load_block2d.ugm.ca.ca.uc (M1, 1) %0:d32.1x16x16tn flat[QP+(0,0)]\n"
                  "}\n"
                  : "=rw"(v)
                  : "rw.u"(base), "rw.u"(x), "P"(DQk * 2u - 1u));
@@ -730,10 +878,29 @@ template <int Chunks, int M = 0> V4P_INLINE void q_load(QkThread<Chunks>& t, uin
     if constexpr (M + 1 < Chunks) q_load<Chunks, M + 1>(t, base);
 }
 
+// Split-D Q load: 32 heads (own 16 + partner 16) x HalfChunks chunks starting at D-half `dh`.
+template <int HalfChunks, uint32_t DQk, int M = 0>
+V4P_INLINE void q_load_splitd(QkSplitDThread<HalfChunks>& t, uint64_t own_base, uint64_t partner_base, uint32_t dh) {
+    const uint32_t x = (dh * uint32_t(HalfChunks) + uint32_t(M)) * 16u;
+    q_block<DQk>(t.q[0][2 * M], t.q[0][2 * M + 1], own_base, x);
+    q_block<DQk>(t.q[1][2 * M], t.q[1][2 * M + 1], partner_base, x);
+    if constexpr (M + 1 < HalfChunks) q_load_splitd<HalfChunks, DQk, M + 1>(t, own_base, partner_base, dh);
+}
+
+// Split-D Q load for V3.2 (d_qk=576): 8 FP8 chunks (dh*8..dh*8+7) + 1 RoPE chunk (16+dh).
+template <int M = 0>
+V4P_INLINE void q_load_splitd_v32(QkSplitDThread<9>& t, uint64_t own_base, uint64_t partner_base, uint32_t dh) {
+    const uint32_t chunk = (M < 8) ? (dh * 8u + uint32_t(M)) : (16u + dh);
+    const uint32_t x = chunk * 16u;
+    q_block<576u>(t.q[0][2 * M], t.q[0][2 * M + 1], own_base, x);
+    q_block<576u>(t.q[1][2 * M], t.q[1][2 * M + 1], partner_base, x);
+    if constexpr (M + 1 < 9) q_load_splitd_v32<M + 1>(t, own_base, partner_base, dh);
+}
+
 // 16 heads of Q (16 KiB for d=512, 18 KiB for d=576) into the caches.
 template <uint32_t DQk = 512> V4P_INLINE void q_prefetch(uint64_t addr) {
 #if defined(__SYCL_DEVICE_ONLY__)
-#define PF(imm) "lsc_load.ugm (M1_NM, 1) %%null:d64x64t flat[ADDR+" #imm "]:a64\n"
+#define PF(imm) "lsc_load.ugm.ca.ca.uc (M1_NM, 1) %%null:d64x64t flat[ADDR+" #imm "]:a64\n"
     asm volatile("{\n"
                  ".decl ADDR v_type=G type=uq num_elts=1 align=wordx32\n"
                  "mov (M1_NM, 1) ADDR(0,0)<1> %0(0,0)<0;1,0>\n"
@@ -782,6 +949,29 @@ V4P_INLINE void qk_chunk(QkThread<Chunks>& t, uint32_t kbase, const Blk8& k0, co
     if constexpr (C + 1 < Chunks) qk_chunk<C + 1, Chunks>(t, kbase, n0, n1, n2, n3);
 }
 
+// Split-D QK chunk: each K block read from SLM is reused across both 16-head groups (2x DPAS per SLM read).
+template <int C, int HalfChunks>
+V4P_INLINE void qk_chunk_splitd(QkSplitDThread<HalfChunks>& t, uint32_t kbase_dh, const Blk8& k0, const Blk8& k1,
+                                const Blk8& k2, const Blk8& k3) {
+    Blk8 n0 {}, n1 {}, n2 {}, n3 {};
+    if constexpr (C + 1 < HalfChunks) {
+        slm_load_512<(C + 1) * 2048>(kbase_dh, n0);
+        slm_load_512<(C + 1) * 2048 + 512>(kbase_dh, n1);
+        slm_load_512<(C + 1) * 2048 + 1024>(kbase_dh, n2);
+        slm_load_512<(C + 1) * 2048 + 1536>(kbase_dh, n3);
+    }
+    order_fence();
+    qk_block<C>(t.s[0][0], t.q[0][2 * C], t.q[0][2 * C + 1], k0);
+    qk_block<C>(t.s[1][0], t.q[1][2 * C], t.q[1][2 * C + 1], k0);
+    qk_block<C>(t.s[0][1], t.q[0][2 * C], t.q[0][2 * C + 1], k1);
+    qk_block<C>(t.s[1][1], t.q[1][2 * C], t.q[1][2 * C + 1], k1);
+    qk_block<C>(t.s[0][2], t.q[0][2 * C], t.q[0][2 * C + 1], k2);
+    qk_block<C>(t.s[1][2], t.q[1][2 * C], t.q[1][2 * C + 1], k2);
+    qk_block<C>(t.s[0][3], t.q[0][2 * C], t.q[0][2 * C + 1], k3);
+    qk_block<C>(t.s[1][3], t.q[1][2 * C], t.q[1][2 * C + 1], k3);
+    if constexpr (C + 1 < HalfChunks) qk_chunk_splitd<C + 1, HalfChunks>(t, kbase_dh, n0, n1, n2, n3);
+}
+
 // V3.2 FP32 scale accumulation: for group G == 0, dst = src * sc[KB]; for G > 0, dst += src * sc[KB].
 template <int G, int KB> V4P_INLINE void qk_scale_acc(Acc8& dst, const Acc8& src, const Blk4& sc) {
 #if defined(__SYCL_DEVICE_ONLY__)
@@ -813,15 +1003,22 @@ template <int G, int KB> V4P_INLINE void qk_scale_acc(Acc8& dst, const Acc8& src
 }
 
 // V3.2 QK over 18 chunks (4 FP8 scale groups of 4 chunks = 128 d each, plus 2 unscaled BF16 RoPE chunks).
-template <int C>
+template <int C, int BiasOff = int(Layout<false, 18, 64, true>::bias_off)>
 V4P_INLINE void qk_chunk_v32_step(QkThread<18>& t, Acc8 (&tmp)[4], uint32_t kbase, uint32_t scale_off,
-                                  const Blk8& k0, const Blk8& k1, const Blk8& k2, const Blk8& k3) {
+                                  const Blk8& k0, const Blk8& k1, const Blk8& k2, const Blk8& k3, Blk4& bias) {
     Blk8 n0 {}, n1 {}, n2 {}, n3 {};
+    Blk4 sc {};
     if constexpr (C + 1 < 18) {
         slm_load_512<(C + 1) * 2048>(kbase, n0);
         slm_load_512<(C + 1) * 2048 + 512>(kbase, n1);
         slm_load_512<(C + 1) * 2048 + 1024>(kbase, n2);
         slm_load_512<(C + 1) * 2048 + 1536>(kbase, n3);
+    } else {
+        slm_load_256<BiasOff>(kbase, bias);
+    }
+    if constexpr (C < 16 && (C & 3) == 3) {
+        constexpr int G = C / 4;
+        slm_load_256<G * 256>(kbase + scale_off, sc);
     }
     order_fence();
     if constexpr (C < 16) {
@@ -832,8 +1029,6 @@ V4P_INLINE void qk_chunk_v32_step(QkThread<18>& t, Acc8 (&tmp)[4], uint32_t kbas
         qk_block<kLocal>(tmp[3], t.q[2 * C], t.q[2 * C + 1], k3);
         if constexpr (kLocal == 3) {
             constexpr int G = C / 4;
-            Blk4 sc {};
-            slm_load_256<G * 256>(kbase + scale_off, sc);
             qk_scale_acc<G, 0>(t.s[0], tmp[0], sc);
             qk_scale_acc<G, 1>(t.s[1], tmp[1], sc);
             qk_scale_acc<G, 2>(t.s[2], tmp[2], sc);
@@ -845,7 +1040,84 @@ V4P_INLINE void qk_chunk_v32_step(QkThread<18>& t, Acc8 (&tmp)[4], uint32_t kbas
         qk_block<1>(t.s[2], t.q[2 * C], t.q[2 * C + 1], k2);
         qk_block<1>(t.s[3], t.q[2 * C], t.q[2 * C + 1], k3);
     }
-    if constexpr (C + 1 < 18) qk_chunk_v32_step<C + 1>(t, tmp, kbase, scale_off, n0, n1, n2, n3);
+    if constexpr (C + 1 < 18) qk_chunk_v32_step<C + 1, BiasOff>(t, tmp, kbase, scale_off, n0, n1, n2, n3, bias);
+}
+
+// Split-D V3.2 QK over 9 chunks (2 FP8 scale groups of 4 chunks + 1 RoPE chunk).
+// Group 0 accumulates directly into t.s and scales in-place to save 64 GRFs.
+template <int C>
+V4P_INLINE void qk_chunk_splitd_v32(QkSplitDThread<9>& t, Acc8 (&tmp)[2][4], uint32_t kbase_fp8, uint32_t kbase_rope,
+                                    uint32_t kbase_sc, const Blk8& k0, const Blk8& k1, const Blk8& k2,
+                                    const Blk8& k3) {
+    Blk8 n0 {}, n1 {}, n2 {}, n3 {};
+    Blk4 sc {};
+    if constexpr (C + 1 < 8) {
+        slm_load_512<(C + 1) * 2048>(kbase_fp8, n0);
+        slm_load_512<(C + 1) * 2048 + 512>(kbase_fp8, n1);
+        slm_load_512<(C + 1) * 2048 + 1024>(kbase_fp8, n2);
+        slm_load_512<(C + 1) * 2048 + 1536>(kbase_fp8, n3);
+    } else if constexpr (C == 7) {
+        slm_load_512<0>(kbase_rope, n0);
+        slm_load_512<512>(kbase_rope, n1);
+        slm_load_512<1024>(kbase_rope, n2);
+        slm_load_512<1536>(kbase_rope, n3);
+    }
+    if constexpr (C == 3) {
+        slm_load_256<0>(kbase_sc, sc);
+    } else if constexpr (C == 7) {
+        slm_load_256<256>(kbase_sc, sc);
+    }
+    order_fence();
+    if constexpr (C < 4) {
+        qk_block<C>(t.s[0][0], t.q[0][2 * C], t.q[0][2 * C + 1], k0);
+        qk_block<C>(t.s[1][0], t.q[1][2 * C], t.q[1][2 * C + 1], k0);
+        qk_block<C>(t.s[0][1], t.q[0][2 * C], t.q[0][2 * C + 1], k1);
+        qk_block<C>(t.s[1][1], t.q[1][2 * C], t.q[1][2 * C + 1], k1);
+        qk_block<C>(t.s[0][2], t.q[0][2 * C], t.q[0][2 * C + 1], k2);
+        qk_block<C>(t.s[1][2], t.q[1][2 * C], t.q[1][2 * C + 1], k2);
+        qk_block<C>(t.s[0][3], t.q[0][2 * C], t.q[0][2 * C + 1], k3);
+        qk_block<C>(t.s[1][3], t.q[1][2 * C], t.q[1][2 * C + 1], k3);
+        if constexpr (C == 3) {
+            qk_scale_acc<0, 0>(t.s[0][0], t.s[0][0], sc);
+            qk_scale_acc<0, 1>(t.s[0][1], t.s[0][1], sc);
+            qk_scale_acc<0, 2>(t.s[0][2], t.s[0][2], sc);
+            qk_scale_acc<0, 3>(t.s[0][3], t.s[0][3], sc);
+            qk_scale_acc<0, 0>(t.s[1][0], t.s[1][0], sc);
+            qk_scale_acc<0, 1>(t.s[1][1], t.s[1][1], sc);
+            qk_scale_acc<0, 2>(t.s[1][2], t.s[1][2], sc);
+            qk_scale_acc<0, 3>(t.s[1][3], t.s[1][3], sc);
+        }
+    } else if constexpr (C < 8) {
+        constexpr int kLocal = C - 4;
+        qk_block<kLocal>(tmp[0][0], t.q[0][2 * C], t.q[0][2 * C + 1], k0);
+        qk_block<kLocal>(tmp[1][0], t.q[1][2 * C], t.q[1][2 * C + 1], k0);
+        qk_block<kLocal>(tmp[0][1], t.q[0][2 * C], t.q[0][2 * C + 1], k1);
+        qk_block<kLocal>(tmp[1][1], t.q[1][2 * C], t.q[1][2 * C + 1], k1);
+        qk_block<kLocal>(tmp[0][2], t.q[0][2 * C], t.q[0][2 * C + 1], k2);
+        qk_block<kLocal>(tmp[1][2], t.q[1][2 * C], t.q[1][2 * C + 1], k2);
+        qk_block<kLocal>(tmp[0][3], t.q[0][2 * C], t.q[0][2 * C + 1], k3);
+        qk_block<kLocal>(tmp[1][3], t.q[1][2 * C], t.q[1][2 * C + 1], k3);
+        if constexpr (C == 7) {
+            qk_scale_acc<1, 0>(t.s[0][0], tmp[0][0], sc);
+            qk_scale_acc<1, 1>(t.s[0][1], tmp[0][1], sc);
+            qk_scale_acc<1, 2>(t.s[0][2], tmp[0][2], sc);
+            qk_scale_acc<1, 3>(t.s[0][3], tmp[0][3], sc);
+            qk_scale_acc<1, 0>(t.s[1][0], tmp[1][0], sc);
+            qk_scale_acc<1, 1>(t.s[1][1], tmp[1][1], sc);
+            qk_scale_acc<1, 2>(t.s[1][2], tmp[1][2], sc);
+            qk_scale_acc<1, 3>(t.s[1][3], tmp[1][3], sc);
+        }
+    } else {
+        qk_block<1>(t.s[0][0], t.q[0][2 * C], t.q[0][2 * C + 1], k0);
+        qk_block<1>(t.s[1][0], t.q[1][2 * C], t.q[1][2 * C + 1], k0);
+        qk_block<1>(t.s[0][1], t.q[0][2 * C], t.q[0][2 * C + 1], k1);
+        qk_block<1>(t.s[1][1], t.q[1][2 * C], t.q[1][2 * C + 1], k1);
+        qk_block<1>(t.s[0][2], t.q[0][2 * C], t.q[0][2 * C + 1], k2);
+        qk_block<1>(t.s[1][2], t.q[1][2 * C], t.q[1][2 * C + 1], k2);
+        qk_block<1>(t.s[0][3], t.q[0][2 * C], t.q[0][2 * C + 1], k3);
+        qk_block<1>(t.s[1][3], t.q[1][2 * C], t.q[1][2 * C + 1], k3);
+    }
+    if constexpr (C + 1 < 9) qk_chunk_splitd_v32<C + 1>(t, tmp, kbase_fp8, kbase_rope, kbase_sc, n0, n1, n2, n3);
 }
 
 // P of 16 keys (one register each, lane = head) to 8 registers of bf16 pairs: dword e of lane h = keys 2e, 2e + 1.
@@ -873,8 +1145,12 @@ V4P_INLINE void p_store(uint32_t row_addr, const Blk8& pk) {
 }
 
 // QK side of the split softmax: tile maximum, reference update, S and the per-head values to the P slot.
+template <bool EarlyStore = true>
 V4P_INLINE void qk_handoff(const Acc8* s, float& ref, float& tmax, float sm2, float tau, bool first, uint32_t pbase,
                            uint32_t j) {
+    if constexpr (EarlyStore) {
+        for (int kb = 0; kb < 4; ++kb) slm_store_512(pbase + kSOff + j * 2048 + kb * 512, s[kb]);
+    }
     float m[32];
     for (int kb = 0; kb < 4; ++kb)
         for (int e = 0; e < 8; ++e) m[kb * 8 + e] = s[kb][e];
@@ -889,7 +1165,9 @@ V4P_INLINE void qk_handoff(const Acc8* s, float& ref, float& tmax, float sm2, fl
     const float fac = up ? sycl::native::exp2(ref - nref) : 1.0f;
     const uint32_t moved = (up && !first) ? 1u : 0u;
     ref = nref;
-    for (int kb = 0; kb < 4; ++kb) slm_store_512(pbase + kSOff + j * 2048 + kb * 512, s[kb]);
+    if constexpr (!EarlyStore) {
+        for (int kb = 0; kb < 4; ++kb) slm_store_512(pbase + kSOff + j * 2048 + kb * 512, s[kb]);
+    }
     slm_store_64(pbase + kRefOff + j * 64, nref);
     slm_store_64(pbase + kFacOff + j * 64, fac);
     slm_store_64(pbase + kFacOff + 256 + j * 64, moved);
@@ -934,6 +1212,12 @@ V4P_INLINE void pv_softmax_v32(float& l, float sm2, bool last, uint32_t pbase, u
     float nref, fac;
     slm_load_64(pmeta + kRefOff + j * 64, nref);
     slm_load_64(pmeta + kFacOff + j * 64, fac);
+    // Issue all 4 scale-group loads before exp2 so SLM latency hides behind exp2.
+    float sc0[4], sc1[4];
+    for (uint32_t g = 0; g < 4u; ++g) {
+        slm_load_64(ksc_base + g * 256u + kh * 128u, sc0[g]);
+        slm_load_64(ksc_base + g * 256u + kh * 128u + 64u, sc1[g]);
+    }
     float p[16], a0 = 0, a1 = 0;
     for (int e = 0; e < 8; ++e) {
         p[e] = sycl::native::exp2(sa[e] * sm2 - nref);
@@ -944,13 +1228,10 @@ V4P_INLINE void pv_softmax_v32(float& l, float sm2, bool last, uint32_t pbase, u
     l = l * fac + (a0 + a1);
     if (last) slm_store_64(pmeta + kInvOff + i * 64, l);
     for (uint32_t g = 0; g < 4u; ++g) {
-        float sc0, sc1;
-        slm_load_64(ksc_base + g * 256u + kh * 128u, sc0);
-        slm_load_64(ksc_base + g * 256u + kh * 128u + 64u, sc1);
         float ps[16];
         for (int e = 0; e < 8; ++e) {
-            ps[e] = p[e] * sycl::select_from_group(sub, sc0, uint32_t(e));
-            ps[8 + e] = p[8 + e] * sycl::select_from_group(sub, sc1, uint32_t(e));
+            ps[e] = p[e] * sycl::select_from_group(sub, sc0[g], uint32_t(e));
+            ps[8 + e] = p[8 + e] * sycl::select_from_group(sub, sc1[g], uint32_t(e));
         }
         Blk8 pk;
         p_pack(pk, ps);
@@ -1055,9 +1336,45 @@ template <int Heads = 64, int N = 0> V4P_INLINE void pv_rescale(const Blk8& fb) 
     if constexpr (N + 1 < 32) pv_rescale<Heads, N + 1>(fb);
 }
 
+// Store 8 heads x 64 bf16 (128 B each, row stride 1024 B) with explicit L1/L2/L3 cache policy.
+template <bool OutUc> V4P_INLINE void pv_store_8h(uint64_t addr, const Blk16& t) {
+#if defined(__SYCL_DEVICE_ONLY__)
+#define FDECL(r, off) ".decl TR" #r " v_type=G type=uq num_elts=16 alias=<%0," #off ">\n"
+    if constexpr (OutUc) {
+#define FSTORE(r, imm) "lsc_store.ugm.uc.uc.uc (M1_NM, 1) flat[ADDR+" #imm "]:a64 TR" #r ":d64x16t\n"
+        asm volatile("{\n"
+                     ".decl ADDR v_type=G type=uq num_elts=1 align=wordx32\n"
+                     FDECL(0, 0) FDECL(1, 128) FDECL(2, 256) FDECL(3, 384)
+                     FDECL(4, 512) FDECL(5, 640) FDECL(6, 768) FDECL(7, 896)
+                     "mov (M1_NM, 1) ADDR(0,0)<1> %1(0,0)<0;1,0>\n"
+                     FSTORE(0, 0x0) FSTORE(1, 0x400) FSTORE(2, 0x800) FSTORE(3, 0xC00)
+                     FSTORE(4, 0x1000) FSTORE(5, 0x1400) FSTORE(6, 0x1800) FSTORE(7, 0x1C00)
+                     "}\n"
+                     :
+                     : "rw"(t), "rw.u"(addr));
+#undef FSTORE
+    } else {
+#define FSTORE(r, imm) "lsc_store.ugm (M1_NM, 1) flat[ADDR+" #imm "]:a64 TR" #r ":d64x16t\n"
+        asm volatile("{\n"
+                     ".decl ADDR v_type=G type=uq num_elts=1 align=wordx32\n"
+                     FDECL(0, 0) FDECL(1, 128) FDECL(2, 256) FDECL(3, 384)
+                     FDECL(4, 512) FDECL(5, 640) FDECL(6, 768) FDECL(7, 896)
+                     "mov (M1_NM, 1) ADDR(0,0)<1> %1(0,0)<0;1,0>\n"
+                     FSTORE(0, 0x0) FSTORE(1, 0x400) FSTORE(2, 0x800) FSTORE(3, 0xC00)
+                     FSTORE(4, 0x1000) FSTORE(5, 0x1400) FSTORE(6, 0x1800) FSTORE(7, 0x1C00)
+                     "}\n"
+                     :
+                     : "rw"(t), "rw.u"(addr));
+#undef FSTORE
+    }
+#undef FDECL
+#endif
+}
+
 // End of a token, 8-head group Hg, 64-d group G: O rows times inv as bf16, one 128-B store per head
 // (row stride 1024 B), then cleared.
-template <int Heads = 64, int Hg = 0, int G = 0> V4P_INLINE void pv_finish(const F4& inv, uint64_t obase) {
+template <int Heads = 64, bool AlwaysWb = false, int Hg = 0, int G = 0>
+V4P_INLINE void pv_finish(const F4& inv, uint64_t obase, bool out_uc = false) {
     constexpr int kHGroups8 = Heads / 8;
     constexpr int kGroups64 = 64 / Heads;
     constexpr int kDSlices = 256 / Heads;
@@ -1072,45 +1389,44 @@ template <int Heads = 64, int Hg = 0, int G = 0> V4P_INLINE void pv_finish(const
     "mov (M1_NM, 16) T(" #t0 ",16)<1> O1(" #r ",0)<1;1,0>\n"                                                           \
     "mov (M1_NM, 16) T(" #t1 ",0)<1> O2(" #r ",0)<1;1,0>\n"                                                            \
     "mov (M1_NM, 16) T(" #t1 ",16)<1> O3(" #r ",0)<1;1,0>\n"
-#define FDECL(r, off) ".decl TR" #r " v_type=G type=uq num_elts=16 alias=<T," #off ">\n"
-#define FSTORE(r, imm) "lsc_store.ugm (M1_NM, 1) flat[ADDR+" #imm "]:a64 TR" #r ":d64x16t\n"
 #define FZERO(r)                                                                                                       \
     "mov (M1_NM, 16) O0(" #r ",0)<1> 0x0:f\n"                                                                         \
     "mov (M1_NM, 16) O1(" #r ",0)<1> 0x0:f\n"                                                                         \
     "mov (M1_NM, 16) O2(" #r ",0)<1> 0x0:f\n"                                                                         \
     "mov (M1_NM, 16) O3(" #r ",0)<1> 0x0:f\n"
+    Blk16 t {};
     asm volatile("{\n"
                  ".decl O0 v_type=G type=F num_elts=128 alias=<PVO,%3>\n"
                  ".decl O1 v_type=G type=F num_elts=128 alias=<PVO,%4>\n"
                  ".decl O2 v_type=G type=F num_elts=128 alias=<PVO,%5>\n"
                  ".decl O3 v_type=G type=F num_elts=128 alias=<PVO,%6>\n"
-                 ".decl FA v_type=G type=F num_elts=8 alias=<%0,%2>\n"
-                 ".decl ADDR v_type=G type=uq num_elts=1 align=wordx32\n"
-                 ".decl T v_type=G type=bf num_elts=512 align=wordx32\n"
-                 FDECL(0, 0) FDECL(1, 128) FDECL(2, 256) FDECL(3, 384)
-                 FDECL(4, 512) FDECL(5, 640) FDECL(6, 768) FDECL(7, 896)
-                 "mov (M1_NM, 1) ADDR(0,0)<1> %1(0,0)<0;1,0>\n"
+                 ".decl FA v_type=G type=F num_elts=8 alias=<%1,%2>\n"
+                 ".decl T v_type=G type=bf num_elts=512 alias=<%0,0>\n"
                  ROWS8(FMUL)
                  FCVT(0, 0, 1) FCVT(1, 2, 3) FCVT(2, 4, 5) FCVT(3, 6, 7)
                  FCVT(4, 8, 9) FCVT(5, 10, 11) FCVT(6, 12, 13) FCVT(7, 14, 15)
-                 FSTORE(0, 0x0) FSTORE(1, 0x400) FSTORE(2, 0x800) FSTORE(3, 0xC00)
-                 FSTORE(4, 0x1000) FSTORE(5, 0x1400) FSTORE(6, 0x1800) FSTORE(7, 0x1C00)
                  ROWS8(FZERO)
                  "}\n"
-                 :
-                 : "rw"(inv), "rw.u"(obase + Hg * 8 * 1024 + G * 128), "P"(Hg * 32),
+                 : "=rw"(t)
+                 : "rw"(inv), "P"(Hg * 32),
                    "P"((Hg * kDSlices + G * 4) * 512), "P"((Hg * kDSlices + G * 4 + 1) * 512),
                    "P"((Hg * kDSlices + G * 4 + 2) * 512), "P"((Hg * kDSlices + G * 4 + 3) * 512));
 #undef FMUL
 #undef FCVT
-#undef FDECL
-#undef FSTORE
 #undef FZERO
+    const uint64_t addr = obase + Hg * 8 * 1024 + G * 128;
+    if constexpr (AlwaysWb) {
+        pv_store_8h<false>(addr, t);
+    } else if (out_uc) {
+        pv_store_8h<true>(addr, t);
+    } else {
+        pv_store_8h<false>(addr, t);
+    }
 #endif
     if constexpr (G + 1 < kGroups64)
-        pv_finish<Heads, Hg, G + 1>(inv, obase);
+        pv_finish<Heads, AlwaysWb, Hg, G + 1>(inv, obase, out_uc);
     else if constexpr (Hg + 1 < kHGroups8)
-        pv_finish<Heads, Hg + 1, 0>(inv, obase);
+        pv_finish<Heads, AlwaysWb, Hg + 1, 0>(inv, obase, out_uc);
 }
 
 // Split token, second team: this thread's O accumulators (16 KiB) to the merge area.
@@ -1180,10 +1496,25 @@ template <int Hg = 0> V4P_INLINE void pv_merge(uint32_t addr, const F4& f0, cons
 // Wide: page offsets of 64 bits (caches above 4 GiB). Teams: see Layout.
 // SplitK: persistent Split-K over (unit, split) pairs (Teams == false).
 // Fmt: KV row storage format. Heads: 64, 32, or 16.
-template <int Heads, bool Pipelined = true, int G = 0>
+// Variant1Opt: variant1-only DSv4.1 prefill optimizations (QK Split-D,
+// overlapped PV vt_load, and MXFP4 2-tile prefetch).
+template <int Heads, bool Pipelined = true, bool OverlapVt = false, int G = 0>
 V4P_INLINE void pv_run_groups(PvThread<Heads> &t, uint32_t kbase) {
   constexpr int kGroups64 = 64 / Heads;
-  if constexpr (Pipelined) {
+  if constexpr (Pipelined && OverlapVt) {
+    // G == 0 already loaded its first 32-d (t.vt[*][0]) during P_SHARED wait;
+    // G > 0 already had its first 32-d preloaded before G - 1's second half.
+    vt_load<2048, 2048 + 512>(kbase + G * 4096, t.vt[0][1]);
+    vt_load<2048 + 1024, 2048 + 1536>(kbase + G * 4096, t.vt[1][1]);
+    order_fence();
+    pv_group_half<Heads, G, 0>(t);
+    if constexpr (G + 1 < kGroups64) {
+      vt_load<0, 512>(kbase + (G + 1) * 4096, t.vt[0][0]);
+      vt_load<1024, 1536>(kbase + (G + 1) * 4096, t.vt[1][0]);
+      order_fence();
+    }
+    pv_group_half<Heads, G, 1>(t);
+  } else if constexpr (Pipelined) {
     // G == 0 already loaded its first 32-d (t.vt[*][0]) during P_SHARED wait.
     if constexpr (G > 0) {
       vt_load<0, 512>(kbase + G * 4096, t.vt[0][0]);
@@ -1201,11 +1532,12 @@ V4P_INLINE void pv_run_groups(PvThread<Heads> &t, uint32_t kbase) {
     pv_group<Heads, G>(t);
   }
   if constexpr (G + 1 < kGroups64)
-    pv_run_groups<Heads, Pipelined, G + 1>(t, kbase);
+    pv_run_groups<Heads, Pipelined, OverlapVt, G + 1>(t, kbase);
 }
 
 template <bool Wide, bool Teams, bool SplitK, KvFmt Fmt = KvFmt::kV41Mxfp8,
-          uint32_t Heads = 64>
+          uint32_t Heads = 64, bool Variant1Opt = false,
+          bool KvPrefetch2 = false>
 V4P_INLINE void kernel_body(const Params &P, sycl::nd_item<1> it,
                             uint32_t slm_wg) {
   static_assert(!(Teams && SplitK), "SplitK uses one-team work-groups");
@@ -1347,45 +1679,132 @@ V4P_INLINE void kernel_body(const Params &P, sycl::nd_item<1> it,
 
   if (role == kQK) {
     const uint32_t j = ri;
-    QkThread<int(kChunks)> t;
-    uint32_t slot = 0;
-    for (uint32_t jb = 0; jb < jobs; ++jb) {
-      q_load<int(kChunks)>(t, q_addr(job_unit(jb), j));
-      const Job jd = job(jb, read_lens(job_tok(jb)));
-      const uint32_t keys_log2 = 5u + 32u - sycl::clz(jd.all - 1u);
-      const float tau =
-          kTau + float(std::max(keys_log2, kTauKeysLog2) - kTauKeysLog2);
-      const uint32_t p_begin = jd.begin, p_end = jd.end;
-      float ref = std::numeric_limits<float>::lowest(), tmax = -INFINITY;
-      const uint32_t pf_tile = p_end - p_begin > 3 ? p_end - 3 : p_begin;
-      for (uint32_t p = p_begin; p < p_end; ++p) {
-        if (p == pf_tile && jb + 1 < jobs)
-          q_prefetch<kDQk>(q_addr(job_unit(jb + 1), j));
-        nb_signal(bar + L::k_ready + slot, kConsumer, 4, kQkSgs);
-        nb_wait(bar + L::k_ready + slot);
-        const uint32_t kbase = slm0 + slot * L::k_slot_bytes;
-        Blk4 bias{};
-        slm_load_256<L::bias_off>(kbase, bias);
-        Blk8 k0{}, k1{}, k2{}, k3{};
-        slm_load_512<0>(kbase, k0);
-        slm_load_512<512>(kbase, k1);
-        slm_load_512<1024>(kbase, k2);
-        slm_load_512<1536>(kbase, k3);
+    constexpr bool kQkSplitD = Variant1Opt && (Heads == 64u);
+    if constexpr (kQkSplitD) {
+      constexpr int kHalf = int(kChunks / 2u);
+      const uint32_t partner_j = j ^ 1u;
+      const uint32_t dh = j & 1u;
+      QkSplitDThread<kHalf> t;
+      uint32_t slot = 0;
+      for (uint32_t jb = 0; jb < jobs; ++jb) {
+        const uint32_t unit = job_unit(jb);
         if constexpr (kIsV32) {
-          Acc8 tmp[4];
-          qk_chunk_v32_step<0>(t, tmp, kbase, L::scale_off, k0, k1, k2, k3);
+          q_load_splitd_v32(t, q_addr(unit, j), q_addr(unit, partner_j), dh);
         } else {
-          qk_chunk<0, int(kChunks)>(t, kbase, k0, k1, k2, k3);
+          q_load_splitd<kHalf, kDQk>(t, q_addr(unit, j),
+                                     q_addr(unit, partner_j), dh);
         }
-        qk_bias<0>(t.s[0], bias);
-        qk_bias<1>(t.s[1], bias);
-        qk_bias<2>(t.s[2], bias);
-        qk_bias<3>(t.s[3], bias);
-        qk_handoff(t.s, ref, tmax, sm2, tau, p == p_begin,
-                   slm0 + L::p_off + slot * L::p_bytes + L::p_meta_off, j);
-        slm_fence();
-        nb_signal(bar + L::p_ready + slot, kProducer, kQkSgs, kPvSgs);
-        slot = slot + 1 == L::slots ? 0 : slot + 1;
+        const Job jd = job(jb, read_lens(job_tok(jb)));
+        const uint32_t keys_log2 = 5u + 32u - sycl::clz(jd.all - 1u);
+        const float tau =
+            kTau + float(std::max(keys_log2, kTauKeysLog2) - kTauKeysLog2);
+        const uint32_t p_begin = jd.begin, p_end = jd.end;
+        float ref = std::numeric_limits<float>::lowest(), tmax = -INFINITY;
+        const uint32_t pf_tile = p_end - p_begin > 3 ? p_end - 3 : p_begin;
+        for (uint32_t p = p_begin; p < p_end; ++p) {
+          if (p == pf_tile && jb + 1 < jobs)
+            q_prefetch<kDQk>(q_addr(job_unit(jb + 1), j));
+          nb_signal(bar + L::k_ready + slot, kConsumer, 4, kQkSgs);
+          nb_wait(bar + L::k_ready + slot);
+          const uint32_t kbase = slm0 + slot * L::k_slot_bytes;
+          if constexpr (kIsV32) {
+            const uint32_t kbase_fp8 = kbase + dh * (8u * 2048u);
+            const uint32_t kbase_rope = kbase + (16u + dh) * 2048u;
+            const uint32_t kbase_sc = kbase + L::scale_off + dh * 512u;
+            Blk8 k0{}, k1{}, k2{}, k3{};
+            slm_load_512<0>(kbase_fp8, k0);
+            slm_load_512<512>(kbase_fp8, k1);
+            slm_load_512<1024>(kbase_fp8, k2);
+            slm_load_512<1536>(kbase_fp8, k3);
+            Acc8 tmp[2][4];
+            qk_chunk_splitd_v32<0>(t, tmp, kbase_fp8, kbase_rope, kbase_sc, k0,
+                                   k1, k2, k3);
+          } else {
+            const uint32_t kbase_dh = kbase + dh * (uint32_t(kHalf) * 2048u);
+            Blk8 k0{}, k1{}, k2{}, k3{};
+            slm_load_512<0>(kbase_dh, k0);
+            slm_load_512<512>(kbase_dh, k1);
+            slm_load_512<1024>(kbase_dh, k2);
+            slm_load_512<1536>(kbase_dh, k3);
+            qk_chunk_splitd<0, kHalf>(t, kbase_dh, k0, k1, k2, k3);
+          }
+          const uint32_t pmeta =
+              slm0 + L::p_off + slot * L::p_bytes + L::p_meta_off;
+          // Publish partner's half of S into partner's S slot, then sync
+          // pairwise (2 SGs per pair) while overlapping the bias load.
+          for (int kb = 0; kb < 4; ++kb)
+            slm_store_512(pmeta + kSOff + partner_j * 2048u + kb * 512u,
+                          t.s[1][kb]);
+          slm_fence();
+          const uint32_t qk_bar = bar + L::qk_sync + (j >> 1);
+          nb_signal_all(qk_bar, 2u);
+          Blk4 bias{};
+          slm_load_256<L::bias_off>(kbase, bias);
+          nb_wait(qk_bar);
+          Acc8 p0{}, p1{}, p2{}, p3{};
+          const uint32_t my_sbase = pmeta + kSOff + j * 2048u;
+          slm_load_512<0>(my_sbase, p0);
+          slm_load_512<512>(my_sbase, p1);
+          slm_load_512<1024>(my_sbase, p2);
+          slm_load_512<1536>(my_sbase, p3);
+          qk_add_acc(t.s[0][0], p0);
+          qk_add_acc(t.s[0][1], p1);
+          qk_add_acc(t.s[0][2], p2);
+          qk_add_acc(t.s[0][3], p3);
+          qk_bias<0>(t.s[0][0], bias);
+          qk_bias<1>(t.s[0][1], bias);
+          qk_bias<2>(t.s[0][2], bias);
+          qk_bias<3>(t.s[0][3], bias);
+          qk_handoff(t.s[0], ref, tmax, sm2, tau, p == p_begin, pmeta, j);
+          slm_fence();
+          nb_signal(bar + L::p_ready + slot, kProducer, kQkSgs, kPvSgs);
+          slot = slot + 1 == L::slots ? 0 : slot + 1;
+        }
+      }
+    } else {
+      QkThread<int(kChunks)> t;
+      uint32_t slot = 0;
+      for (uint32_t jb = 0; jb < jobs; ++jb) {
+        q_load<int(kChunks)>(t, q_addr(job_unit(jb), j));
+        const Job jd = job(jb, read_lens(job_tok(jb)));
+        const uint32_t keys_log2 = 5u + 32u - sycl::clz(jd.all - 1u);
+        const float tau =
+            kTau + float(std::max(keys_log2, kTauKeysLog2) - kTauKeysLog2);
+        const uint32_t p_begin = jd.begin, p_end = jd.end;
+        float ref = std::numeric_limits<float>::lowest(), tmax = -INFINITY;
+        const uint32_t pf_tile = p_end - p_begin > 3 ? p_end - 3 : p_begin;
+        for (uint32_t p = p_begin; p < p_end; ++p) {
+          if (p == pf_tile && jb + 1 < jobs)
+            q_prefetch<kDQk>(q_addr(job_unit(jb + 1), j));
+          nb_signal(bar + L::k_ready + slot, kConsumer, 4, kQkSgs);
+          nb_wait(bar + L::k_ready + slot);
+          const uint32_t kbase = slm0 + slot * L::k_slot_bytes;
+          Blk4 bias{};
+          if constexpr (!kIsV32)
+            slm_load_256<L::bias_off>(kbase, bias);
+          Blk8 k0{}, k1{}, k2{}, k3{};
+          slm_load_512<0>(kbase, k0);
+          slm_load_512<512>(kbase, k1);
+          slm_load_512<1024>(kbase, k2);
+          slm_load_512<1536>(kbase, k3);
+          if constexpr (kIsV32) {
+            Acc8 tmp[4];
+            qk_chunk_v32_step<0, int(L::bias_off)>(t, tmp, kbase, L::scale_off,
+                                                   k0, k1, k2, k3, bias);
+          } else {
+            qk_chunk<0, int(kChunks)>(t, kbase, k0, k1, k2, k3);
+          }
+          qk_bias<0>(t.s[0], bias);
+          qk_bias<1>(t.s[1], bias);
+          qk_bias<2>(t.s[2], bias);
+          qk_bias<3>(t.s[3], bias);
+          qk_handoff<Variant1Opt>(
+              t.s, ref, tmax, sm2, tau, p == p_begin,
+              slm0 + L::p_off + slot * L::p_bytes + L::p_meta_off, j);
+          slm_fence();
+          nb_signal(bar + L::p_ready + slot, kProducer, kQkSgs, kPvSgs);
+          slot = slot + 1 == L::slots ? 0 : slot + 1;
+        }
       }
     }
   } else if (role == kLD) {
@@ -1451,10 +1870,10 @@ V4P_INLINE void kernel_body(const Params &P, sycl::nd_item<1> it,
                               : Off(0);
       uint32_t cur_mask = cur_valid ? ~0u : 0u;
       float cur_bias = cur_valid ? 0.0f : -INFINITY;
-      ld_load_rows_512(cur.base, cur_off, lo);
-      ld_load_rows_512(cur.base + 512, cur_off, hi);
+      ld_load_rows_512<false>(cur.base, cur_off, lo);
+      ld_load_rows_512<false>(cur.base + 512, cur_off, hi);
       if constexpr (kHasRope)
-        ld_load_rows_128(cur.base + 1024, cur_off, rope);
+        ld_load_rows_128<false>(cur.base + 1024, cur_off, rope);
       Key nxt = next_key();
       while (n < total) {
         const bool nxt_valid = nxt.in_range && nxt.id < nxt.skv;
@@ -1468,16 +1887,16 @@ V4P_INLINE void kernel_body(const Params &P, sycl::nd_item<1> it,
         }
         const uint32_t kbase = slm0 + slot * L::k_slot_bytes;
         ld_pack_bf16_half<0>(lo, cur_mask, kbase + j * 512);
-        ld_load_rows_512(nxt.base, nxt_off, lo);
+        ld_load_rows_512<false>(nxt.base, nxt_off, lo);
         ld_pack_bf16_half<8>(hi, cur_mask, kbase + j * 512);
         if constexpr (kHasRope)
           ld_pack_bf16_rope(rope, cur_mask, kbase + j * 512);
         slm_store_64(kbase + L::bias_off + j * 64, cur_bias);
         slm_fence();
         nb_signal(bar + L::k_ready + slot, kProducer, 4, kQkSgs);
-        ld_load_rows_512(nxt.base + 512, nxt_off, hi);
+        ld_load_rows_512<false>(nxt.base + 512, nxt_off, hi);
         if constexpr (kHasRope)
-          ld_load_rows_128(nxt.base + 1024, nxt_off, rope);
+          ld_load_rows_128<false>(nxt.base + 1024, nxt_off, rope);
         cur_mask = nxt_valid ? ~0u : 0u;
         cur_bias = nxt_valid ? 0.0f : -INFINITY;
         nxt = next_key();
@@ -1559,15 +1978,47 @@ V4P_INLINE void kernel_body(const Params &P, sycl::nd_item<1> it,
         t.mask = valid ? ~0u : 0u;
         t.bias = valid ? 0.0f : -INFINITY;
       };
+      const auto prefetch_tile = [&](const Key &k) {
+        const bool valid = k.in_range && k.id < k.skv;
+        if constexpr (kExtraMxfp4) {
+          if (k.ex) {
+            const Off page_off = Off(k.id >> k.page_shift) * k.stride;
+            const Off rel = Off(k.id & k.page_mask);
+            const Off data_off = valid ? page_off + rel * Off(256u) : Off(0);
+            ld_prefetch_rows_256(k.base, data_off);
+          } else {
+            const Off off = valid ? Off(k.id >> k.page_shift) * k.stride +
+                                        Off(k.id & k.page_mask) * Off(kRowB)
+                                  : Off(0);
+            ld_prefetch_rows_512(k.base, off);
+          }
+        } else {
+          const Off off = valid ? Off(k.id >> k.page_shift) * k.stride +
+                                      Off(k.id & k.page_mask) * Off(kRowB)
+                                : Off(0);
+          ld_prefetch_rows_512(k.base, off);
+        }
+      };
       // two row buffers take turns: a copy of next into current costs 64
       // register moves a tile
+      constexpr bool kKvPrefetch2 =
+          KvPrefetch2 || (Variant1Opt && kExtraMxfp4);
       LdTile a, b;
       Key key = next_key();
       fill(key, a);
       key = next_key();
+      Key key2{};
+      if constexpr (kKvPrefetch2)
+        key2 = next_key();
       const auto step = [&](const LdTile &use, LdTile &next) {
         fill(key, next);
-        key = next_key();
+        if constexpr (kKvPrefetch2) {
+          prefetch_tile(key2);
+          key = key2;
+          key2 = next_key();
+        } else {
+          key = next_key();
+        }
         if (n >= L::slots) {
           nb_signal(bar + L::k_done + slot, kConsumer, kPvSgs, 4);
           nb_wait(bar + L::k_done + slot);
@@ -1647,18 +2098,21 @@ V4P_INLINE void kernel_body(const Params &P, sycl::nd_item<1> it,
           pv_softmax(l, sm2, last, pbase, i, lane);
         }
         slm_fence();
-        if constexpr (kIsV32) {
-          nb_sync(bar + L::p_shared + slot, kPvSgs);
-        } else {
-          nb_signal_all(bar + L::p_shared + slot, kPvSgs);
-          // Overlap P_SHARED barrier wait with loading the first 32-d of V^T
-          // (V in kbase is already valid since P_READY).
+        Blk8 fb{};
+        nb_signal_all(bar + L::p_shared + slot, kPvSgs);
+        if constexpr (Variant1Opt || kIsV32) {
+          // Overlap P_SHARED barrier wait with loading rescale factors and the
+          // first 32-d of V^T (both valid since P_READY).
+          slm_load_512<kFacOff>(pmeta, fb);
           vt_load<0, 512>(kbase, t.vt[0][0]);
           vt_load<1024, 1536>(kbase, t.vt[1][0]);
           nb_wait(bar + L::p_shared + slot);
+        } else {
+          vt_load<0, 512>(kbase, t.vt[0][0]);
+          vt_load<1024, 1536>(kbase, t.vt[1][0]);
+          nb_wait(bar + L::p_shared + slot);
+          slm_load_512<kFacOff>(pmeta, fb);
         }
-        Blk8 fb{};
-        slm_load_512<kFacOff>(pmeta, fb);
         uint32_t moved = fb[4];
         if constexpr (kHeadBlocks16 >= 2)
           moved |= fb[5];
@@ -1672,29 +2126,31 @@ V4P_INLINE void kernel_body(const Params &P, sycl::nd_item<1> it,
           const uint32_t pg0 = pbase + (2u * i) * 4096u;
           slm_load_512<0>(pg0, t.pk[0][0]);
           slm_load_512<2048>(pg0, t.pk[1][0]);
-          vt_load<0, 512>(kbase, t.vt[0][0]);
-          vt_load<1024, 1536>(kbase, t.vt[1][0]);
+          pv_group_half<16, 0, 0>(t);
           vt_load<2048, 2048 + 512>(kbase, t.vt[0][1]);
           vt_load<2048 + 1024, 2048 + 1536>(kbase, t.vt[1][1]);
-          pv_group<16, 0>(t);
+          pv_group_half<16, 0, 1>(t);
           vt_load<0, 512>(kbase + 4096, t.vt[0][0]);
           vt_load<1024, 1536>(kbase + 4096, t.vt[1][0]);
+          pv_group_half<16, 1, 0>(t);
           vt_load<2048, 2048 + 512>(kbase + 4096, t.vt[0][1]);
           vt_load<2048 + 1024, 2048 + 1536>(kbase + 4096, t.vt[1][1]);
-          pv_group<16, 1>(t);
+          pv_group_half<16, 1, 1>(t);
           const uint32_t pg1 = pbase + (2u * i + 1u) * 4096u;
           slm_load_512<0>(pg1, t.pk[0][0]);
           slm_load_512<2048>(pg1, t.pk[1][0]);
           vt_load<0, 512>(kbase + 8192, t.vt[0][0]);
           vt_load<1024, 1536>(kbase + 8192, t.vt[1][0]);
+          pv_group_half<16, 2, 0>(t);
           vt_load<2048, 2048 + 512>(kbase + 8192, t.vt[0][1]);
           vt_load<2048 + 1024, 2048 + 1536>(kbase + 8192, t.vt[1][1]);
-          pv_group<16, 2>(t);
+          pv_group_half<16, 2, 1>(t);
           vt_load<0, 512>(kbase + 12288, t.vt[0][0]);
           vt_load<1024, 1536>(kbase + 12288, t.vt[1][0]);
+          pv_group_half<16, 3, 0>(t);
           vt_load<2048, 2048 + 512>(kbase + 12288, t.vt[0][1]);
           vt_load<2048 + 1024, 2048 + 1536>(kbase + 12288, t.vt[1][1]);
-          pv_group<16, 3>(t);
+          pv_group_half<16, 3, 1>(t);
         } else {
           const uint32_t pk_base =
               kIsV32 ? pbase + (Heads == 64 ? (i >> 1) : i) * 4096u : pbase;
@@ -1710,7 +2166,7 @@ V4P_INLINE void kernel_body(const Params &P, sycl::nd_item<1> it,
             slm_load_512<3072>(pk_base, t.pk[1][2]);
             slm_load_512<3584>(pk_base, t.pk[1][3]);
           }
-          pv_run_groups<int(Heads), !kIsV32>(t, kbase);
+          pv_run_groups<int(Heads), true, Variant1Opt || kIsV32>(t, kbase);
         }
         if constexpr (Teams) {
           if (last && half && team == 1) {
@@ -1796,7 +2252,17 @@ V4P_INLINE void kernel_body(const Params &P, sycl::nd_item<1> it,
               }
             }
           }
-          pv_finish<int(Heads)>(inv, obase);
+          // Ensure mb load completes before releasing K_DONE even when
+          // max_logits is null.
+          if (!done) {
+#if defined(__SYCL_DEVICE_ONLY__)
+            asm volatile("" : : "rw"(mb));
+#endif
+            order_fence();
+            nb_signal(bar + L::k_done + slot, kProducer, kPvSgs, 4);
+            done = true;
+          }
+          pv_finish<int(Heads), SplitK || kIsBf16>(inv, obase, P.out_uc != 0u);
         }
         if (!done)
           nb_signal(bar + L::k_done + slot, kProducer, kPvSgs, 4);
@@ -1807,7 +2273,8 @@ V4P_INLINE void kernel_body(const Params &P, sycl::nd_item<1> it,
 }
 
 template <bool Wide, bool Teams, bool SplitK = false,
-          KvFmt Fmt = KvFmt::kV41Mxfp8, uint32_t Heads = 64>
+          KvFmt Fmt = KvFmt::kV41Mxfp8, uint32_t Heads = 64,
+          bool Variant1Opt = false, bool KvPrefetch2 = false>
 struct Kernel {
   Params P;
   void operator()(sycl::nd_item<1> it) const {
@@ -1815,7 +2282,8 @@ struct Kernel {
     // is not on one.
     const uint32_t slm =
         uint32_t(reinterpret_cast<uintptr_t>(deepklox::scratch_ptr<void>()));
-    kernel_body<Wide, Teams, SplitK, Fmt, Heads>(P, it, (slm + 63u) & ~63u);
+    kernel_body<Wide, Teams, SplitK, Fmt, Heads, Variant1Opt, KvPrefetch2>(
+        P, it, (slm + 63u) & ~63u);
   }
   auto get(sycl::ext::oneapi::experimental::properties_tag) const {
     return sycl::ext::oneapi::experimental::properties{
@@ -1864,12 +2332,49 @@ template <uint32_t Heads> constexpr size_t wg_size_for() {
 
 template <KvFmt Fmt, uint32_t Heads = 64>
 inline void launch_fmt_impl(sycl::queue &q, const Params &P, bool teams,
-                            bool wide, bool split_k) {
+                            bool wide, bool split_k,
+                            bool variant1_opt = false) {
   constexpr size_t kLocal = wg_size_for<Heads>();
   if constexpr (Heads == 64) {
     const size_t local = teams ? 2 * kLocal : kLocal;
     const sycl::nd_range<1> range(sycl::range<1>(size_t(P.groups) * local),
                                   sycl::range<1>(local));
+    constexpr bool kHasVariant1Opt =
+        (Fmt == KvFmt::kV41Mxfp8 || Fmt == KvFmt::kV41Mxfp8Mxfp4 ||
+         Fmt == KvFmt::kFp8V32_576);
+    if constexpr (Fmt == KvFmt::kV41Mxfp8) {
+      if (P.kv_prefetch && !teams && !split_k) {
+        if (variant1_opt) {
+          if (wide)
+            deepklox::nd_launch(
+                q, range, Kernel<true, false, false, Fmt, 64, true, true>{P});
+          else
+            deepklox::nd_launch(
+                q, range, Kernel<false, false, false, Fmt, 64, true, true>{P});
+        } else {
+          if (wide)
+            deepklox::nd_launch(
+                q, range, Kernel<true, false, false, Fmt, 64, false, true>{P});
+          else
+            deepklox::nd_launch(
+                q, range, Kernel<false, false, false, Fmt, 64, false, true>{P});
+        }
+        return;
+      }
+    }
+    if constexpr (kHasVariant1Opt) {
+      if (variant1_opt && !teams && !split_k) {
+        if (wide)
+          deepklox::nd_launch(
+              q, range, Kernel<true, false, false, Fmt, 64, true>{P});
+        else
+          deepklox::nd_launch(
+              q, range, Kernel<false, false, false, Fmt, 64, true>{P});
+        return;
+      }
+    } else {
+      (void)variant1_opt;
+    }
     if (teams && wide)
       deepklox::nd_launch(q, range, Kernel<true, true, false, Fmt, 64>{P});
     else if (teams)
@@ -1884,6 +2389,7 @@ inline void launch_fmt_impl(sycl::queue &q, const Params &P, bool teams,
       deepklox::nd_launch(q, range, Kernel<false, false, false, Fmt, 64>{P});
   } else {
     (void)teams;
+    (void)variant1_opt;
     const sycl::nd_range<1> range(sycl::range<1>(size_t(P.groups) * kLocal),
                                   sycl::range<1>(kLocal));
     if (split_k && wide)
@@ -1900,41 +2406,46 @@ inline void launch_fmt_impl(sycl::queue &q, const Params &P, bool teams,
 // Each (KvFmt, Heads) variant is instantiated in its own translation unit in
 // csrc/mla/instantiations/ for parallel SYCL compilation and ocloc linking.
 void launch_v41(sycl::queue &q, const Params &P, bool teams, bool wide,
-                bool split_k);
+                bool split_k, bool variant1_opt);
 void launch_v41_mxfp4(sycl::queue &q, const Params &P, bool teams, bool wide,
-                      bool split_k);
+                      bool split_k, bool variant1_opt);
 void launch_raw512(sycl::queue &q, const Params &P, bool teams, bool wide,
-                   bool split_k);
+                   bool split_k, bool variant1_opt);
 void launch_bf16(sycl::queue &q, const Params &P, bool teams, bool wide,
-                 bool split_k);
+                 bool split_k, bool variant1_opt);
 void launch_fp8_v32(sycl::queue &q, const Params &P, bool teams, bool wide,
-                    bool split_k);
+                    bool split_k, bool variant1_opt);
 void launch_bf16_576(sycl::queue &q, const Params &P, bool teams, bool wide,
-                     bool split_k);
+                     bool split_k, bool variant1_opt);
 void launch_v41_h32(sycl::queue &q, const Params &P, bool teams, bool wide,
-                    bool split_k);
+                    bool split_k, bool variant1_opt);
+void launch_v41_mxfp4_h32(sycl::queue &q, const Params &P, bool teams,
+                          bool wide, bool split_k, bool variant1_opt);
 void launch_raw512_h32(sycl::queue &q, const Params &P, bool teams, bool wide,
-                       bool split_k);
+                       bool split_k, bool variant1_opt);
 void launch_bf16_h32(sycl::queue &q, const Params &P, bool teams, bool wide,
-                     bool split_k);
+                     bool split_k, bool variant1_opt);
 void launch_fp8_v32_h32(sycl::queue &q, const Params &P, bool teams, bool wide,
-                        bool split_k);
+                        bool split_k, bool variant1_opt);
 void launch_bf16_576_h32(sycl::queue &q, const Params &P, bool teams, bool wide,
-                         bool split_k);
+                         bool split_k, bool variant1_opt);
 void launch_v41_h16(sycl::queue &q, const Params &P, bool teams, bool wide,
-                    bool split_k);
+                    bool split_k, bool variant1_opt);
+void launch_v41_mxfp4_h16(sycl::queue &q, const Params &P, bool teams,
+                          bool wide, bool split_k, bool variant1_opt);
 void launch_raw512_h16(sycl::queue &q, const Params &P, bool teams, bool wide,
-                       bool split_k);
+                       bool split_k, bool variant1_opt);
 void launch_bf16_h16(sycl::queue &q, const Params &P, bool teams, bool wide,
-                     bool split_k);
+                     bool split_k, bool variant1_opt);
 void launch_fp8_v32_h16(sycl::queue &q, const Params &P, bool teams, bool wide,
-                        bool split_k);
+                        bool split_k, bool variant1_opt);
 
 // P.groups work-groups (size depends on heads_per_unit), or with `teams` of 32
 // sub-groups (Heads == 64 only). force_wide: -1 = by the page offsets.
 inline void launch(sycl::queue &q, const Params &P,
                    KvFmt fmt = KvFmt::kV41Mxfp8, uint32_t heads_per_unit = 64,
-                   bool teams = false, int force_wide = -1) {
+                   bool teams = false, int force_wide = -1,
+                   bool variant1_opt = false) {
   const uint32_t row_b = kv_row_bytes(fmt);
   const uint32_t extra_row_b =
       (fmt == KvFmt::kV41Mxfp8Mxfp4) ? 272u : row_b;
@@ -1951,19 +2462,22 @@ inline void launch(sycl::queue &q, const Params &P,
   if (heads_per_unit == 32u) {
     switch (fmt) {
     case KvFmt::kV41Mxfp8:
-      launch_v41_h32(q, P, false, wide, split_k);
+      launch_v41_h32(q, P, false, wide, split_k, false);
+      break;
+    case KvFmt::kV41Mxfp8Mxfp4:
+      launch_v41_mxfp4_h32(q, P, false, wide, split_k, false);
       break;
     case KvFmt::kRaw512:
-      launch_raw512_h32(q, P, false, wide, split_k);
+      launch_raw512_h32(q, P, false, wide, split_k, false);
       break;
     case KvFmt::kBf16_512:
-      launch_bf16_h32(q, P, false, wide, split_k);
+      launch_bf16_h32(q, P, false, wide, split_k, false);
       break;
     case KvFmt::kFp8V32_576:
-      launch_fp8_v32_h32(q, P, false, wide, split_k);
+      launch_fp8_v32_h32(q, P, false, wide, split_k, false);
       break;
     case KvFmt::kBf16_576:
-      launch_bf16_576_h32(q, P, false, wide, split_k);
+      launch_bf16_576_h32(q, P, false, wide, split_k, false);
       break;
     default:
       break;
@@ -1973,16 +2487,19 @@ inline void launch(sycl::queue &q, const Params &P,
   if (heads_per_unit == 16u) {
     switch (fmt) {
     case KvFmt::kV41Mxfp8:
-      launch_v41_h16(q, P, false, wide, split_k);
+      launch_v41_h16(q, P, false, wide, split_k, false);
+      break;
+    case KvFmt::kV41Mxfp8Mxfp4:
+      launch_v41_mxfp4_h16(q, P, false, wide, split_k, false);
       break;
     case KvFmt::kRaw512:
-      launch_raw512_h16(q, P, false, wide, split_k);
+      launch_raw512_h16(q, P, false, wide, split_k, false);
       break;
     case KvFmt::kBf16_512:
-      launch_bf16_h16(q, P, false, wide, split_k);
+      launch_bf16_h16(q, P, false, wide, split_k, false);
       break;
     case KvFmt::kFp8V32_576:
-      launch_fp8_v32_h16(q, P, false, wide, split_k);
+      launch_fp8_v32_h16(q, P, false, wide, split_k, false);
       break;
     default:
       break;
@@ -1991,22 +2508,22 @@ inline void launch(sycl::queue &q, const Params &P,
   }
   switch (fmt) {
   case KvFmt::kV41Mxfp8:
-    launch_v41(q, P, teams, wide, split_k);
+    launch_v41(q, P, teams, wide, split_k, variant1_opt);
     break;
   case KvFmt::kV41Mxfp8Mxfp4:
-    launch_v41_mxfp4(q, P, teams, wide, split_k);
+    launch_v41_mxfp4(q, P, teams, wide, split_k, variant1_opt);
     break;
   case KvFmt::kRaw512:
-    launch_raw512(q, P, teams, wide, split_k);
+    launch_raw512(q, P, teams, wide, split_k, false);
     break;
   case KvFmt::kBf16_512:
-    launch_bf16(q, P, teams, wide, split_k);
+    launch_bf16(q, P, teams, wide, split_k, false);
     break;
   case KvFmt::kFp8V32_576:
-    launch_fp8_v32(q, P, teams, wide, split_k);
+    launch_fp8_v32(q, P, teams, wide, split_k, variant1_opt);
     break;
   case KvFmt::kBf16_576:
-    launch_bf16_576(q, P, teams, wide, split_k);
+    launch_bf16_576(q, P, teams, wide, split_k, false);
     break;
   }
 }

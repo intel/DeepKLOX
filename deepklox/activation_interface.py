@@ -6,7 +6,6 @@ from typing import Optional, Tuple
 
 import torch
 
-from . import _C
 from .moe_scales import scale_a_max_elems
 
 
@@ -92,7 +91,7 @@ def swiglu_dynamic_quant(
             shape = (num_rows, scale_k) if group_size else (num_rows,)
         per_token_scale = torch.empty(shape, dtype=dtype, device=tokens.device)
 
-    _C.swiglu_dynamic_quant(
+    torch.ops.deepklox.swiglu_dynamic_quant(
         tokens,
         smooth_scale,
         expert_ids,
