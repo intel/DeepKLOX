@@ -26,6 +26,7 @@ export PATH="${VIRTUAL_ENV}/bin:${PATH}"
 uv pip install -r requirements.txt
 source ci/ci_env.sh
 rm -f dist/*.whl
+echo 'ccache statistics before the wheel build:'
 ccache -s
 uv build --no-build-isolation --wheel -v
 ccache -s
